@@ -1,0 +1,20 @@
+[Unit]
+Description=Recallkeeper MCP health check (health endpoint, backup age, free disk)
+OnFailure=recallkeeper-notify@%n.service
+
+[Service]
+Type=oneshot
+Environment=RECALLKEEPER_DATA_DIR=@DATA_DIR@
+Environment=RECALLKEEPER_TOKEN_FILE=@TOKEN_FILE@
+Environment=RECALLKEEPER_PORT=@PORT@
+# RECALLKEEPER_HEALTH_URL, RECALLKEEPER_OFFSITE_DIR, RECALLKEEPER_MIN_FREE_MB and others come from here.
+EnvironmentFile=-@SITE_ENV@
+WorkingDirectory=@REPO_ROOT@
+UMask=0077
+# System Python on purpose: the check still runs when the venv is broken (stdlib only).
+ExecStart=/usr/bin/python3 @REPO_ROOT@/scripts/healthcheck.py
+# Read-only: the check only reads the data dir. An off-device dir outside /home
+# (for example under /media) stays visible read-only through ProtectSystem=strict.
+BindReadOnlyPaths=@DATA_DIR@
+@TOKEN_BIND@
+@SANDBOX@

@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Recallkeeper MCP health check
+
+[Timer]
+# 15 minutes after boot, so the server and the embedding model have time to start.
+OnBootSec=15min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

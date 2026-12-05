@@ -1,0 +1,70 @@
+"""The nightly upkeep (R3-b): automatic changes that need no owner input, each with a receipt.
+
+Runs from `recallkeeper ingest-inbox` (the nightly timer, recallkeeper-ingest.timer, 02:30) after the
+inbox is ingested, and by hand with `recallkeeper upkeep`. No new timer. Each job runs on its own
+and a failing job is logged and counted, never stopping the others:
+  expired      forget memories whose expiry has passed, session memories above all (scopes.py);
+               reads hide them already, this retires them for good. No receipt: the writer
+               asked for the expiry, Recallkeeper decided nothing
+  summaries    fold old series members into summary notes (summaries.py, item 3)
+  owner_updates  retire an older rule, decision or preference that the owner's newer words
+               changed (owner_updates.py); a write of the owner's words already does this for
+               its own row, this catches the rest (ingest, rows embedded later). OFF by
+               default: without RECALLKEEPER_OWNER_UPDATES=1 it is a dry run that only counts
+               what it would retire (would_replace). Its first night on an existing store
+               looks at every old pair at once, so the owner should see the count, and take
+               a backup, before it runs on its own
+  auto_close   close low-stakes review cards nobody answered in 30 days (autoclose.py, item 7)
+  entities     learn new names and clear variants (entity_learning.py, item 8). OFF by default:
+               without RECALLKEEPER_ENTITY_LEARNING=1 it is a dry run that only counts what it
+               would learn (on a copy of the live store it would add about 40 names on the
+               first night, which the owner should see before it runs on its own)
+Every job reads rows of normal sensitivity only, so the hidden-row rule holds, and shared rows
+only, so nothing private, project or session ends up in what every agent sees.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timezone
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from recallkeeper_mcp.store import MemoryStore
+
+from recallkeeper_mcp.config import env
+
+log = logging.getLogger(__name__)
+
+
+def run_upkeep(store: MemoryStore, today: date | None = None, now: str | None = None) -> dict[str, Any]:
+    from recallkeeper_mcp.autoclose import auto_close_cards
+    from recallkeeper_mcp.entity_learning import learn_entities
+    from recallkeeper_mcp.summaries import run_summaries
+
+    today = today or datetime.now(timezone.utc).date()
+    out: dict[str, Any] = {}
+    jobs = [
+        ("expired", lambda: {"forgotten": store.expire_due(now)}),
+        ("summaries", lambda: run_summaries(store, today, now)),
+        ("owner_updates", lambda: _owner_updates(store, now)),
+        ("auto_close", lambda: auto_close_cards(store, today, now)),
+        ("entities", lambda: learn_entities(
+            store, today, now, dry_run=env("ENTITY_LEARNING") != "1"
+        )),
+    ]
+    for name, job in jobs:
+        try:
+            out[name] = job()
+        except Exception as exc:  # noqa: BLE001 - one failing job must not stop the others
+            log.error("upkeep job %s failed (%s)", name, type(exc).__name__)
+            out[name] = {"error": type(exc).__name__}
+    return out
+
+
+def _owner_updates(store: MemoryStore, now: str | None) -> dict[str, Any]:
+    from recallkeeper_mcp.owner_updates import apply_owner_updates
+
+    if env("OWNER_UPDATES") != "1":
+        return apply_owner_updates(store, now, dry_run=True)
+    return {"replaced": apply_owner_updates(store, now)["replaced"]}

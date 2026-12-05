@@ -1,0 +1,459 @@
+"""Summaries and hidden originals (R3-b item 3). Rules only, no model.
+
+The nightly job folds the OLDER members of a long series into one summary note, so recall,
+ask, brief, cards and the audit stop wading through years of the same bill. Nothing is deleted:
+the originals keep their rows, get `hidden_by` (the summary's id), show in history and timeline,
+and come back with recall(include_hidden=true). Every fold writes a receipt; undo unfolds it.
+
+Policy (conservative on purpose):
+  - A series is a group of current memories that ask.same_series puts together, found per
+    entity: memories that share an entity that is not common (ask.common_entities over rows of
+    normal sensitivity only) are grouped with ask.group_series.
+  - Only plain facts and notes with normal sensitivity are candidates. Never a rule, decision,
+    preference or event, never a note that was asked to be one of those, never a summary.
+  - A series is folded only when it has at least FOLD_MIN_OLD members older than FOLD_AGE_DAYS
+    besides its newest member, after leaving out: any row with an open review flag (a flag
+    whose memories are all normal), and any row recalled in the last RECENT_USE_DAYS days (use
+    counts, item 2). The newest member and anything younger stay as they are.
+  - The summary is a new memory: kind note, source_bot system, tag summary, linked to the series
+    entity, event_date the newest folded day, text from a fixed template (at most SUMMARY_CHARS
+    characters, "and N more" when longer). It must come out normal and new, or the fold is
+    rolled back and counted.
+  - A series that grows gets a new summary that replaces the old one (superseded_by), and the
+    old summary's originals point to the new one. A group that mixes rows of two summaries, or
+    holds only part of one, is left alone and counted.
+
+Watermark: a cheap signature of the whole table (row count, highest rowid, forgotten,
+superseded and folded counts) is kept in summary_state; a night where it did not change does
+nothing. Each series scope keeps the signature of its member ids, so an unchanged series is not
+rebuilt. Rows that only grow older (cross FOLD_AGE_DAYS) with no other change do not trigger a
+run on their own; the next change in the store does.
+
+Hidden rows: every rule above reads rows of normal sensitivity only (flags too), so a restricted
+viewer gets the same result as if the private rows did not exist.
+
+Unfolding (R3-d1): a summary never strands its originals and never keeps the text of a row that
+became private. `unfold` takes a summary apart: its originals lose hidden_by and the summary is
+retired, with a summary_unfolded receipt. It runs
+  - at once, when set_sensitivity raises an original (or the summary) above normal: the summary
+    is then raised to the same class, so its text is hidden wherever the original is;
+  - at once, when anyone forgets or supersedes a summary note;
+  - at night, for a summary that holds a row that is not normal, or whose own row is gone, and
+    for a series whose newest live member is hidden (its successor was forgotten).
+The scope is not disabled (unlike the owner's undo of summary_built), so a later night may fold
+the rest again. A fold takes a contiguous oldest run only: it stops at the oldest row that must
+stay visible, so ask's "Earlier:" values and earlier_total never skip a value. The summary's
+write time is the newest folded row's (its receipt keeps the fold time), so it never shows as a
+recent note in brief.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections import defaultdict
+from datetime import date, timedelta, timezone
+from typing import TYPE_CHECKING, Any
+
+from recallkeeper_mcp.about import snippet
+from recallkeeper_mcp.scopes import shared_only_sql
+from recallkeeper_mcp.site_profile import OWNER_ENTITY
+
+if TYPE_CHECKING:
+    from recallkeeper_mcp.store import MemoryStore
+
+log = logging.getLogger(__name__)
+
+FOLD_MIN_OLD = 4
+FOLD_AGE_DAYS = 90
+RECENT_USE_DAYS = 60
+SUMMARY_CHARS = 600
+SUMMARY_LINE_CHARS = 90
+SUMMARY_TAG = "summary"
+SUMMARY_BOT = "system"
+# The summary's link to its series entity. Not "manual": undo of a learned name refuses only
+# when a bot linked notes to it on purpose (R3-d1).
+SUMMARY_LINK_SOURCE = "system"
+GLOBAL_SCOPE = "__global__"
+
+SUMMARY_ROW_SQL = "(m.source_bot = 'system' AND m.tags LIKE '%\"summary\"%')"
+
+
+class _Abort(Exception):
+    """Roll back one group's fold."""
+
+
+UNFOLD_SENTENCES = {
+    "private": (
+        "A note in a summary was marked private, so Recallkeeper took the summary apart. "
+        "The other original notes are back in normal search."
+    ),
+    "retired": (
+        "A summary note was forgotten or replaced, so the notes it folded are back in normal search."
+    ),
+    "name_gone": (
+        "A learned name was undone, so the summary built on it was taken apart. "
+        "The original notes are back in normal search."
+    ),
+    "newest_private": (
+        "The newest note of a folded series was marked private, so Recallkeeper took its summary "
+        "apart. The older notes are back in normal search."
+    ),
+    "newest_gone": (
+        "The newest note of a folded series was forgotten, so Recallkeeper took its summary apart. "
+        "The older notes are back in normal search."
+    ),
+}
+
+
+def unfold(
+    store: MemoryStore, summary_id: str, *, reason: str, now: str, extra_ids: list[str] | None = None
+) -> int:
+    """Take one summary apart, inside the store's write transaction: clear hidden_by of every
+    row it folded, retire the summary (forgotten, unless it already is forgotten or replaced)
+    and write a summary_unfolded receipt naming the originals and the summary. With reason
+    "private" the summary is raised to the highest class of what it folded, so its text is
+    hidden wherever that row is (history included). The scope stays enabled and its signature
+    is cleared, so a later night may fold the rest again. `extra_ids` are more memories the
+    receipt names (a private row that caused the unfold, so the receipt is hidden wherever that
+    row is). Returns how many rows came back."""
+    from recallkeeper_mcp.receipts import write_receipt
+    from recallkeeper_mcp.sensitivity import rank
+
+    if store._tx_depth < 1:
+        raise RuntimeError("unfold must run inside _write_transaction")
+    conn = store._conn
+    rows = conn.execute("SELECT id, sensitivity FROM memories WHERE hidden_by = ?", (summary_id,)).fetchall()
+    if not rows:
+        return 0
+    ids = sorted(r["id"] for r in rows)
+    conn.execute("UPDATE memories SET hidden_by = NULL WHERE hidden_by = ?", (summary_id,))
+    summary = conn.execute(
+        "SELECT id, sensitivity, forgotten_at, superseded_by FROM memories WHERE id = ?", (summary_id,)
+    ).fetchone()
+    if summary is not None:
+        highest = max([summary["sensitivity"], *(r["sensitivity"] for r in rows)], key=rank)
+        if reason == "private" and rank(highest) > rank(summary["sensitivity"]):
+            conn.execute(
+                "UPDATE memories SET sensitivity = ?, sensitivity_source = 'auto' WHERE id = ?",
+                (highest, summary_id),
+            )
+        if summary["forgotten_at"] is None and summary["superseded_by"] is None:
+            conn.execute(
+                "UPDATE memories SET forgotten_at = ?, forget_reason = ?, forget_source_bot = ?, "
+                "forget_source_bot_raw = ?, forget_written_by = 'system' WHERE id = ?",
+                (now, "Summary taken apart; the original notes are back.", SUMMARY_BOT, SUMMARY_BOT, summary_id),
+            )
+    conn.execute("UPDATE summary_state SET signature = '', summary_id = NULL WHERE summary_id = ?", (summary_id,))
+    write_receipt(
+        store, "summary_unfolded", UNFOLD_SENTENCES[reason],
+        memory_ids=[*ids, *(extra_ids or []), *([summary_id] if summary is not None else [])],
+        ref={"summary_id": summary_id, "unfolded": ids, "reason": reason}, now=now,
+    )
+    return len(ids)
+
+
+def repair(store: MemoryStore, now: str) -> int:
+    """Unfold every summary that holds a row that is not normal, that is not normal itself, or
+    that is gone (forgotten, replaced or deleted) while rows still point to it. Inside the write
+    lock; each summary in its own write transaction. Returns how many summaries were unfolded."""
+    conn = store._conn
+    bad = conn.execute(
+        """
+        SELECT DISTINCT h.hidden_by AS sid,
+               MAX(h.sensitivity != 'normal' OR COALESCE(s.sensitivity, 'normal') != 'normal') AS private
+        FROM memories h LEFT JOIN memories s ON s.id = h.hidden_by
+        WHERE h.hidden_by IS NOT NULL
+        GROUP BY h.hidden_by
+        HAVING private = 1 OR MAX(s.id IS NULL OR s.forgotten_at IS NOT NULL OR s.superseded_by IS NOT NULL) = 1
+        ORDER BY h.hidden_by
+        """
+    ).fetchall()
+    for r in bad:
+        with store._write_transaction():
+            unfold(store, r["sid"], reason="private" if r["private"] else "retired", now=now)
+    return len(bad)
+
+
+def is_summary(item: dict[str, Any]) -> bool:
+    """Whether a memory (row dict or recall item) is a summary built by this job."""
+    tags = item.get("tags")
+    if isinstance(tags, str):
+        try:
+            tags = json.loads(tags)
+        except json.JSONDecodeError:
+            tags = []
+    return item.get("source_bot") == SUMMARY_BOT and SUMMARY_TAG in (tags or [])
+
+
+def global_signature(conn: Any) -> str:
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
+        "SUM(forgotten_at IS NOT NULL), SUM(superseded_by IS NOT NULL), SUM(hidden_by IS NOT NULL), "
+        "SUM(sensitivity = 'normal') FROM memories"
+    ).fetchone()
+    return ":".join(str(v or 0) for v in row)
+
+
+def _candidates(store: MemoryStore) -> list[dict[str, Any]]:
+    conn = store._conn
+    rows = conn.execute(
+        f"""
+        SELECT m.* FROM memories m
+        WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.sensitivity = 'normal'
+          {shared_only_sql("m")}
+          AND ((m.note = 0 AND m.kind = 'fact')
+               OR (m.note = 1 AND COALESCE(m.requested_kind, 'note') IN ('fact', 'note')))
+          AND NOT {SUMMARY_ROW_SQL}
+          AND (m.hidden_by IS NULL OR m.hidden_by IN (
+               SELECT s.id FROM memories s WHERE s.forgotten_at IS NULL AND s.superseded_by IS NULL))
+        """
+    ).fetchall()
+    ents: dict[str, list[str]] = defaultdict(list)
+    for mid, eid in conn.execute("SELECT memory_id, entity_id FROM memory_entities ORDER BY entity_id"):
+        ents[mid].append(eid)
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["kind"] = "note" if r["note"] else r["kind"]
+        d["entities"] = ents.get(r["id"], [])
+        d["tags"] = json.loads(r["tags"]) if r["tags"] else []
+        out.append(d)
+    return out
+
+
+def _flagged_ids(store: MemoryStore) -> set[str]:
+    """Memories named by a pending review flag whose memories are all normal."""
+    from recallkeeper_mcp.audit import flag_memory_ids
+
+    conn = store._conn
+    out: set[str] = set()
+    for r in conn.execute("SELECT memory_ids, detail FROM pending_review WHERE status = 'pending'"):
+        ids = flag_memory_ids(json.loads(r["memory_ids"]), json.loads(r["detail"]))
+        if not ids:
+            continue
+        sens = conn.execute(
+            f"SELECT sensitivity FROM memories WHERE id IN ({','.join('?' * len(ids))})", ids
+        ).fetchall()
+        if len(sens) == len(ids) and all(s[0] == "normal" for s in sens):
+            out.update(ids)
+    return out
+
+
+def _recently_used(store: MemoryStore, today: date) -> set[str]:
+    since = (today - timedelta(days=RECENT_USE_DAYS)).isoformat()
+    return {r[0] for r in store._conn.execute("SELECT memory_id FROM memory_use WHERE last_recalled_at >= ?", (since,))}
+
+
+def _day(item: dict[str, Any]) -> date:
+    from recallkeeper_mcp.ask import row_day
+
+    d = row_day(item, timezone.utc)
+    return d if d is not None else date.min
+
+
+def summary_text(entity_name: str, folded: list[dict[str, Any]]) -> str:
+    """The fixed template, oldest value first, at most SUMMARY_CHARS characters."""
+    rows = sorted(folded, key=lambda r: (r["created_at"], r["id"]))
+    first, last = _day(rows[0]).isoformat(), _day(rows[-1]).isoformat()
+    head = (
+        f"Summary of {len(rows)} older notes about {entity_name}, {first} to {last}, folded by "
+        "Recallkeeper; the original notes are kept in history:"
+    )
+    parts: list[str] = []
+    for i, r in enumerate(rows):
+        line = f" {_day(r).isoformat()}: {snippet(r['content'], SUMMARY_LINE_CHARS).rstrip('.')}."
+        rest = len(rows) - i - 1
+        tail = f" And {rest} more." if rest else ""
+        more_after = f" And {len(rows) - i} more."
+        if len(head) + sum(map(len, parts)) + len(line) + len(tail) > SUMMARY_CHARS:
+            parts.append(more_after)
+            break
+        parts.append(line)
+    return (head + "".join(parts))[:SUMMARY_CHARS]
+
+
+def _member_signature(ids: list[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+
+
+def _state(conn: Any, scope: str) -> Any:
+    return conn.execute("SELECT * FROM summary_state WHERE scope = ?", (scope,)).fetchone()
+
+
+def _save_state(conn: Any, scope: str, signature: str, now: str, summary_id: str | None) -> None:
+    conn.execute(
+        "INSERT INTO summary_state (scope, signature, built_at, summary_id, disabled) VALUES (?, ?, ?, ?, 0) "
+        "ON CONFLICT(scope) DO UPDATE SET signature = excluded.signature, built_at = excluded.built_at, "
+        "summary_id = COALESCE(excluded.summary_id, summary_state.summary_id)",
+        (scope, signature, now, summary_id),
+    )
+
+
+def run_summaries(store: MemoryStore, today: date, now: str | None = None) -> dict[str, int]:
+    """Fold old series members into summaries. Idempotent and safe to interrupt: each group is
+    one write transaction, and the global watermark is written last. Counts only."""
+    from recallkeeper_mcp.ask import common_entities, group_series, person_entities
+    from recallkeeper_mcp.store import utc_now_iso
+
+    now = now or utc_now_iso()
+    counts = {
+        "quiet": 0, "groups": 0, "built": 0, "rebuilt": 0, "folded": 0, "unchanged": 0,
+        "too_few": 0, "disabled": 0, "left_alone": 0, "unsafe": 0, "unfolded": 0,
+    }
+    conn = store._conn
+    with store._write_lock:
+        # Before the quiet-night test: a summary made bad by any path is repaired every night.
+        counts["unfolded"] += repair(store, now)
+        sig = global_signature(conn)
+        st = _state(conn, GLOBAL_SCOPE)
+        if st is not None and st["signature"] == sig:
+            counts["quiet"] = 1
+            return counts
+        rows = _candidates(store)
+        by_id = {r["id"]: r for r in rows}
+        common = common_entities(store, None, "fleet")
+        persons = person_entities(store)
+        flagged = _flagged_ids(store)
+        used = _recently_used(store, today)
+        names = {r[0]: r[1] for r in conn.execute("SELECT id, name FROM entities")}
+        buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            for e in set(r["entities"]) - common - {OWNER_ENTITY}:
+                buckets[e].append(r)
+        assigned: set[str] = set()
+        cutoff = today - timedelta(days=FOLD_AGE_DAYS)
+        for entity in sorted(buckets):
+            members = [r for r in buckets[entity] if r["id"] not in assigned]
+            members.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+            for group in group_series(members, common, persons):
+                if len(group) < 2:
+                    continue
+                assigned.update(r["id"] for r in group)
+                counts["groups"] += 1
+                _consider(store, entity, names.get(entity, entity), group, by_id, flagged, used, cutoff, now, counts)
+        with store._write_transaction():
+            _save_state(conn, GLOBAL_SCOPE, global_signature(conn), now, None)
+    return counts
+
+
+def _consider(
+    store: MemoryStore,
+    entity: str,
+    entity_name: str,
+    group: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    flagged: set[str],
+    used: set[str],
+    cutoff: date,
+    now: str,
+    counts: dict[str, int],
+) -> None:
+    conn = store._conn
+    group = sorted(group, key=lambda r: (r["created_at"], r["id"]))
+    newest = group[-1]
+    ids = [r["id"] for r in group]
+    summaries = {r["hidden_by"] for r in group if r["hidden_by"]}
+    if len(summaries) == 1 and newest["hidden_by"]:
+        # The newest live member is hidden: its successor was forgotten or made private, so
+        # the latest real value is under the summary. Take the summary apart. When no newer row
+        # of the entity was retired but one is live and not normal, it was made private: the
+        # receipt names it, so it is hidden wherever that row is (hard rule 1).
+        retired = conn.execute(
+            "SELECT 1 FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
+            "WHERE me.entity_id = ? AND m.created_at > ? "
+            "AND (m.forgotten_at IS NOT NULL OR m.superseded_by IS NOT NULL) LIMIT 1",
+            (entity, newest["created_at"]),
+        ).fetchone()
+        private = [] if retired else [r[0] for r in conn.execute(
+            "SELECT m.id FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
+            "WHERE me.entity_id = ? AND m.created_at > ? AND m.forgotten_at IS NULL "
+            "AND m.superseded_by IS NULL AND m.sensitivity != 'normal' ORDER BY m.id",
+            (entity, newest["created_at"]),
+        )]
+        with store._write_transaction():
+            unfold(store, newest["hidden_by"], reason="newest_private" if private else "newest_gone",
+                   now=now, extra_ids=private)
+        counts["unfolded"] += 1
+        return
+    if len(summaries) > 1:
+        counts["left_alone"] += 1
+        return
+    old_summary = next(iter(summaries)) if summaries else None
+    folded_now: set[str] = set()
+    if old_summary:
+        folded_now = {r[0] for r in conn.execute("SELECT id FROM memories WHERE hidden_by = ?", (old_summary,))}
+        if not folded_now <= set(ids):
+            counts["left_alone"] += 1
+            return
+        row = conn.execute("SELECT scope FROM summary_state WHERE summary_id = ?", (old_summary,)).fetchone()
+        scope = row[0] if row else f"series:{entity}:{group[0]['id']}"
+    else:
+        scope = f"series:{entity}:{group[0]['id']}"
+    state = _state(conn, scope)
+    if state is not None and state["disabled"]:
+        counts["disabled"] += 1
+        return
+    signature = _member_signature(ids)
+    if state is not None and state["signature"] == signature:
+        counts["unchanged"] += 1
+        return
+    # A contiguous oldest run: stop at the oldest row that must stay visible (too young, an open
+    # flag, recalled lately), so the values left in normal search have no gap. Rows this scope
+    # already folded stay folded.
+    eligible = []
+    blocked = False
+    for r in group[:-1]:
+        if r["id"] in folded_now:
+            eligible.append(r)
+        elif not blocked and _day(r) <= cutoff and r["id"] not in flagged and r["id"] not in used:
+            eligible.append(r)
+        else:
+            blocked = True
+    if len(eligible) < FOLD_MIN_OLD or {r["id"] for r in eligible} == folded_now:
+        counts["too_few" if len(eligible) < FOLD_MIN_OLD else "unchanged"] += 1
+        with store._write_transaction():
+            _save_state(conn, scope, signature, now, None)
+        return
+    text = summary_text(entity_name, eligible)
+    vector = store._embed_foreground(text)  # before BEGIN IMMEDIATE
+    newest_folded = max(eligible, key=lambda r: (r["created_at"], r["id"]))
+    try:
+        with store._write_transaction():
+            # The write time is the newest folded row's (at least FOLD_AGE_DAYS old), so the
+            # summary is never a recent note in brief; the receipt keeps the fold time. The
+            # source_ref names no memory id.
+            out = store.remember_detailed(
+                text, "note", SUMMARY_BOT, tags=[SUMMARY_TAG], entities=[entity],
+                provenance="bot_inferred", source_ref=f"summary:{hashlib.sha256(scope.encode()).hexdigest()[:16]}",
+                created_at=newest_folded["created_at"],
+                event_date=_day(newest_folded).isoformat(), client_id="fleet", vector=vector,
+                written_by="system", entity_link_source=SUMMARY_LINK_SOURCE,
+            )
+            if out["duplicate"] or out["sensitivity"] != "normal":
+                raise _Abort("the summary would not be a new normal memory")
+            sid = out["id"]
+            fold_ids = sorted(r["id"] for r in eligible)
+            marks = ",".join("?" * len(fold_ids))
+            conn.execute(f"UPDATE memories SET hidden_by = ? WHERE id IN ({marks})", (sid, *fold_ids))
+            if old_summary:
+                store._mark_superseded(old_summary, sid, SUMMARY_BOT, "fleet")
+            from recallkeeper_mcp.receipts import write_receipt
+
+            write_receipt(
+                store, "summary_built",
+                f"Recallkeeper folded {len(fold_ids)} older notes about {entity_name} into one summary note. "
+                "The original notes are kept and can still be found.",
+                memory_ids=[*fold_ids, sid],
+                ref={"summary_id": sid, "folded": fold_ids, "scope": scope, "replaces": old_summary},
+                now=now,
+            )
+            _save_state(conn, scope, signature, now, sid)
+    except (_Abort, ValueError) as exc:
+        # ValueError: the secrets guard or a rule refused the text. The group is left as it was.
+        log.info("summary for one series not built (%s)", type(exc).__name__)
+        counts["unsafe"] += 1
+        return
+    counts["rebuilt" if old_summary else "built"] += 1
+    counts["folded"] += len(eligible) - len(folded_now)

@@ -1,0 +1,15 @@
+[Unit]
+Description=Recallkeeper MCP nightly pickup of bot notes from the inbox directory
+OnFailure=recallkeeper-notify@%n.service
+
+[Service]
+Type=oneshot
+Environment=RECALLKEEPER_DATA_DIR=@DATA_DIR@
+Environment=FASTEMBED_CACHE_PATH=@DATA_DIR@/fastembed_cache
+EnvironmentFile=-@SITE_ENV@
+WorkingDirectory=@REPO_ROOT@
+UMask=0077
+ExecStart=@REPO_ROOT@/.venv/bin/recallkeeper ingest-inbox
+# Writable: the data dir only (database, inbox, model cache).
+BindPaths=@DATA_DIR@
+@SANDBOX@

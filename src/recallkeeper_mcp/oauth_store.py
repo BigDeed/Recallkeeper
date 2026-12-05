@@ -1,0 +1,517 @@
+"""OAuth clients, consent transactions, grants, codes and tokens on disk.
+
+Only hashes of codes and tokens are stored. The directory is mode 0700 and the state file
+is mode 0600. Writes replace the file atomically. A file lock keeps a running server and
+`recallkeeper oauth-revoke` from clobbering each other.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+# Windows has no fcntl. The threading lock still covers one process there.
+if sys.platform != "win32":
+    import fcntl
+else:
+    fcntl = None
+
+MAX_CLIENTS = 200
+MAX_GRANTS = 500
+MAX_TRANSACTIONS = 100
+_EMPTY_KEYS = ("clients", "transactions", "grants", "codes", "tokens")
+
+
+def _now() -> float:
+    return time.time()
+
+
+def token_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _norm_resource(value: str) -> str:
+    return value.rstrip("/")
+
+
+def _chmod(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _pkce_ok(verifier: str, challenge: str) -> bool:
+    if not verifier or not 43 <= len(verifier) <= 128:
+        return False
+    if any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~" for char in verifier):
+        return False
+    digest = hashlib.sha256(verifier.encode("utf-8")).digest()
+    computed = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    if len(computed) != len(challenge):
+        return False
+    return hmac.compare_digest(computed, challenge)
+
+
+class OAuthLimit(Exception):
+    """A cap on stored clients, grants or consent transactions was reached."""
+
+
+class OAuthStore:
+    """The `oauth/state.json` file inside a data directory."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        create: bool = True,
+        access_ttl: int = 3600,
+        code_ttl: int = 60,
+        refresh_ttl: int = 30 * 24 * 3600,
+    ) -> None:
+        self.data_dir = data_dir
+        self.directory = data_dir / "oauth"
+        self.path = self.directory / "state.json"
+        self.access_ttl = access_ttl
+        self.code_ttl = code_ttl
+        self.refresh_ttl = refresh_ttl
+        self._thread = threading.Lock()
+        self._ready = True
+        if create:
+            self._ensure_dir()
+        elif not self.path.is_file() or self.path.is_symlink():
+            self._ready = False
+
+    def _ensure_dir(self) -> None:
+        if self.directory.is_symlink():
+            raise ValueError("OAuth data directory must not be a symlink")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        _chmod(self.directory, 0o700)
+
+    def _lock_fd(self) -> int | None:
+        if fcntl is None or not self.directory.is_dir():
+            return None
+        flags = os.O_RDWR | os.O_CREAT
+        fd = os.open(self.directory / ".lock", flags, 0o600)
+        _chmod(self.directory / ".lock", 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def _read(self) -> dict[str, Any] | None:
+        """The state object, an empty one when the file is absent, or None when it is unusable.
+
+        None means the caller must not replace the file. A corrupt or symlinked state file
+        fails closed instead of being overwritten with an empty store.
+        """
+        if not self.path.exists():
+            return {key: {} for key in _EMPTY_KEYS}
+        if self.path.is_symlink() or not self.path.is_file():
+            return None
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        for key in _EMPTY_KEYS:
+            if not isinstance(data.get(key), dict):
+                data[key] = {}
+        return data
+
+    def _write(self, data: dict[str, Any]) -> None:
+        self._ensure_dir()
+        if self.path.is_symlink():
+            raise ValueError("OAuth state file must not be a symlink")
+        text = json.dumps(data, separators=(",", ":"), sort_keys=True)
+        tmp_name = f".state.json.tmp.{os.getpid()}"
+        tmp = self.directory / tmp_name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        _chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        _chmod(self.path, 0o600)
+
+    def _mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+        if not self._ready and not self.path.is_file():
+            return fn({key: {} for key in _EMPTY_KEYS})
+        with self._thread:
+            fd = self._lock_fd()
+            try:
+                data = self._read()
+                if data is None:
+                    raise ValueError("OAuth state file is unreadable")
+                self._purge(data)
+                result = fn(data)
+                self._write(data)
+                return result
+            finally:
+                if fd is not None:
+                    os.close(fd)
+
+    def _purge(self, data: dict[str, Any]) -> None:
+        """Drop expired rows, but keep reuse tombstones while the grant still has live tokens.
+
+        A used authorization code and a rotated refresh token are the signal that a second
+        presentation must revoke the grant. They stay until `tokens_valid_until`, which moves
+        forward each time a refresh token is rotated, so a later replay still kills the grant.
+        """
+        now = _now()
+        data["transactions"] = {
+            key: value
+            for key, value in data["transactions"].items()
+            if float(value.get("expires_at", 0)) > now
+        }
+        live = {
+            grant.get("id")
+            for grant in data["grants"].values()
+            if isinstance(grant, dict)
+            and not grant.get("revoked")
+            and float(grant.get("tokens_valid_until") or 0) > now
+        }
+
+        def _keep_code(value: dict[str, Any]) -> bool:
+            if value.get("used"):
+                return value.get("grant_id") in live
+            return float(value.get("expires_at", 0)) > now
+
+        def _keep_token(value: dict[str, Any]) -> bool:
+            if value.get("rotated"):
+                return value.get("grant_id") in live
+            return value.get("grant_id") in live and float(value.get("expires_at", 0)) > now
+
+        data["codes"] = {
+            key: value for key, value in data["codes"].items() if isinstance(value, dict) and _keep_code(value)
+        }
+        data["tokens"] = {
+            key: value for key, value in data["tokens"].items() if isinstance(value, dict) and _keep_token(value)
+        }
+
+    def register_client(self, record: dict[str, Any]) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> dict[str, Any]:
+            if len(data["clients"]) >= MAX_CLIENTS:
+                raise OAuthLimit("too many registered clients")
+            client_id = str(uuid.uuid4())
+            stored = {
+                "client_id": client_id,
+                "redirect_uris": list(record["redirect_uris"]),
+                "grant_types": list(record["grant_types"]),
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "client_name": record.get("client_name"),
+                "client_id_issued_at": int(_now()),
+            }
+            data["clients"][client_id] = stored
+            return stored
+
+        return self._mutate(apply)
+
+    def get_client(self, client_id: str) -> dict[str, Any] | None:
+        found: dict[str, Any] | None = None
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal found
+            client = data["clients"].get(client_id)
+            found = dict(client) if isinstance(client, dict) else None
+
+        self._mutate(apply)
+        return found
+
+    def create_transaction(self, record: dict[str, Any]) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> dict[str, Any]:
+            pending = data["transactions"]
+            while len(pending) >= MAX_TRANSACTIONS:
+                oldest_key = min(pending, key=lambda key: float(pending[key].get("expires_at", 0)))
+                pending.pop(oldest_key, None)
+            txn_id = secrets.token_urlsafe(32)
+            csrf = secrets.token_urlsafe(32)
+            stored = {
+                "id": txn_id,
+                "csrf": csrf,
+                "client_id": record["client_id"],
+                "client_name": record.get("client_name"),
+                "redirect_uri": record["redirect_uri"],
+                "code_challenge": record["code_challenge"],
+                "state": record.get("state"),
+                "resource": record["resource"],
+                "expires_at": _now() + 600,
+            }
+            pending[txn_id] = stored
+            return dict(stored)
+
+        return self._mutate(apply)
+
+    def get_transaction(self, txn_id: str) -> dict[str, Any] | None:
+        found: dict[str, Any] | None = None
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal found
+            txn = data["transactions"].get(txn_id)
+            if isinstance(txn, dict) and float(txn.get("expires_at", 0)) > _now():
+                found = dict(txn)
+
+        self._mutate(apply)
+        return found
+
+    def rotate_csrf(self, txn_id: str) -> str | None:
+        fresh: str | None = None
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal fresh
+            txn = data["transactions"].get(txn_id)
+            if not isinstance(txn, dict) or float(txn.get("expires_at", 0)) <= _now():
+                return
+            fresh = secrets.token_urlsafe(32)
+            txn["csrf"] = fresh
+
+        self._mutate(apply)
+        return fresh
+
+    def issue_code(self, txn_id: str, bot_client_id: str) -> str | None:
+        """Consume a consent transaction and return a raw authorization code, or None."""
+        raw_code: str | None = None
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal raw_code
+            txn = data["transactions"].get(txn_id)
+            if not isinstance(txn, dict) or float(txn.get("expires_at", 0)) <= _now():
+                return
+            active = [g for g in data["grants"].values() if not g.get("revoked")]
+            if len(active) >= MAX_GRANTS:
+                raise OAuthLimit("too many grants")
+            grant_id = uuid.uuid4().hex
+            code = secrets.token_urlsafe(32)
+            data["grants"][grant_id] = {
+                "id": grant_id,
+                "oauth_client_id": txn["client_id"],
+                "bot_client_id": bot_client_id,
+                "redirect_uri": txn["redirect_uri"],
+                "resource": txn["resource"],
+                "created_at": int(_now()),
+                "revoked": False,
+            }
+            data["codes"][token_hash(code)] = {
+                "grant_id": grant_id,
+                "client_id": txn["client_id"],
+                "code_challenge": txn["code_challenge"],
+                "redirect_uri": txn["redirect_uri"],
+                "resource": txn["resource"],
+                "expires_at": _now() + self.code_ttl,
+                "used": False,
+            }
+            data["transactions"].pop(txn_id, None)
+            raw_code = code
+
+        self._mutate(apply)
+        return raw_code
+
+    def exchange_code(
+        self,
+        *,
+        client_id: str,
+        code: str,
+        redirect_uri: str,
+        code_verifier: str,
+        resource: str,
+        expected_resource: str,
+    ) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> dict[str, Any]:
+            digest = token_hash(code)
+            rec = data["codes"].get(digest)
+            if not isinstance(rec, dict) or rec.get("client_id") != client_id:
+                return _err("invalid_grant", "authorization code is not valid")
+            grant = data["grants"].get(rec.get("grant_id"))
+            if not isinstance(grant, dict) or grant.get("revoked"):
+                return _err("invalid_grant", "authorization code is not valid")
+            if rec.get("used"):
+                grant["revoked"] = True
+                return _err("invalid_grant", "authorization code has already been used")
+            if float(rec.get("expires_at", 0)) <= _now():
+                data["codes"].pop(digest, None)
+                return _err("invalid_grant", "authorization code is not valid")
+            rec["used"] = True
+            if redirect_uri != rec.get("redirect_uri"):
+                return _err("invalid_grant", "redirect_uri does not match")
+            if not _resource_ok(resource, expected_resource, str(rec.get("resource") or "")):
+                return _err("invalid_target", "resource is not this server")
+            if not _pkce_ok(code_verifier, str(rec.get("code_challenge") or "")):
+                return _err("invalid_grant", "code_verifier is not valid")
+            access, refresh, expires_in = self._issue_tokens(data, grant)
+            return _ok(access, refresh, expires_in)
+
+        return self._mutate(apply)
+
+    def exchange_refresh(
+        self,
+        *,
+        client_id: str,
+        refresh_token: str,
+        resource: str,
+        expected_resource: str,
+    ) -> dict[str, Any]:
+        def apply(data: dict[str, Any]) -> dict[str, Any]:
+            digest = token_hash(refresh_token)
+            rec = data["tokens"].get(digest)
+            if not isinstance(rec, dict) or rec.get("kind") != "refresh" or rec.get("client_id") != client_id:
+                return _err("invalid_grant", "refresh token is not valid")
+            grant = data["grants"].get(rec.get("grant_id"))
+            if not isinstance(grant, dict) or grant.get("revoked"):
+                return _err("invalid_grant", "refresh token is not valid")
+            if rec.get("rotated"):
+                grant["revoked"] = True
+                return _err("invalid_grant", "refresh token has already been used")
+            if float(rec.get("expires_at", 0)) <= _now():
+                return _err("invalid_grant", "refresh token is not valid")
+            if not _resource_ok(resource, expected_resource, str(rec.get("resource") or "")):
+                return _err("invalid_target", "resource is not this server")
+            rec["rotated"] = True
+            access, refresh, expires_in = self._issue_tokens(data, grant)
+            return _ok(access, refresh, expires_in)
+
+        return self._mutate(apply)
+
+    def _issue_tokens(self, data: dict[str, Any], grant: dict[str, Any]) -> tuple[str, str, int]:
+        access = secrets.token_urlsafe(32)
+        refresh = secrets.token_urlsafe(32)
+        now = int(_now())
+        # Reuse tombstones are kept until this instant, and rotation moves it forward.
+        grant["tokens_valid_until"] = now + self.refresh_ttl
+        resource = grant["resource"]
+        client_id = grant["oauth_client_id"]
+        data["tokens"][token_hash(access)] = {
+            "kind": "access",
+            "grant_id": grant["id"],
+            "client_id": client_id,
+            "resource": resource,
+            "expires_at": now + self.access_ttl,
+            "rotated": False,
+        }
+        data["tokens"][token_hash(refresh)] = {
+            "kind": "refresh",
+            "grant_id": grant["id"],
+            "client_id": client_id,
+            "resource": resource,
+            "expires_at": now + self.refresh_ttl,
+            "rotated": False,
+        }
+        return access, refresh, self.access_ttl
+
+    def verify_access(self, raw: str) -> tuple[str, int, str] | None:
+        """Return `(bot client id, expires_at, resource)` for a live access token."""
+        found: tuple[str, int, str] | None = None
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal found
+            rec = data["tokens"].get(token_hash(raw))
+            if not isinstance(rec, dict) or rec.get("kind") != "access":
+                return
+            if float(rec.get("expires_at", 0)) <= _now():
+                return
+            grant = data["grants"].get(rec.get("grant_id"))
+            if not isinstance(grant, dict) or grant.get("revoked"):
+                return
+            bot = grant.get("bot_client_id")
+            if not isinstance(bot, str) or not bot:
+                return
+            found = (bot, int(rec["expires_at"]), str(rec.get("resource") or ""))
+
+        self._mutate(apply)
+        return found
+
+    def list_grants(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+
+        def apply(data: dict[str, Any]) -> None:
+            for grant in data["grants"].values():
+                if isinstance(grant, dict):
+                    rows.append(
+                        {
+                            "id": grant.get("id"),
+                            "bot_client_id": grant.get("bot_client_id"),
+                            "oauth_client_id": grant.get("oauth_client_id"),
+                            "redirect_uri": grant.get("redirect_uri"),
+                            "created_at": grant.get("created_at"),
+                            "revoked": bool(grant.get("revoked")),
+                        }
+                    )
+
+        if not self.path.is_file():
+            return []
+        self._mutate(apply)
+        rows.sort(key=lambda row: (bool(row["revoked"]), str(row["created_at"])))
+        return rows
+
+    def revoke(self, target: str) -> int:
+        """Revoke one grant id, or every active grant bound to a bot client id."""
+        count = 0
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal count
+            grants = [g for g in data["grants"].values() if isinstance(g, dict)]
+            by_id = [g for g in grants if g.get("id") == target]
+            chosen = by_id or [g for g in grants if g.get("bot_client_id") == target]
+            for grant in chosen:
+                if not grant.get("revoked"):
+                    grant["revoked"] = True
+                    count += 1
+
+        if not self._ready and not self.path.is_file():
+            return 0
+        self._mutate(apply)
+        return count
+
+    def revoke_bot(self, bot_client_id: str) -> int:
+        return self.revoke(bot_client_id)
+
+
+def revoke_bot_if_present(data_dir: Path, bot_client_id: str) -> int:
+    """Revoke grants for a bot when OAuth state exists. Does not create the directory."""
+    state = data_dir / "oauth" / "state.json"
+    if not state.is_file() or state.is_symlink():
+        return 0
+    return OAuthStore(data_dir, create=False).revoke_bot(bot_client_id)
+
+
+def _resource_ok(presented: str, expected: str, stored: str) -> bool:
+    if not presented:
+        return False
+    got = _norm_resource(presented)
+    return got == _norm_resource(expected) and got == _norm_resource(stored)
+
+
+def _err(error: str, description: str) -> dict[str, Any]:
+    return {"ok": False, "error": error, "error_description": description}
+
+
+def _ok(access: str, refresh: str, expires_in: int) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "access_token": access,
+        "refresh_token": refresh,
+        "expires_in": expires_in,
+        "token_type": "Bearer",
+        "scope": "mcp",
+    }
+

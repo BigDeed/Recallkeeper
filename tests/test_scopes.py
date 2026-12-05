@@ -1,0 +1,421 @@
+"""Memory scopes: shared, private, project and session memories, expiry, and the token rules
+that make them hold (see scopes.py).
+
+Bots and the owner come from the invented test profile: robin is the owner, pike, otto and
+bram are ordinary bots.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from recallkeeper_mcp import migrations
+from recallkeeper_mcp.client_policy import (
+    FLEET_DEFAULT,
+    ClientPolicy,
+    _parse_policy_body,
+    install_policies,
+    load_policy_json,
+)
+from recallkeeper_mcp.config import Settings, load_settings
+from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.migrations import applied_versions, rollback_migration
+from recallkeeper_mcp.policy_enforcement import policy_test_override
+from recallkeeper_mcp.scopes import (
+    ScopeError,
+    WriteScope,
+    call_scope,
+    resolve_write_scope,
+    shared_only_sql,
+)
+from recallkeeper_mcp.server import create_mcp_server
+from recallkeeper_mcp.store import MemoryStore
+from recallkeeper_mcp.token_admin import TokenError, issue_token
+from recallkeeper_mcp.upkeep import run_upkeep
+
+PRIVATE = WriteScope("private")
+
+
+def _ago(hours: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).replace(microsecond=0).isoformat()
+
+
+def _ids(rows: list[dict]) -> list[str]:
+    return [r["id"] for r in rows]
+
+
+def _hidden(store: MemoryStore, mid: str, viewer: str, client_id: str = "fleet") -> None:
+    """A row the viewer may not read fails exactly like a missing one."""
+    with pytest.raises(ValueError, match="Memory not found"):
+        store.history(mid, viewer=viewer, client_id=client_id)
+
+
+def _remember(store: MemoryStore, text: str, bot: str, where: WriteScope | None = None, **kw) -> str:
+    return store.remember_detailed(text, "fact", bot, write_scope=where, **kw)["id"]
+
+
+def _project_policy(client_id: str, bot: str, projects: set[str] | None) -> ClientPolicy:
+    return ClientPolicy(
+        client_id=client_id, allowed_bots=frozenset({bot}), owner_words=False,
+        sensitivity_read=frozenset(), write=True, tools_denied=frozenset(),
+        projects=None if projects is None else frozenset(projects),
+    )
+
+
+# ------------------------------------------------------------------ writing a scope
+
+
+def test_write_scope_from_arguments() -> None:
+    assert resolve_write_scope(None, project=None, session=None, ttl_hours=None) == WriteScope()
+    assert resolve_write_scope(None, project="garden", session=None, ttl_hours=None) == WriteScope(
+        "project", "garden"
+    )
+    assert resolve_write_scope("private", project=None, session=None, ttl_hours=None).scope == "private"
+    session = resolve_write_scope("session", project=None, session="run-1", ttl_hours=None)
+    assert session.scope == "session" and session.key == "run-1" and session.expires_at
+    with pytest.raises(ScopeError, match="needs the session argument"):
+        resolve_write_scope("session", project=None, session=None, ttl_hours=None)
+    with pytest.raises(ScopeError, match="Unknown scope"):
+        resolve_write_scope("team", project=None, session=None, ttl_hours=None)
+    with pytest.raises(ScopeError, match="ttl_hours"):
+        resolve_write_scope(None, project=None, session=None, ttl_hours=0)
+    with pytest.raises(ScopeError, match="takes no project"):
+        WriteScope("shared", "garden")
+
+
+def test_every_existing_row_is_shared_and_never_expires(store: MemoryStore) -> None:
+    mid = store.remember("The ladder is in the garage", "fact", "pike")
+    row = store._conn.execute("SELECT scope, scope_key, expires_at FROM memories WHERE id = ?", (mid,)).fetchone()
+    assert tuple(row) == ("shared", None, None)
+    item = store.recall("ladder", viewer="otto")[0]
+    assert item["scope"] == "shared" and "expires_at" not in item and "project" not in item
+
+
+def test_without_scoped_rows_reads_run_the_old_sql(store: MemoryStore) -> None:
+    """The scope gate is left out until a row needs it, so an install that never uses scopes
+    reads exactly as before."""
+    store.remember("The ladder is in the garage", "fact", "pike")
+    before = store._visible_clause("otto", "fleet")
+    assert "scope" not in before[0] and "expires_at" not in before[0]
+    _remember(store, "Pike's scratch note", "pike", PRIVATE)
+    after = store._visible_clause("otto", "fleet")
+    assert "scope" in after[0] and "expires_at" in after[0]
+
+
+# ------------------------------------------------------------------ private
+
+
+def test_private_rows_are_for_their_writer_and_the_owner(store: MemoryStore) -> None:
+    shared = store.remember("The ladder is in the garage", "fact", "pike")
+    mine = _remember(store, "Pike keeps a spare ladder key", "pike", PRIVATE)
+    assert set(_ids(store.recall("ladder", viewer="pike"))) == {shared, mine}
+    assert _ids(store.recall("ladder", viewer="otto")) == [shared]
+    assert _ids(store.recall("ladder")) == [shared]
+    assert set(_ids(store.recall("ladder", viewer="robin"))) == {shared, mine}
+    # Lookups by id hold the same line.
+    assert store.history(mine, viewer="pike")
+    _hidden(store, mine, "otto")
+    with pytest.raises(ValueError, match="Memory not found"):
+        store.forget(mine, "not needed", "otto")
+    with pytest.raises(ValueError, match="Memory not found"):
+        store.supersede(mine, "Otto's version", "otto")
+
+
+def test_a_privileged_bot_does_not_read_another_bots_private_rows(store: MemoryStore) -> None:
+    """Privilege is about sensitivity classes; private is about who a note is for."""
+    mine = _remember(store, "Pike keeps a spare ladder key", "pike", PRIVATE)
+    assert mine not in _ids(store.recall("ladder", viewer="juno"))
+    _hidden(store, mine, "juno")
+
+
+def test_private_scope_does_not_lower_sensitivity(store: MemoryStore) -> None:
+    store.remember_detailed(
+        "Pike's dentist visit notes", "fact", "pike", sensitivity="medical", write_scope=PRIVATE
+    )
+    assert _ids(store.recall("dentist", viewer="pike"))
+    assert _ids(store.recall("dentist", viewer="robin"))
+    assert not _ids(store.recall("dentist", viewer="otto"))
+
+
+# ------------------------------------------------------------------ project
+
+
+def test_project_rows_are_listed_only_in_their_project(store: MemoryStore) -> None:
+    shared = store.remember("Water the tomatoes every morning", "fact", "pike")
+    garden = _remember(store, "Water the tomato seedlings twice", "pike", WriteScope("project", "garden"))
+    other = _remember(store, "Water the tomato plants in the lab", "otto", WriteScope("project", "lab"))
+    assert _ids(store.recall("tomato", viewer="bram")) == [shared]
+    with call_scope(project="garden"):
+        assert set(_ids(store.recall("tomato", viewer="bram"))) == {shared, garden}
+    with call_scope(project="lab"):
+        assert set(_ids(store.recall("tomato", viewer="bram"))) == {shared, other}
+    # A lookup by id needs no project: the id shows the caller already found it.
+    assert store.history(garden, viewer="bram")
+
+
+def test_a_token_limited_to_projects_never_reads_another(store: MemoryStore) -> None:
+    lab = _remember(store, "The lab door code is on the board", "otto", WriteScope("project", "lab"))
+    install_policies({"fleet": FLEET_DEFAULT, "gardener": _project_policy("gardener", "bram", {"garden"})})
+    try:
+        with call_scope(project="lab"):
+            assert _ids(store.recall("lab door", viewer="bram", client_id="gardener")) == []
+        _hidden(store, lab, "bram", client_id="gardener")
+        with pytest.raises(ScopeError, match="may not write to project 'lab'"):
+            _remember(store, "A lab note", "bram", WriteScope("project", "lab"), client_id="gardener")
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+
+
+# ------------------------------------------------------------------ session and expiry
+
+
+def test_session_rows_are_one_agents_and_only_in_that_session(store: MemoryStore) -> None:
+    run = _remember(store, "Draft reply is in the outbox", "pike", WriteScope("session", "run-1", _ago(-2)))
+    assert _ids(store.recall("draft reply", viewer="pike")) == []
+    with call_scope(session="run-1"):
+        assert _ids(store.recall("draft reply", viewer="pike")) == [run]
+        assert _ids(store.recall("draft reply", viewer="otto")) == []
+    with call_scope(session="run-2"):
+        assert _ids(store.recall("draft reply", viewer="pike")) == []
+    assert store.history(run, viewer="pike")
+    _hidden(store, run, "otto")
+
+
+def test_expired_rows_are_hidden_at_once_and_forgotten_by_upkeep(store: MemoryStore) -> None:
+    old = _remember(store, "Draft reply is in the outbox", "pike", WriteScope("session", "run-1", _ago(1)))
+    live = _remember(store, "The kettle is descaled", "pike", WriteScope("shared", None, _ago(-5)))
+    with call_scope(session="run-1"):
+        assert _ids(store.recall("draft reply", viewer="pike")) == []
+    _hidden(store, old, "pike")
+    assert _ids(store.recall("kettle", viewer="otto")) == [live]
+    out = run_upkeep(store)
+    assert out["expired"] == {"forgotten": 1}
+    row = store._conn.execute("SELECT forgotten_at, forget_reason FROM memories WHERE id = ?", (old,)).fetchone()
+    assert row["forgotten_at"] and row["forget_reason"] == "expired"
+    assert store._conn.execute("SELECT forgotten_at FROM memories WHERE id = ?", (live,)).fetchone()[0] is None
+
+
+# ------------------------------------------------------------------ duplicates and supersede
+
+
+def test_a_duplicate_is_only_one_in_the_same_scope(store: MemoryStore) -> None:
+    text = "The spare key is under the blue pot"
+    shared = store.remember(text, "fact", "pike")
+    mine = _remember(store, text, "pike", PRIVATE)
+    assert mine != shared
+    assert _remember(store, text, "pike", PRIVATE) == mine
+    theirs = _remember(store, text, "otto", PRIVATE)
+    assert theirs not in (mine, shared)
+    garden = _remember(store, text, "pike", WriteScope("project", "garden"))
+    assert garden not in (mine, shared)
+    assert _remember(store, text, "otto", WriteScope("project", "garden")) == garden
+
+
+def test_supersede_keeps_the_scope(store: MemoryStore) -> None:
+    old = _remember(store, "Seedlings go out in May", "pike", WriteScope("project", "garden"))
+    out = store.supersede_detailed(old, "Seedlings go out in June", "pike")
+    assert (out["scope"], out["expires_at"]) == ("project", None)
+    row = store._conn.execute("SELECT scope, scope_key FROM memories WHERE id = ?", (out["id"],)).fetchone()
+    assert tuple(row) == ("project", "garden")
+
+
+def test_responses_carry_the_scope(store: MemoryStore) -> None:
+    new = store.remember_detailed("Seedlings go out in May", "fact", "pike", write_scope=PRIVATE)
+    dup = store.remember_detailed("Seedlings go out in May", "fact", "pike", write_scope=PRIVATE)
+    assert new["scope"] == dup["scope"] == "private" and dup["duplicate"]
+    assert set(new) == set(dup)
+
+
+# ------------------------------------------------------------------ jobs that every agent sees
+
+
+def test_ingest_stores_a_shared_row_beside_a_private_one(store: MemoryStore) -> None:
+    text = "The router password hint is on the fridge"
+    mine = _remember(store, text, "pike", PRIVATE)
+    res = store.ingest([{"content": text, "source_ref": "file:notes.md"}], default_bot="pike")
+    stored = res["results"][0]
+    assert stored["outcome"] == "imported" and stored["id"] != mine
+
+
+def test_shared_only_jobs_skip_scoped_and_expiring_rows(store: MemoryStore) -> None:
+    keep = store.remember("Shared fact about the shed", "fact", "pike")
+    _remember(store, "Private fact about the shed", "pike", PRIVATE)
+    _remember(store, "Expiring fact about the shed", "pike", WriteScope("shared", None, _ago(-3)))
+    rows = store._conn.execute(f"SELECT m.id FROM memories m WHERE 1{shared_only_sql('m')}").fetchall()
+    assert [r[0] for r in rows] == [keep]
+
+
+# ------------------------------------------------------------------ migration 10
+
+
+def test_migration_10_round_trip(tmp_data: Path, disabled_embeddings: EmbeddingService) -> None:
+    db = tmp_data / "rt10.db"
+    store = MemoryStore(db, disabled_embeddings)
+    try:
+        conn = store._conn
+        shared = store.remember("The ladder is in the garage", "fact", "pike")
+        rollback_migration(conn, 10)
+        v9_schema = sorted(r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
+        migrations.apply_migrations(conn, db)
+        assert applied_versions(conn)[-1] == 10
+        mine = _remember(store, "Pike keeps a spare ladder key", "pike", PRIVATE)
+        rollback_migration(conn, 10)
+        assert applied_versions(conn)[-1] == 9
+        assert sorted(r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")) == v9_schema
+        rows = {r["id"]: r for r in conn.execute("SELECT id, forgotten_at, forget_reason FROM memories")}
+        # Nothing private is left readable by code that has no scopes.
+        assert rows[shared]["forgotten_at"] is None
+        assert rows[mine]["forgotten_at"] and "scopes" in rows[mine]["forget_reason"]
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ policies and tokens
+
+
+def test_policy_projects_key() -> None:
+    base = {"allowed_bots": ["pike"]}
+    assert _parse_policy_body("pike", base).projects is None
+    policy = _parse_policy_body("pike", {**base, "projects": ["Garden"]})
+    assert policy.projects == frozenset({"garden"}) and policy.default_project == "garden"
+    assert _parse_policy_body("pike", {**base, "projects": []}).projects == frozenset()
+    with pytest.raises(ValueError, match="Invalid projects entry"):
+        _parse_policy_body("pike", {**base, "projects": ["no spaces"]})
+
+
+def test_token_issue_writes_projects(tmp_path: Path) -> None:
+    out = issue_token("pike", tokens_dir=tmp_path / "tokens", projects=["garden", "lab"])
+    data = json.loads(Path(out["policy_file"]).read_text())
+    assert data["projects"] == ["garden", "lab"]
+    assert load_policy_json(Path(out["policy_file"]), "pike").projects == frozenset({"garden", "lab"})
+    plain = issue_token("otto", tokens_dir=tmp_path / "tokens")
+    assert "projects" not in json.loads(Path(plain["policy_file"]).read_text())
+    with pytest.raises(TokenError, match="Invalid project"):
+        issue_token("bram", tokens_dir=tmp_path / "tokens", projects=["Not OK"])
+
+
+def test_session_ttl_setting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("RECALLKEEPER_SESSION_TTL_HOURS", raising=False)
+    assert load_settings().session_ttl_hours == 24.0
+    monkeypatch.setenv("RECALLKEEPER_SESSION_TTL_HOURS", "6")
+    assert load_settings().session_ttl_hours == 6.0
+    monkeypatch.setenv("RECALLKEEPER_SESSION_TTL_HOURS", "soon")
+    settings = load_settings()  # other commands still run
+    with pytest.raises(ScopeError, match="RECALLKEEPER_SESSION_TTL_HOURS"):
+        _ = settings.session_ttl_hours
+
+
+# ------------------------------------------------------------------ through the tools
+
+
+@pytest.fixture
+def mcp(store: MemoryStore, tmp_data: Path):
+    settings = Settings(
+        data_dir=tmp_data, token_file=tmp_data / "token", host="127.0.0.1", port=47994,
+        max_content_bytes=65536, rate_limit_per_minute=1000, session_ttl="2",
+    )
+    return create_mcp_server(settings, store, stdio=True)
+
+
+async def _call(mcp, policy: ClientPolicy, name: str, args: dict) -> dict:
+    with policy_test_override(policy):
+        res = await mcp.call_tool(name, args)
+    return res[1] if isinstance(res, tuple) else res
+
+
+async def test_tools_write_and_read_a_project(mcp, store: MemoryStore) -> None:
+    fleet = FLEET_DEFAULT
+    out = await _call(mcp, fleet, "remember", {
+        "content": "Seedlings go out in May", "kind": "fact", "source_bot": "pike", "project": "garden",
+    })
+    assert out["scope"] == "project" and out["expires_at"] == ""
+    plain = await _call(mcp, fleet, "recall", {"query": "seedlings", "as_bot": "otto"})
+    assert plain["results"] == []
+    found = await _call(mcp, fleet, "recall", {"query": "seedlings", "as_bot": "otto", "project": "garden"})
+    assert [r["id"] for r in found["results"]] == [out["id"]]
+    assert found["results"][0]["project"] == "garden"
+    answer = await _call(mcp, fleet, "ask", {"question": "When do seedlings go out?", "project": "garden"})
+    assert answer["answer"] is not None
+    brief = await _call(mcp, fleet, "brief", {"project": "garden"})
+    assert "Seedlings" in json.dumps(brief["recent"])
+
+
+async def test_tools_session_memory_expires_by_the_setting(mcp, store: MemoryStore) -> None:
+    out = await _call(mcp, FLEET_DEFAULT, "remember", {
+        "content": "Draft reply is in the outbox", "kind": "note", "source_bot": "pike",
+        "scope": "session", "session": "run-7",
+    })
+    expires = datetime.fromisoformat(out["expires_at"])
+    assert timedelta(hours=1.9) < expires - datetime.now(timezone.utc) <= timedelta(hours=2)
+    found = await _call(mcp, FLEET_DEFAULT, "recall", {"query": "draft", "as_bot": "pike", "session": "run-7"})
+    assert [r["id"] for r in found["results"]] == [out["id"]]
+    with pytest.raises(Exception, match="needs the session argument"):
+        await _call(mcp, FLEET_DEFAULT, "remember", {
+            "content": "A session note", "kind": "note", "source_bot": "pike", "scope": "session",
+        })
+
+
+async def test_tools_enforce_a_tokens_projects(mcp, store: MemoryStore) -> None:
+    gardener = _project_policy("gardener", "bram", {"garden"})
+    install_policies({"fleet": FLEET_DEFAULT, "gardener": gardener})
+    try:
+        with pytest.raises(Exception, match="may not use project 'lab'"):
+            await _call(mcp, gardener, "recall", {"query": "x", "project": "lab"})
+        # One allowed project: the token works in it without naming it.
+        out = await _call(mcp, gardener, "remember", {
+            "content": "Compost turns every week", "kind": "fact", "source_bot": "bram",
+            "scope": "project",
+        })
+        assert out["scope"] == "project"
+        found = await _call(mcp, gardener, "recall", {"query": "compost"})
+        assert [r["id"] for r in found["results"]] == [out["id"]]
+        # Fleet sees it only in the garden.
+        assert (await _call(mcp, FLEET_DEFAULT, "recall", {"query": "compost"}))["results"] == []
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+
+
+async def test_a_per_agent_token_cannot_claim_another_agent(mcp, store: MemoryStore) -> None:
+    """Identity is the token's: a per-agent token cannot write or read as someone else, so
+    private rows written through one are really that agent's."""
+    pike = dataclasses.replace(_project_policy("pike", "pike", None))
+    install_policies({"fleet": FLEET_DEFAULT, "pike": pike})
+    try:
+        mine = await _call(mcp, pike, "remember", {
+            "content": "Pike keeps a spare ladder key", "kind": "fact", "source_bot": "pike",
+            "scope": "private",
+        })
+        with pytest.raises(Exception, match="may not use as_bot"):
+            await _call(mcp, pike, "recall", {"query": "ladder", "as_bot": "otto"})
+        with pytest.raises(Exception, match="may not use source_bot"):
+            await _call(mcp, pike, "remember", {
+                "content": "Otto said so", "kind": "fact", "source_bot": "otto", "scope": "private",
+            })
+        found = await _call(mcp, pike, "recall", {"query": "ladder"})
+        assert [r["id"] for r in found["results"]] == [mine["id"]]
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+
+
+def test_a_v9_file_opens_with_every_row_shared(tmp_data: Path, disabled_embeddings: EmbeddingService) -> None:
+    db = tmp_data / "v9.db"
+    store = MemoryStore(db, disabled_embeddings)
+    ids = [store.remember(f"Fact number {n} about the shed", "fact", "pike") for n in range(3)]
+    rollback_migration(store._conn, 10)
+    store.close()
+    conn = sqlite3.connect(db)
+    assert "scope" not in {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+    conn.close()
+    reopened = MemoryStore(db, disabled_embeddings)
+    try:
+        assert applied_versions(reopened._conn)[-1] == 10
+        assert set(_ids(reopened.recall("shed", viewer="otto"))) == set(ids)
+    finally:
+        reopened.close()

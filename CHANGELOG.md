@@ -1,0 +1,600 @@
+# Changelog
+
+Each entry says what changed, why, the files, the tests, the risks and what a connected bot
+sees differently.
+
+## Unreleased
+
+### Test data and docs cleaned for a public release
+
+**What.** The test suite's site profile, household fixture and test strings no longer echo a
+real install. Most bot ids in the fixture fleet are renamed (the suite now uses, for example,
+`the-curator`, `quartermaster`, `abacus`, `wrench`, `forager`, `the-steward` and
+`switchboard`), and so are the seed entities' car, app and project names, place names, a
+street word, a bank word and phone numbers (now in the reserved 555-01xx range). The README's example mount path for the
+off-device drive is now `/media/backup`, the same as the env example.
+
+**Why.** The repository is being prepared for a public copy, and the project rule is that
+nothing personal goes in the repo: no real names, addresses, hostnames or bot fleets.
+
+**Files.** `tests/fixtures/profile.toml`, `tests/fixtures/household.py`,
+`tests/fixtures/human_questions.jsonl`, 33 test modules, README.
+
+**Tests.** No behavior change; the full suite passes with the renamed data.
+
+**Risks.** None at runtime: source code is unchanged. A test written against the old fixture
+names needs the new ones.
+
+**Bot-visible behavior.** None.
+
+### Bots check before they ask the owner, and the owner's newest answer wins
+
+**What.**
+
+- **Newest answer wins (ask rule 15).** A memory tagged `owner-answer` (or `settled-answer`), or
+  a fact, preference or event in the owner's own words, is the owner's answer to a question.
+  When such an answer matches the question by meaning (at recall's hard floor, within
+  `ASK_ANSWER_MARGIN` of the best candidate, and with a question word that is not a name),
+  `ask` quotes the newest answer to that same question first. Older notes on the topic and
+  answers to other questions no longer lower it: the base is `sure`, and the older-best rule
+  and the age cap do not apply. A newer note about the same item, a dispute, and the other
+  match-quality rules still lower it as before. Two answers count as answers to one question
+  only when they share a topic and the newer one has every question word the first one
+  matched, so "title at the first store" never takes over "title at the second store" even
+  under one broad subject. The owner's rules and decisions keep their own path (owner lift,
+  rules 6 and 11, owner updates).
+- **Check before asking.** `ask` returns a new top-level boolean `answered`: true when rule 15
+  quoted the owner's answer at `sure` with no dispute. The server instructions now tell every
+  bot to call `ask` with the question first, not to ask when `answered` is true, and to save
+  the owner's reply at once with the tag `owner-answer`. The `remember` and `ask` tool
+  descriptions say the same. No new tool: `ask` is already in the core set of six and already
+  the tool the instructions send bots to before asking, so a separate check tool would cost
+  every agent another schema on every connect for the same search.
+
+**Why.** Bots kept asking the owner questions he had already answered. In the reported case
+the answer had only been kept in one chat's notes; once saved, `ask` still came back "not sure",
+because two answers to other questions saved a second later under the same broad subject
+counted as "a newer note about the same thing". Nothing told a bot that a reply should be
+saved as the owner's answer, or how to see that a question was already settled.
+
+**Files.** `ask.py` (`ANSWER_TAG`, `ANSWER_TAGS`, `ASK_ANSWER_MARGIN`, `is_owner_answer`,
+`same_question`, `answer_first`, rule 15 in `decide_confidence`, `answered` in `build_ask` and
+`_dont_know`), `server.py` (instructions, `ask` and `remember` descriptions), README.
+
+**Tests.** `tests/test_owner_answers.py` (new): the reported case in invented form (old
+timeline notes, then the answer saved with two sibling answers under one subject: sure and
+answered), newest answer wins over an older answer, a sibling answer never takes over, the
+owner's own words count, the older tag name and any case count, a newer bot note still lowers
+(with and without a shared subject), an answer on another matter is not lifted over a better
+note, words only (search by meaning off) is never answered, nothing found is not answered,
+`is_owner_answer`, and the instructions. `test_ask_review.py` pins the new key;
+`test_r3a.py`'s sources test now expects the owner-answer why for the owner's fact (same
+confidence); `test_ask_brief.py` instructions needles. The real-model suite (`-m model`) was
+not run: the model could not be downloaded here.
+
+**Bot-visible behavior.** `ask` responses gain `answered` (false on "don't know" and
+"unavailable" too). A question the owner already answered comes back `sure` with a why that
+says it is the owner's answer. The instructions change in three places (check first, tag the
+answer, a shorter secrets line to stay under the word budget).
+
+**Risks.** The tag is the writing bot's own say-so, like `owner_quotes`: a bot that tags a
+wrong note as the owner's answer makes `ask` quote it as `sure` for that question until a newer
+answer or note replaces it. It never creates or changes a rule, and the series, dispute and
+newer-note rules still apply. The `same_question` word test can keep a reworded later answer
+that drops a question word from replacing an earlier one; then the earlier answer is quoted and
+the newer one is not counted against it. Thresholds were checked with the test embedder only.
+No schema change. Rollback: revert.
+
+### Three fixes before the owner-updates release goes live
+
+**What.**
+
+- **Only trusted writers replace a rule on their own.** Newer owner words retire an older rule,
+  decision or preference without asking only when the row was written through an owner-level
+  token, or through a quoting token (`owner_quotes`) whose policy also has the new key
+  `"quotes_replace_rules": true` (`recallkeeper token-issue NAME --owner-quotes
+  --quotes-replace-rules`). Any other quoted change of mind, and any row with no recorded
+  writer (`written_by` empty), raises a review card as before and the older rule stays
+  current. `audit` reads `written_by`; `owner_updates.is_owner_update` checks it through the new
+  `client_policy.may_replace_owner_rules`. `recallkeeper audit`, `upkeep`, `ingest` and
+  `ingest-inbox` now load the token policies, as the server does, so the nightly pass knows
+  which tokens are trusted.
+- **The nightly owner-updates pass starts as a dry run.** Unless
+  `RECALLKEEPER_OWNER_UPDATES=1`, the `owner_updates` upkeep job only reports
+  `{"dry_run": true, "would_replace": N}` and changes nothing. A write of the owner's words still
+  replaces what it changes at once. `apply_owner_updates` gains `dry_run`.
+- **A future `created_at` is clamped.** A `created_at` more than a day ahead of the server
+  clock is stored as the write time, and the write response carries a warning saying so.
+  Within a day ahead is kept, for a date-only value from a client east of UTC.
+
+**Why.** The review before deploying the owner-updates release found three ways it could change
+the owner's rules without the owner. A token with `owner_quotes` only has to send some
+`source_ref` to store owner words, and nothing checks the reference, so a bot that was misled
+could have retired one of the owner's rules. The first nightly run on an existing store would
+have looked at every old pair at once, including rows an older migration labeled as the
+owner's words from their text. And a mistyped future year would have made a row look newer
+than every later correction.
+
+**Files.** `client_policy.py` (`quotes_replace_rules`, `may_replace_owner_rules`),
+`owner_updates.py`, `audit.py`, `upkeep.py`, `store.py` (`FUTURE_CREATED_AT_SLACK`),
+`token_admin.py`, `cli.py`, README.
+
+**Tests.** `tests/test_owner_updates.py`: a quoting token raises a card instead of replacing
+(the reproduced case), with `quotes_replace_rules` it replaces, a row with no writer never
+replaces on its own, `may_replace_owner_rules`, strict parsing of the new key, `token-issue`,
+the CLI loads token policies, the nightly dry run and `RECALLKEEPER_OWNER_UPDATES=1`, and a write
+still replaces without the switch. Three existing tests turn the nightly switch on or record the
+writer, and `test_created_at.py` pins the clock for its New Year's Eve case.
+`tests/test_future_created_at.py`: far future clamped with a warning, within a day kept,
+past kept.
+
+**Bot-visible behavior.** A bot on a quoting token without `quotes_replace_rules` sees its
+quoted change of mind stored as the owner's words but not replacing the older rule; the owner
+gets a review card instead. A write with a far-future `created_at` gets a warning. Response
+shapes are unchanged.
+
+**Risks.** An assistant that was set up with `owner_quotes` to replace rules without asking
+(the earlier release) now needs `"quotes_replace_rules": true` as well, or its changes become
+cards. Older owner-words rows with no `written_by` no longer replace anything on their own.
+The nightly job does nothing until the owner sets `RECALLKEEPER_OWNER_UPDATES=1`. The
+pre-existing gap that any write token may `supersede` or `forget` an owner rule directly is not
+changed here. No schema change. Rollback: revert.
+
+### The owner's newer words replace an older rule on their own, and a bot may quote the owner
+
+**What.**
+
+- **Owner updates.** When a new rule, decision or preference in the owner's own words
+  (`provenance=owner_words`) contradicts an older rule, decision or preference (or a note that
+  asked to be one) and was written on a later day (UTC), the older one is superseded on its own.
+  It stays in history, any open conflict flag for the pair is closed as obsolete, and an
+  `owner_update` receipt is written. `undo` puts the older one back and blocks that pair
+  (`owner_update:<old>:<new>` in `summary_state`), so it is never replaced on its own again and
+  the next audit asks the owner. This runs right after `remember` or `supersede` stores such a
+  row (for that row only, in a transaction of its own, never failing the write), and as the new
+  `owner_updates` job of the nightly upkeep. The audit no longer raises a conflict flag for such
+  a pair. Still a card: same-day contradictions, two bot notes, a bot note against an owner rule,
+  plain facts, medical or id rows, and the weak "different amounts" pairs.
+- **`owner_quotes` policy.** A token whose policy has `"owner_quotes": true` keeps
+  `provenance=owner_words` on `remember`, `supersede` and `ingest` when the call sends a
+  non-blank `source_ref`; without one the write is stored as `bot_inferred`, as before. Unlike
+  `owner_words` it does not make the token owner-level (no `undo`, no rejected values, no
+  writer in `history`), and it never lets a token write as the owner's own bot id.
+  `recallkeeper token-issue NAME --owner-quotes` writes the key; the key is left out when not
+  set, so a policy file still loads on an older server.
+- **Server instructions.** One sentence: when the owner changes their mind, supersede the old
+  memory without asking which is right. Two short phrases were cut to stay under 460 words.
+
+**Why.** A bot that saw the owner say something new about a rule stored before would ask the
+owner which one was right, and the audit would raise a conflict card for the same pair. The
+owner's newer words are the answer, so the question only cost the owner time. And an assistant
+the owner talks to directly could not save the owner's own words as a rule: its token either had
+no `owner_words` (the rule became a note, and an "unverified rule" card) or full owner-level
+rights.
+
+**Files.** `owner_updates.py` (new), `audit.py` (scan keeps owner-update pairs apart, `focus`
+to compare one row), `store.py` (`_after_owner_write` after `remember_detailed` and
+`supersede_detailed`, stats count), `receipts.py` (`owner_update` kind and undo), `upkeep.py`,
+`client_policy.py`, `policy_enforcement.py`, `token_admin.py`, `cli.py`, `server.py`
+(instructions, docstrings, `source_ref` passed to the provenance check), README.
+
+**Tests.** `tests/test_owner_updates.py`: replaced on write (value change and reversal), a bot
+note asked to be a rule is replaced, same-day, two bot notes, bot note against owner rule, plain
+facts and medical rows stay cards, undo restores and blocks, undo refuses when the older row
+changed again, upkeep replaces and closes an open flag, a twice-changed rule becomes a chain,
+the pair rules, the `owner_quotes` policy (keep with source_ref, drop without, not owner-level,
+strict parsing, `token-issue`), and the instructions sentence. `test_audit.py` and
+`test_series.py`: the two tests that expected a card for an owner's changed decision now use
+the same day, which still raises one.
+
+**Bot-visible behavior.** `remember` and `supersede` responses may carry a warning
+`replaces <id>: ...` when the write retired an older memory; the response shape is unchanged.
+`receipts` may list `owner_update`. Fewer conflict cards. The instructions gain one sentence.
+
+**Risks.** The audit's contradiction checks decide what counts as a change of mind, so a false
+positive (two different owner rules on one topic that differ in an amount or read as a
+reversal) retires the older one without asking. It stays in history, the receipt names it and
+`undo` brings it back. Only shared rows of normal sensitivity are touched. No schema change.
+Rollback: revert; rows already replaced stay superseded until undone. `owner_quotes` lets a
+token write the owner's words on its own say-so (with a reference); give it only to assistants
+the owner talks to directly.
+
+### Optional OAuth 2.1 sign-in for remote MCP clients
+
+**What.** HTTP mode can run an OAuth 2.1 authorization server for clients that will not send a static bearer token (Claude custom connectors). It is off unless `RECALLKEEPER_OAUTH=1`. With it off, the 401 stays a plain `Bearer` challenge and `/.well-known/oauth-protected-resource` stays absent. With it on, the server publishes protected-resource metadata (RFC 9728), authorization-server metadata (RFC 8414) and an OpenID-style discovery document, under the public base path (default `/mcp`) and at the root `/.well-known` locations. The `/mcp` 401 then includes `resource_metadata`. Public clients register dynamically (RFC 7591) against an allowlist. The authorization-code grant uses PKCE S256, checks `resource` (RFC 8707) and echoes `state`. The token endpoint issues a one-hour access token and a rotating refresh token. Presenting a code or a refresh token again revokes that grant, including after the row's own expiry, for as long as the grant still has a live token. The consent page requires an existing bot token or a configured owner passphrase and binds the grant to that one bot client, so the access token uses that client's existing policy. `recallkeeper oauth-list` and `recallkeeper oauth-revoke` manage grants. `token-revoke` revokes them too. `RECALLKEEPER_ALLOWED_ORIGINS` can allow a browser Origin such as `https://claude.ai` without adding it to the default list.
+
+**Why.** Claude's custom connector shows "Sign-in required" and does not send a request to a server that only accepts a static bearer token. The discovery and token endpoints have to be real, and they have to be reachable on a proxy that may only publish the `/mcp` prefix. Existing installs must not change until an operator opts in.
+
+**Files.** `oauth_config.py`, `oauth_store.py`, `oauth_flow.py`, `server.py`, `auth.py`, `config.py`, `cli.py`, `token_admin.py`, README, `scripts/systemd/recallkeeper.env.example`.
+
+**Tests.** `tests/test_oauth.py`: discovery, registration, PKCE success and failure, refresh rotation and reuse, consent failure, policy inheritance, static tokens with OAuth on and off, the plain 401 when OAuth is off, origin handling, revocation, and a full sign-in.
+
+**Bot-visible behavior.** With OAuth off, none. With OAuth on, a client that completes consent calls tools with the approved bot client's policy. Tool schemas are unchanged. Static bearer tokens still work.
+
+**Risks.** Enabling OAuth publishes authorize, token and register on the public prefix. The consent step is what stops a stranger minting a grant. A person who approves a sign-in they did not start hands that client the bot's access until `oauth-revoke`. An owner passphrase, if set, can bind any existing client. Leave it unset to require a bot token. A proxy that does not forward the paths in the README makes sign-in fail while `/mcp` itself still answers. Rollback: set `RECALLKEEPER_OAUTH=0` and restart. No schema change. Delete `<data dir>/oauth` to drop grants.
+
+### Plain Bearer 401: no OAuth protected-resource advertisement
+
+**What.** HTTP mode still requires a bearer token on `/mcp`. An unauthenticated request still returns `401`, but `WWW-Authenticate` is now a plain `Bearer` challenge (`error` and `error_description` only). The server no longer serves `/.well-known/oauth-protected-resource` or `/.well-known/oauth-protected-resource/mcp`, and no longer points at a placeholder issuer. Token verification, policies, `/health`, and stdio are unchanged.
+
+**Why.** FastMCP advertised RFC 9728 metadata whenever `resource_server_url` was set. The 401 `resource_metadata` URL was the bind address (`http://127.0.0.1:47840/...`) and the document named `http://recallkeeper.local/` as the authorization server. Claude custom connectors treat that header as "start OAuth," even when the user chose a static bearer token, and then fail with "Couldn't start sign-in" because those discovery URLs are not a real authorization server (and the public tunnel does not publish `/.well-known/*`).
+
+**Files.** `server.py` (`AuthSettings.resource_server_url` left unset). README (HTTP auth challenge).
+
+**Tests.** `tests/test_policy_http.py` and `tests/test_api.py`: unauthenticated and wrong-token 401s have no `resource_metadata`; the protected-resource paths return 404; a valid token still initializes.
+
+**Risks.** Clients that relied on OAuth discovery against this server would no longer find metadata. Recallkeeper has never been an OAuth authorization server; existing HTTP clients already send `Authorization: Bearer` and are unaffected. Claude connectors should be removed and re-added after the upgrade so they do not keep a cached "needs OAuth" state.
+
+### Memory scopes (shared, private, project, session), expiry, and identity from the token
+
+**What.**
+
+- **Scopes.** Every memory now has a scope: `shared` (every caller who may read its
+  sensitivity class; the default and every existing row), `private` (its writer and the owner),
+  `project` (callers working in that project, on a token allowed it) or `session` (its writer,
+  in that session only). The scope is a second gate after sensitivity, decided once in the new
+  `scopes.ScopeRule` and rendered by the store's `_visible_clause`, `_can_view` and
+  `_report_clause`, so every read path (search, lists, lookups by id, duplicates, supersede,
+  forget, reports) holds it. Access (who may ever read a row) applies everywhere; narrowing
+  (project and session rows only when the call names them) applies to listings.
+- **Expiry.** A memory may expire (`expires_at`). A session write expires after `ttl_hours`,
+  default `RECALLKEEPER_SESSION_TTL_HOURS` (24). Expired rows are hidden at once (to the
+  minute) and the nightly upkeep forgets them with reason "expired" (new `expired` job,
+  `MemoryStore.expire_due`).
+- **Tool arguments.** `remember` takes `scope`, `project`, `session` and `ttl_hours`;
+  `brief`, `ask` and `recall` take `project` and `session`. `supersede` keeps the old row's
+  scope and expiry. Write responses gain `scope` and `expires_at`; returned items gain `scope`
+  (and `project`, `expires_at` when set). Top-level response types are unchanged.
+- **Projects on tokens.** A policy may list `projects`; such a token may only name those
+  projects, reads no other project's rows even by id, and with exactly one project works in it
+  without naming it. `recallkeeper token-issue NAME --project P` writes the key. Absent, any
+  project.
+- **Identity.** Per-agent tokens already could only act as their `allowed_bots`; private and
+  session rows now rest on that, so an agent on its own token cannot read another agent's
+  private rows by claiming its `as_bot`. On the fleet token `as_bot` stays self-declared, and
+  the README says how to move a fleet to per-agent tokens and then narrow the fleet token to
+  the owner with its existing policy sidecar.
+- **Shared-only jobs.** Summaries, the audit (and so review cards), entity learning and
+  ingest's duplicate check read shared rows that never expire, so nothing private, project or
+  session ends up in what every agent sees. A duplicate only matches in the same scope (and the
+  same author for private and session rows).
+- **Migration 10** adds `scope` (default `shared`), `scope_key` and `expires_at` to memories,
+  with two indexes. Its down forgets every row that is not shared or that expires (reason
+  "rolled back to a version without memory scopes"), then drops the columns, so v9 code never
+  shows a private row to everyone.
+- **Speed.** While no row is scoped or expires, the store leaves the scope gate out of its SQL
+  (`_has_scoped_rows`, cached like the recall caches), so an install that uses no scopes runs
+  the same queries as before.
+- **Test fix.** `tests/test_ask_review.py::_seed_deny` wrote two rows on fixed November days
+  and the brief tool reads "recent" against the real clock, so the test started failing on
+  2026-11-26. The rows are now written at the current time.
+
+**Why.** All agents shared one pool and identity was mostly declared. Agents need notes that
+are only theirs, memory that stays inside the project it is about, and scratch memory for one
+run that cleans itself up, without any of it leaking into another agent's answers.
+
+**Files.** New `scopes.py`. `migrations.py` (migration 10). `visibility.py` (builds the scope
+rule for each caller). `store.py` (rendering, `_can_view` with scope columns, write scope on
+remember and supersede, same-scope duplicates, `expire_due`, scope keys on items).
+`client_policy.py` (`projects`, `default_project`). `policy_enforcement.py`
+(`resolve_project`). `server.py` (tool arguments, call scope, instructions paragraph, bad TTL
+stops `serve`). `config.py` (`Settings.session_ttl`, `session_ttl_hours`). `upkeep.py`,
+`summaries.py`, `audit.py`, `entity_learning.py`, `ingest.py` (shared only). `token_admin.py`,
+`cli.py` (`--project`). README (Memory scopes, policy fields, variables),
+`recallkeeper.env.example`.
+
+**Tests.** New `tests/test_scopes.py` (24 tests): the write rule, existing rows stay shared,
+old SQL until a scoped row exists, private for writer and owner only (privileged bots
+included), private keeps sensitivity, project listing and by-id access, a project-limited token
+never reads another project, session rows per agent and per session, expiry hidden at once and
+forgotten by upkeep, same-scope duplicates, supersede keeps scope, response keys, ingest beside
+a private row, shared-only jobs, the migration 10 round trip (schema back to v9, scoped rows
+forgotten), a v9 file opens with every row shared, policy and token-issue `projects`, the TTL
+setting, and through the tools: project writes and reads, session expiry from the setting,
+token projects, and a per-agent token that cannot claim another agent. Migration tests updated
+for version 10. The core tool budget is now 9,000 characters (about 2,200 tokens).
+
+**Risks.** Schema change: the server applies migration 10 on its next start, after its usual
+pre-migration backup. Rolling back forgets scoped rows (kept in history and in the
+pre-rollback backup). The core tool definitions grow by about 1,000 characters. On the fleet
+token private scope is honour system until each agent has its own token. `about`, `timeline`
+and `decisions` take no project or session, so they list shared and the caller's private rows
+only.
+
+**Bot-visible behaviour.** Nothing changes for a bot that passes no new argument: every row
+is shared and reads the same. New optional arguments on `remember`, `brief`, `ask` and
+`recall`, a new instructions sentence pair (the instructions limit in the tests is now 460 words, from 430), and `scope` (plus `expires_at`) in responses.
+
+### A small core tool set by default, and MCP annotations on every tool
+
+**What.**
+
+- **Toolsets.** The server registers six core tools by default: `brief`, `ask`, `recall`,
+  `remember`, `supersede` and `forget`. The other nineteen come in opt-in groups (`review`,
+  `browse`, `admin`) chosen with `RECALLKEEPER_TOOLSETS` (`all`, or a comma list). Core is
+  always on. An unknown name stops `serve` with one sentence and exit 2; other commands ignore
+  the variable. A `Settings` built in code (tests, scripts) still registers every tool.
+- **Annotations.** Every tool carries MCP `ToolAnnotations`: reads are `readOnlyHint`;
+  `supersede`, `forget`, `answer_card`, `update_entity`, `set_sensitivity` and `undo` are
+  `destructiveHint`; `remember`, `ingest` and the reads are `idempotentHint`; all are
+  `openWorldHint` false.
+- **Shorter core descriptions.** The six core tool descriptions were rewritten to the facts an
+  agent acts on (about 5,900 characters down to about 3,000).
+- **No generated schema titles.** The `"title"` keys pydantic adds to each parameter
+  (`"Source Bot"`) are removed from the advertised input and output schemas. Argument
+  validation is unchanged.
+- **Instructions and brief follow the offered tools.** `server_instructions(owner, tools)`
+  leaves out the paragraphs on review cards, feedback, receipts and undo, and the timeline and
+  decisions line, when those tools are not offered (about 320 words instead of 420). With every
+  tool offered the text is byte for byte the same as before. Without `review_cards`, `brief`
+  has `open` null and `ask` has `dispute` null (`disputed` still says whether notes disagree),
+  exactly as for a token whose policy denies `review_cards`.
+
+**Why.** Every agent loads every registered tool's definition into its context on every
+connect. Measured on this build, the 25 tools came to about 29,800 characters (about 7,400
+tokens), plus about 420 words of instructions, before an agent did any work. The core set is
+about 7,200 characters (about 1,800 tokens) plus about 320 words. Annotations let a client
+approve reads without a prompt and confirm the calls that replace or remove memories.
+
+**Files.** New `toolsets.py` (groups, `parse_toolsets`, `TOOL_HINTS`). `config.py`
+(`Settings.toolsets`, `Settings.tools`, `load_settings` reads `RECALLKEEPER_TOOLSETS`).
+`server.py` (registration through one decorator that skips tools outside the chosen set and
+adds annotations, `_drop_schema_titles`, toolset-aware `server_instructions`, `ask` and `brief`
+treat an unregistered `review_cards` as denied, `ToolsetError` handled in `run_server`).
+`scripts/smoke_scratch.py` starts its server with every tool; `scripts/smoke_mcp.py` says to.
+README (MCP tools, quick start, variables, development), `recallkeeper.env.example`.
+
+**Tests.** New `tests/test_toolsets.py`: groups cover `KNOWN_TOOLS` once, parsing, the core
+default from `load_settings`, a bad value only fails when a server is built, a core server
+offers exactly six tools and they work, annotations on every tool, no schema titles, a size
+budget for the core set (under 8,000 characters), `brief` without review tools, and
+instructions that never name a tool that is not offered. `tests/test_stdio.py`: a real stdio
+client with no `RECALLKEEPER_TOOLSETS` sees the core set, and an unknown toolset exits 2
+with no traceback; the existing stdio tests set `all`. The frozen tool contract tests pass
+unchanged.
+
+**Risks.** The default changes what an existing install offers. An install whose bots call
+`review_cards`, `answer_card`, `receipts`, `undo`, `feedback`, `decisions`, `timeline`,
+`history`, `about`, `entities`, `bots`, `stats`, `ingest` or the entity tools must set
+`RECALLKEEPER_TOOLSETS` (for example `all`) in its site env file or the client's `env` block
+before it runs this version, or those calls fail as unknown tools. Clients that cached the old
+tool list see the change when they refresh it. `_drop_schema_titles` reads FastMCP's internal
+tool table; if a future FastMCP moves it, the titles simply stay.
+
+**Bot-visible behaviour.** By default a bot sees six tools and shorter instructions. With
+`RECALLKEEPER_TOOLSETS=all` it sees the same 25 tools and the same instructions as before,
+with shorter core descriptions, annotations and no schema titles. Response shapes are
+unchanged.
+
+### Nothing personal in the code: the site profile, `owner_words`, and a stdio transport
+
+**What.**
+
+- **Site profile.** The owner's name, the list of bots, the bots that may read medical and id
+  rows, the phrases that attribute a statement to the owner and the entities seeded into a new
+  database were constants in the source. They now come from one local file,
+  `<data dir>/profile.toml` (`site_profile.py`), which is never part of the repository. With no
+  file the built-in defaults apply: the owner is "the owner", the valid author ids are `owner`,
+  `recallkeeper`, `assistant` and `system`, the privileged viewers are `owner` and
+  `recallkeeper`, and no entity is seeded.
+- **`owner_words`.** The provenance value for "the owner said this" was spelled after one
+  install's owner. It is `owner_words` everywhere now: the stored value (migration 9), the
+  policy key, the `decisions` argument `only_owner_words`, and the `--owner-words` option of
+  `token-issue` and `scripts/issue-token.sh`.
+- **stdio.** The server also speaks MCP over stdio, the way most MCP servers are set up: the
+  client starts `recallkeeper serve --stdio` (or the new `recallkeeper-mcp` command) as a child
+  process. No port, no token, and the data directory and database are created on first use.
+  HTTP is unchanged and stays the default for `recallkeeper serve`.
+- **Test data.** Every name in the tests, fixtures and docs is invented, and the suite runs on
+  `tests/fixtures/profile.toml`.
+
+**Why.** The project is meant for anyone, on any OS. An install got someone else's bots as the
+only valid authors, someone else's household in the entity table and someone else's name in
+every message, and the only transport was a long-running HTTP server with a bearer token.
+
+**Migration 9 (`owner_words`).** Renames the stored value without naming the old spelling:
+provenance only ever had three values and two are unchanged, so the one value that is neither
+is the old spelling of the third. The old spelling is kept in a one-row table,
+`legacy_provenance`, so `down` restores it exactly. A file with more than one unknown value, or
+one that does not end in `_words`, stops the migration and changes nothing. As with every
+migration, a copy of the database is written to `backups/pre-migration-*.db` first.
+
+**Files.**
+
+- New `site_profile.py`, `entry.py`.
+- `bots.py`, `entities.py`, `sensitivity.py`, `provenance.py`, `config.py`, `audit.py`,
+  `cards.py`, `store.py`, `ask.py`, `summaries.py`, `rejections.py`, `client_policy.py`,
+  `policy_enforcement.py`, `ingest.py`, `jsonl_io.py`, `token_admin.py`: read the owner,
+  registry, privileged viewers, attribution names and seed from the profile; `owner_words`.
+- `migrations.py`: migration 9.
+- `server.py`: `create_mcp_server(..., stdio=True)`, `build_stdio_app`, `run_stdio_server`,
+  `stdio_policies`; one shared lifespan for the background work on both transports. Tool
+  descriptions say "the owner" and "a privileged bot" instead of names.
+- `setup_wizard.py`, `cli.py`: `init --transport stdio|http --owner-name`, `serve --stdio`,
+  `bot-add`, `profile`. `init` creates the profile once and never rewrites it. The default
+  client is `generic`, and desktop clients get a stdio block by default.
+- `scheduler.py`: the backup job writes at most one copy per UTC day, because every stdio
+  session is a new process.
+- `server.py` shutdown: one passive WAL checkpoint runs before the orderly stop. A client
+  ends a stdio server about two seconds after closing the pipe, and the orderly stop can take
+  longer, so the main database file was left behind its WAL (no data was lost; the file was
+  just not current). `tests/test_stdio.py` pins it.
+- `README.md`, `CLAUDE.md`, `scripts/`: no host, user or network product is assumed.
+
+**Tests.** `tests/test_site_profile.py`, `tests/test_stdio.py` (a real MCP client session
+against a fresh directory, a restricted client held to its policy, an unknown client refused),
+`tests/test_migration_v9.py` (up, down and up again with an invented old spelling; the refusal
+cases), plus updates across the suite for the rename.
+
+**Upgrading an existing install.** Do these before the service runs this version:
+
+1. Write `profile.toml` in the data directory: `[owner]` with your `id` and `name`, one
+   `[bots.<id>]` table per bot (with `privileged = true` where it applies), and, if bots or
+   policy files still send the old provenance spelling, `[compat] owner_words_aliases`.
+   `recallkeeper profile` shows the path and lists stored authors that have no bot id.
+2. Start the service. Migration 9 runs once.
+3. Have bots refresh their tool list. Update the renamed `decisions` argument and any stored
+   instructions to `owner_words` when convenient; the `[compat]` alias keeps old senders working.
+
+**Risks.**
+
+- Without a profile, every bot outside the four built-in ids is refused as an unknown
+  `source_bot`, a token named after such a bot is disabled, and only the owner is privileged.
+  The server logs a warning with the number of stored authors it does not know. Nothing in the
+  database depends on it, so adding the profile and restarting restores the earlier behaviour.
+- The `decisions` argument was renamed. A client with a cached tool list that still sends the
+  old argument name gets a validation error until it refreshes.
+- A policy file with the old key is rejected, which disables that client, unless the profile
+  lists the old spelling under `[compat]`.
+- A stdio session acts as the primary client, like the primary token over HTTP. That is the
+  same trust as file access to the database. To give a client less, set `RECALLKEEPER_CLIENT`
+  to a client with a policy; an unknown name exits with code 2.
+- The profile is read at import, so a change needs a restart.
+
+**Bot-visible behaviour.**
+
+- Provenance values in every response read `owner_words`.
+- Tool descriptions and several warnings no longer name specific bots or the owner.
+- The `bots` tool adds `privileged` to each item.
+- Card text says "send the answer" and "Never show <owner> the card_id".
+- The server instructions say "<owner>'s AI agents".
+
+### Maintenance scripts on an upgraded install
+
+Maintenance scripts on an install upgraded from neuralink-mcp 0.2.0 now resolve settings
+the same way the server does. `backup.sh` was failing with `database not found` for
+`recallkeeper.db` even when `RECALLKEEPER_DATA_DIR` pointed at the existing
+`~/.local/share/neuralink-mcp` directory, and `healthcheck.py` reported no local backup
+because it only looked for the new file name.
+
+What:
+- `RECALLKEEPER_*` wins, then `NEURALINK_*`, for the settings those scripts read
+- the data directory and database file use `default_data_dir` and `existing_db_name`
+- `healthcheck.py` and `recallkeeper restore --list` recognise existing `neuralink-<stamp>.db` copies
+- new backup files are still named `recallkeeper-<stamp>.db`; nothing on disk is renamed, and
+  rotation does not delete the older `neuralink-` copies
+- an off-device directory marked `.neuralink-backup-target` is still accepted, and old
+  `neuralink-*` unit files are included in the config snapshot
+- `fix-perms.sh` and `install.sh` use the same resolution, including a site settings file
+  that still has `NEURALINK_*` names
+
+Why: the server already kept upgraded installs working. The shell and health-check paths had
+their own hardcoded names, so the timers on an old unit failed while `serve` was fine.
+
+Files: `src/recallkeeper_mcp/config.py`, `src/recallkeeper_mcp/restore.py`, `scripts/ops_env.py`,
+`scripts/backup.sh`, `scripts/healthcheck.py`, `scripts/notify.sh`, `scripts/fix-perms.sh`,
+`scripts/install.sh`, and the tests named below.
+
+Tests: new cases in `tests/test_backup_script.py`, `tests/test_healthcheck.py`,
+`tests/test_units.py` and `tests/test_restore.py`. They failed first on the reported errors
+(`database not found .../recallkeeper.db`, `no local backup found`, alerts and permissions
+aimed at the new empty directory) and then passed.
+
+Bot-visible behavior: none. Tool responses are unchanged.
+
+Risks: `healthcheck.py` imports `recallkeeper_mcp.config` from this checkout (stdlib only, so it
+still runs on `/usr/bin/python3` when the venv is broken). A copy of that file taken out of the
+repo can no longer resolve settings on its own. A blank `RECALLKEEPER_BACKUP_KEEP` is still an
+error and does not fall through to `NEURALINK_BACKUP_KEEP`.
+
+
+## Notes for the next reader
+
+A few things here look like bugs and are not. Recorded so nobody "fixes" them a second time.
+
+- **`brief` shows normal memories only.** Its `recent` list hard-codes `sensitivity = 'normal'`
+  even when the calling policy allows medical or id. That is deliberate: `brief` is a plain
+  catch-up, and its description says "the newest normal memories". A client cleared for medical
+  rows still gets them from `recall`, `ask`, `about` and `timeline`. `tests/test_ask_brief.py:406`
+  pins it.
+- **Summaries and entity learning read normal rows only.** Both modules explain why at the top:
+  a summary is written once and read by every viewer, and entity names are visible to every
+  viewer, so folding or learning from a private row would leak it. Do not add a viewer to either.
+- **`_report_clause` differs from `_visible_clause` on purpose.** For the fleet token, reports
+  stay unfiltered even for an unprivileged `as_bot`, because `/health` and `stats` report
+  whole-database figures for the owner. A read path must never use the report scope; see
+  `visibility.report_scope_for`.
+- **Migrations keep their own inline SQL.** A migration is a frozen historical statement and has
+  to keep working after the rule changes, so `migrations.py` does not share the visibility module.
+
+## 0.3.0
+
+The first release shaped for someone other than the original author. No new tools and no schema
+change; every entry is a correctness or portability fix that an outside user would hit.
+
+**Security.** Three authorization holes are closed. Entity metadata (name, aliases, description)
+was returned for every entity while only the memory count was scoped, so a client without
+medical or id rights could read the fact straight out of a description; `about` also listed
+every entity id in its error, and `add_entity`/`update_entity` relinked rows the caller could
+not see. A fleet policy sidecar that was *deleted* now denies the token instead of silently
+restoring the full default.
+
+**Platforms.** The package could not start on Windows at all: `dblock.py` imported `fcntl` at
+module scope. Locking now has an `msvcrt` backend behind the same API. Backups, upkeep and the
+audit also moved into the server process, because they existed only as systemd timers, which
+meant macOS, Windows, containers and a plain `serve` had no backups and no maintenance.
+
+**Onboarding.** `recallkeeper init` creates the database and token and prints ready-to-paste
+config for the common MCP clients. `recallkeeper token-issue` and `token-revoke`
+replace the bash-only scripts, so client tokens can be managed on any OS. `RECALLKEEPER_OWNER_NAME`
+means a release does not address every user by one built-in name.
+
+**Correctness.** `remember` now warns when a write rewords a memory it already holds, using the
+same threshold `ingest` uses; previously only exact duplicates were caught. Backup copies and
+the operational tables no longer grow without limit.
+
+**Internal.** The visibility rule now has one implementation (`visibility.py`) instead of three
+in `store.py`, which is what made the entity leak possible. CI runs ruff, mypy and the suite on
+Python 3.11 and 3.12.
+
+**Packaging.** Fixed a false dependency floor: `mcp>=1.8.0` could not import, because
+`mcp.server.transport_security` first appears in 1.10.0. Verified by importing the server
+against 1.8.0, 1.9.0 and 1.9.4 (fail) and 1.10.0 through 1.30.0 (pass), then running a full
+MCP round trip on 1.10.0. The floor is now 1.10.0 and a test pins it.
+
+## Rename to Recallkeeper, portability, and an agentic focus
+
+What: the project is now `recallkeeper-mcp`. The package is `recallkeeper_mcp`, the console
+script is `recallkeeper`, and every setting is `RECALLKEEPER_*`.
+
+Why: the name no longer described the product, and the only install path assumed one kind of
+Linux host with systemd.
+
+Files: every path under `src/`, `scripts/`, `tests/`, `scripts/systemd/`, plus `README.md`,
+`CLAUDE.md`, `pyproject.toml` and `uv.lock`.
+
+Bot-visible behavior:
+- New `recallkeeper init [--client NAME]` creates the database
+  and token and prints ready-to-paste client config.
+- `RECALLKEEPER_OWNER_NAME` changes the name agents use for the owner in `ask`, `brief` and the
+  server instructions.
+- The data directory is per OS rather than a hardcoded Linux path.
+- The `neuralink` bot name is an alias of `recallkeeper`; tool output shapes are unchanged.
+
+Upgrade safety (no migration step, nothing renamed on disk):
+- every `RECALLKEEPER_*` setting still accepts its `NEURALINK_*` spelling, new name wins
+- an existing `neuralink.db` under the old default directory keeps being used
+- rows written by the old `neuralink` slug stay visible to that bot and to a privileged viewer
+
+Tests: 1388 passed, 2 skipped. New `tests/test_rename_compat.py` covers every compatibility
+path and `tests/test_setup_wizard.py` covers init, idempotency and each client config shape.
+
+Risks: the mode-600 token check is skipped on Windows, where POSIX bits do not exist and the
+profile ACL governs access. The systemd units are renamed, so an existing install should
+`systemctl --user disable` the old `neuralink-*` units when it installs the new ones; both sets
+keep working until then.
+
+## Earlier development
+
+Before 0.3.0 the project was developed for a single installation. That work is summarised
+here; its detailed notes described one deployment and are not part of this repository.
+
+- **Review fixes.** Token policy bypasses closed, write and restore safety, silent data loss on
+  duplicate and supersede paths, recall relevance floor, operations (backups, alerts, sandbox).
+- **Review cards.** The audit's flags are put to the owner as plain-word cards, and one answer
+  closes every flag on a card.
+- **`ask` and `brief`.** One answer with a confidence level, and a catch-up for the start of a
+  chat. `ask` only ever lowers its confidence, and has a real "same topic" test.
+- **Schema v8.** Use counts, summaries of old notes, rejected values, `feedback`, receipts and
+  `undo`, self-closing low-stakes cards, entity learning, and the nightly upkeep.
+- **Privacy.** A row a client may not see never changes what that client is shown.

@@ -1,0 +1,376 @@
+"""The site profile: everything about one install that is personal to its owner.
+
+The code ships with neutral defaults and names nobody. Who the owner is, which bots write to
+this memory, which of them may read medical and id rows, and which people and things exist
+before the first memory is stored all come from one local file:
+
+    <data dir>/profile.toml          (or the path in RECALLKEEPER_PROFILE)
+
+The file lives beside the database and is never part of the source tree. A missing file is
+normal: the built-in defaults below apply. A file that cannot be parsed stops the program with
+one plain sentence, because guessing at who may see restricted rows is worse than not starting.
+
+    [owner]
+    id = "owner"            # the owner's author id and entity id
+    name = "Sam"            # how server-written text refers to the owner
+    aliases = ["sam", "samantha"]
+    entity = "owner"        # optional; defaults to id
+
+    [bots.helper]
+    name = "Helper"
+    aliases = ["helper-bot"]
+    privileged = false      # true: may read medical and id rows on the primary token
+
+    [entities.car]
+    name = "The car"
+    type = "thing"          # person, thing or org
+    aliases = ["hatchback"]
+    description = "The family car."
+
+    [compat]
+    # Only for an install upgraded from a version that spelled the provenance value
+    # owner_words differently: bots and policy files that still send the old spelling are
+    # read as owner_words. A new install never needs this.
+    owner_words_aliases = ["old_spelling"]
+
+The profile is read once, when the package is first imported. Restart the server after
+changing it.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PROFILE_FILE_NAME = "profile.toml"
+PROFILE_ENV = "PROFILE"
+
+DEFAULT_OWNER_ID = "owner"
+DEFAULT_OWNER_NAME = "the owner"
+# Ids that always exist, whatever the profile says. `system` is the non-bot writer (imports,
+# the seed load, migrations, the audit job); `recallkeeper` is the server's own voice;
+# `assistant` gives a client that was never registered something valid to write as.
+SYSTEM_BOT = "system"
+SERVER_BOT = "recallkeeper"
+GENERIC_BOT = "assistant"
+RESERVED_BOT_IDS = frozenset({SYSTEM_BOT, SERVER_BOT})
+ENTITY_TYPES = ("person", "thing", "org")
+
+_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+class ProfileError(ValueError):
+    """The profile file exists but cannot be used."""
+
+
+@dataclass(frozen=True)
+class BotSpec:
+    slug: str
+    name: str
+    aliases: tuple[str, ...] = ()
+    privileged: bool = False
+
+
+@dataclass(frozen=True)
+class EntitySpec:
+    slug: str
+    name: str
+    type: str
+    aliases: tuple[str, ...] = ()
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class SiteProfile:
+    owner_id: str = DEFAULT_OWNER_ID
+    owner_name: str = DEFAULT_OWNER_NAME
+    owner_aliases: tuple[str, ...] = ()
+    owner_entity: str = DEFAULT_OWNER_ID
+    bots: tuple[BotSpec, ...] = ()
+    entities: tuple[EntitySpec, ...] = ()
+    owner_words_aliases: tuple[str, ...] = ()
+    path: Path | None = field(default=None, compare=False)
+
+    def registry(self) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """slug -> (display name, extra aliases) for every valid author id."""
+        owner_display = self.owner_name if self.owner_name != DEFAULT_OWNER_NAME else "Owner"
+        owner_aliases = tuple(dict.fromkeys((*self.owner_aliases, "owner")))
+        reg: dict[str, tuple[str, tuple[str, ...]]] = {
+            self.owner_id: (owner_display, owner_aliases),
+            SERVER_BOT: ("Recallkeeper", ("neuralink",)),
+            GENERIC_BOT: ("Assistant", ()),
+        }
+        for bot in self.bots:
+            reg[bot.slug] = (bot.name, bot.aliases)
+        reg[SYSTEM_BOT] = ("System", ("import", "imported", "seed", "migration", "audit"))
+        return reg
+
+    def privileged_viewers(self) -> frozenset[str]:
+        """Author ids that see every row on the primary token: the owner, the server itself,
+        and each bot the profile marks privileged."""
+        return frozenset(
+            {self.owner_id, SERVER_BOT, *(b.slug for b in self.bots if b.privileged)}
+        )
+
+    def owner_attribution_names(self) -> tuple[str, ...]:
+        """Names that, written before "said" or "decided", attribute a statement to the owner.
+
+        Only a configured name counts. The neutral default ("the owner") is a description,
+        not a name a bot would quote, so an install without a profile attributes nothing by
+        text alone.
+        """
+        if self.owner_name == DEFAULT_OWNER_NAME:
+            return ()
+        return (self.owner_name,)
+
+
+def _str(table: str, key: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ProfileError(f"{table}.{key} must be a non-empty string")
+    return value.strip()
+
+
+def _str_tuple(table: str, key: str, value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ProfileError(f"{table}.{key} must be a list of non-empty strings")
+    return tuple(v.strip() for v in value)
+
+
+def _slug(table: str, value: str) -> str:
+    if not _SLUG.match(value):
+        raise ProfileError(
+            f"{table}: id {value!r} must be lowercase letters and digits joined by hyphens"
+        )
+    return value
+
+
+def _unknown(table: str, data: dict[str, Any], allowed: set[str]) -> None:
+    extra = sorted(set(data) - allowed)
+    if extra:
+        raise ProfileError(f"{table}: unknown keys {extra}")
+
+
+def parse_profile(data: dict[str, Any], path: Path | None = None) -> SiteProfile:
+    """Strictly turn parsed TOML into a profile. Unknown keys are errors, not ignored."""
+    _unknown("profile", data, {"owner", "bots", "entities", "compat"})
+
+    compat = data.get("compat", {})
+    if not isinstance(compat, dict):
+        raise ProfileError("[compat] must be a table")
+    _unknown("compat", compat, {"owner_words_aliases"})
+    owner_words_aliases = _str_tuple("compat", "owner_words_aliases", compat.get("owner_words_aliases"))
+    for alias in owner_words_aliases:
+        if alias in ("owner_words", "bot_inferred", "imported"):
+            raise ProfileError(f"compat.owner_words_aliases: {alias!r} is a current provenance value")
+
+    owner = data.get("owner", {})
+    if not isinstance(owner, dict):
+        raise ProfileError("[owner] must be a table")
+    _unknown("owner", owner, {"id", "name", "aliases", "entity"})
+    owner_id = _slug("owner", _str("owner", "id", owner["id"])) if "id" in owner else DEFAULT_OWNER_ID
+    if owner_id in RESERVED_BOT_IDS or owner_id == GENERIC_BOT:
+        raise ProfileError(f"owner.id {owner_id!r} is a built-in id")
+    owner_name = _str("owner", "name", owner["name"]) if "name" in owner else DEFAULT_OWNER_NAME
+    owner_entity = (
+        _slug("owner.entity", _str("owner", "entity", owner["entity"])) if "entity" in owner else owner_id
+    )
+
+    bots_raw = data.get("bots", {})
+    if not isinstance(bots_raw, dict):
+        raise ProfileError("[bots] must be a table of tables")
+    bots: list[BotSpec] = []
+    for slug, body in bots_raw.items():
+        table = f"bots.{slug}"
+        _slug(table, slug)
+        if slug in RESERVED_BOT_IDS or slug == owner_id:
+            raise ProfileError(f"{table}: {slug!r} is a built-in id and cannot be redefined")
+        if not isinstance(body, dict):
+            raise ProfileError(f"[{table}] must be a table")
+        _unknown(table, body, {"name", "aliases", "privileged"})
+        privileged = body.get("privileged", False)
+        if not isinstance(privileged, bool):
+            raise ProfileError(f"{table}.privileged must be true or false")
+        bots.append(
+            BotSpec(
+                slug=slug,
+                name=_str(table, "name", body["name"]) if "name" in body else slug,
+                aliases=_str_tuple(table, "aliases", body.get("aliases")),
+                privileged=privileged,
+            )
+        )
+
+    ents_raw = data.get("entities", {})
+    if not isinstance(ents_raw, dict):
+        raise ProfileError("[entities] must be a table of tables")
+    entities: list[EntitySpec] = []
+    for slug, body in ents_raw.items():
+        table = f"entities.{slug}"
+        _slug(table, slug)
+        if not isinstance(body, dict):
+            raise ProfileError(f"[{table}] must be a table")
+        _unknown(table, body, {"name", "type", "aliases", "description"})
+        etype = _str(table, "type", body.get("type", "thing"))
+        if etype not in ENTITY_TYPES:
+            raise ProfileError(f"{table}.type must be one of {', '.join(ENTITY_TYPES)}")
+        description = body.get("description", "")
+        if not isinstance(description, str):
+            raise ProfileError(f"{table}.description must be a string")
+        entities.append(
+            EntitySpec(
+                slug=slug,
+                name=_str(table, "name", body["name"]) if "name" in body else slug,
+                type=etype,
+                aliases=_str_tuple(table, "aliases", body.get("aliases")),
+                description=description.strip(),
+            )
+        )
+
+    profile = SiteProfile(
+        owner_id=owner_id,
+        owner_name=owner_name,
+        owner_aliases=_str_tuple("owner", "aliases", owner.get("aliases")),
+        owner_entity=owner_entity,
+        bots=tuple(bots),
+        entities=tuple(entities),
+        owner_words_aliases=owner_words_aliases,
+        path=path,
+    )
+    _check_aliases(profile)
+    return profile
+
+
+def _norm(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
+
+
+def _check_aliases(profile: SiteProfile) -> None:
+    """Two ids may not answer to the same name: a write would be filed under the wrong author."""
+    seen: dict[str, str] = {}
+    for slug, (display, extra) in profile.registry().items():
+        for name in (slug, display, *extra):
+            key = _norm(name)
+            other = seen.setdefault(key, slug)
+            if other != slug:
+                raise ProfileError(
+                    f"The name {name!r} belongs to both {other!r} and {slug!r}; give each id its own names"
+                )
+
+
+def profile_path() -> Path:
+    """Where this install's profile is read from."""
+    from recallkeeper_mcp.config import default_data_dir, env
+
+    explicit = (env(PROFILE_ENV) or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    data_dir = Path(env("DATA_DIR") or default_data_dir()).expanduser()
+    return data_dir / PROFILE_FILE_NAME
+
+
+def load_profile(path: Path | None = None) -> SiteProfile:
+    """Read the profile at `path` (default: this install's). A missing file is the default."""
+    path = path or profile_path()
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return SiteProfile()
+    except OSError as exc:
+        raise ProfileError(f"Cannot read the profile {path}: {exc}") from None
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise ProfileError(f"The profile {path} is not valid TOML: {exc}") from None
+    try:
+        return parse_profile(data, path)
+    except ProfileError as exc:
+        raise ProfileError(f"The profile {path} is not valid. {exc}") from None
+
+
+def _toml_str(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _toml_list(values: tuple[str, ...]) -> str:
+    return "[" + ", ".join(_toml_str(v) for v in values) + "]"
+
+
+def render_profile(profile: SiteProfile) -> str:
+    """The profile as TOML text (the standard library reads TOML but does not write it)."""
+    lines = [
+        "# Recallkeeper site profile. Personal to this install: keep it beside the database,",
+        "# out of any source repository. Restart the server after changing it.",
+        "",
+        "[owner]",
+        f"id = {_toml_str(profile.owner_id)}",
+    ]
+    if profile.owner_name != DEFAULT_OWNER_NAME:
+        lines.append(f"name = {_toml_str(profile.owner_name)}")
+    if profile.owner_aliases:
+        lines.append(f"aliases = {_toml_list(profile.owner_aliases)}")
+    if profile.owner_entity != profile.owner_id:
+        lines.append(f"entity = {_toml_str(profile.owner_entity)}")
+    for bot in profile.bots:
+        lines += ["", f"[bots.{bot.slug}]", f"name = {_toml_str(bot.name)}"]
+        if bot.aliases:
+            lines.append(f"aliases = {_toml_list(bot.aliases)}")
+        if bot.privileged:
+            lines.append("privileged = true")
+    for ent in profile.entities:
+        lines += [
+            "",
+            f"[entities.{ent.slug}]",
+            f"name = {_toml_str(ent.name)}",
+            f"type = {_toml_str(ent.type)}",
+        ]
+        if ent.aliases:
+            lines.append(f"aliases = {_toml_list(ent.aliases)}")
+        if ent.description:
+            lines.append(f"description = {_toml_str(ent.description)}")
+    if profile.owner_words_aliases:
+        lines += ["", "[compat]", f"owner_words_aliases = {_toml_list(profile.owner_words_aliases)}"]
+    return "\n".join(lines) + "\n"
+
+
+def write_profile(profile: SiteProfile, path: Path) -> None:
+    """Write the profile privately (mode 600 where the platform has modes)."""
+    text = render_profile(profile)
+    parse_profile(tomllib.loads(text))  # never write a file that would not load
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:  # Windows: the profile directory's ACL governs access
+        pass
+
+
+def with_bot(
+    profile: SiteProfile,
+    slug: str,
+    name: str | None = None,
+    aliases: tuple[str, ...] = (),
+    privileged: bool = False,
+) -> SiteProfile:
+    """A copy of `profile` with one more bot. Raises ProfileError when the id or one of its
+    names is already taken, so an existing bot is never silently redefined."""
+    from dataclasses import replace
+
+    _slug(f"bots.{slug}", slug)
+    if slug in profile.registry():
+        raise ProfileError(f"{slug!r} is already a bot id")
+    bot = BotSpec(slug=slug, name=(name or slug).strip() or slug, aliases=aliases, privileged=privileged)
+    updated = replace(profile, bots=(*profile.bots, bot))
+    _check_aliases(updated)
+    return updated
+
+
+# Read once at import. Every module that needs the owner, the bot registry, the privileged
+# viewers or the seed entities derives them from this one object.
+PROFILE: SiteProfile = load_profile()
+OWNER_ID: str = PROFILE.owner_id
+OWNER_ENTITY: str = PROFILE.owner_entity

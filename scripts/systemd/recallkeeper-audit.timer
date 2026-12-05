@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Recallkeeper MCP audit (Mondays 06:30 local time)
+
+[Timer]
+OnCalendar=Mon *-*-* 06:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

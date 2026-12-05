@@ -1,0 +1,103 @@
+[project]
+name = "recallkeeper-mcp"
+version = "0.3.0"
+description = "Shared long-term memory for AI agents: an MCP server that Claude, Codex, Cursor or any other MCP client can recall from and remember to"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+# `mcp.server.transport_security` (used by server.py) first appears in mcp 1.10.0, and every
+# earlier 1.x fails to import with ModuleNotFoundError. Verified by importing the server
+# against 1.8.0, 1.9.0, 1.9.4 (fail) and 1.10.0, 1.12.4, 1.16.0, 1.30.0 (pass), then running a
+# full MCP remember/recall round trip on 1.10.0.
+dependencies = [
+    "mcp[cli]>=1.10.0,<2",
+    "fastembed>=0.6.0,<0.7",
+    "numpy>=2.0.0,<3",
+    "uvicorn>=0.32.0,<1",
+    "starlette>=0.41.0,<1",
+    "anyio>=4.5,<5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9",
+    "pytest-asyncio>=0.24.0,<1",
+    "httpx>=0.27.0,<1",
+    "ruff>=0.17,<1",
+    "mypy>=1.14,<2",
+]
+
+[project.urls]
+Homepage = "https://github.com/bigdeed/recallkeeper"
+Repository = "https://github.com/bigdeed/recallkeeper"
+Issues = "https://github.com/bigdeed/recallkeeper/issues"
+
+[project.scripts]
+recallkeeper = "recallkeeper_mcp.entry:main"
+# The stdio server alone, so a client can be configured with one command and no arguments.
+recallkeeper-mcp = "recallkeeper_mcp.entry:main_stdio"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/recallkeeper_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-m 'not model and not slow'"
+markers = [
+    "model: needs the real embedding model from the local cache (run with -m model)",
+    "slow: long randomized runs left out of the default suite (run with -m slow)",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+# Correctness only. The wider ruleset flags a lot of deliberate style in this codebase
+# (f-strings split across lines for readability, broad excepts around SQLite, explicit
+# re-raises), so the gate is limited to things that are wrong rather than merely different.
+[tool.ruff.lint]
+select = ["F", "E9", "B018", "F841"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixture re-exports (from .test_audit import bow_store) are used by name in test
+# signatures, which ruff cannot see, so it reports them as redefinitions.
+"tests/*" = ["F841", "F811"]
+
+[tool.mypy]
+# Follow the interpreter mypy runs under rather than pinning a target. numpy's stubs use PEP 695
+# `type` statements, so a 3.11 target cannot parse them even when mypy runs on 3.12.
+python_version = "3.12"
+files = ["src/recallkeeper_mcp"]
+# The SQLite rows are sqlite3.Row and the tool payloads are plain dicts, so a fully typed
+# codebase is a separate project. This catches real mistakes without demanding annotations
+# everywhere on day one. The untyped-payload families below are switched off because they
+# describe the existing dict-based design rather than a defect.
+ignore_missing_imports = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+strict_equality = true
+check_untyped_defs = false
+disable_error_code = ["index", "union-attr", "dict-item", "assignment", "arg-type", "var-annotated"]
+
+# numpy ships stubs that use PEP 695 `type` statements, which do not parse at the 3.11 target
+# above. The project supports 3.11, so the target stays there and numpy is not analyzed: this
+# code only uses ndarray as an opaque value.
+[[tool.mypy.overrides]]
+module = ["numpy", "numpy.*", "onnxruntime", "onnxruntime.*", "fastembed", "fastembed.*"]
+follow_imports = "skip"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0,<9",
+    "pytest-asyncio>=0.24.0,<1",
+    "httpx>=0.27.0,<1",
+    "ruff>=0.17,<1",
+    "mypy>=1.14,<2",
+]

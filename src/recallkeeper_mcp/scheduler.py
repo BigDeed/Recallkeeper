@@ -1,0 +1,197 @@
+"""In-process scheduler for the background jobs, so no service manager is required.
+
+The backup, audit, nightly ingest and health check used to exist only as systemd timers. That
+excluded every deployment that is not systemd Linux: macOS, Windows, a container, or a plain
+`recallkeeper serve` in a terminal. Those users got no backups and no maintenance at all.
+
+This runs the same jobs from inside the server process, once a day, at an hour the owner
+chooses. It is deliberately small and boring:
+
+- every job is one existing code path (the same functions the CLI commands and the systemd
+  units call), so there is no second implementation to drift
+- a job holds the store's write lock while it runs, so it cannot race a tool call
+- a failing job is logged and never stops the others or the server
+- each job runs at most once per day, tracked in memory; a restart may re-run it, which is
+  safe because every job is idempotent (ingest dedupes, audit only adds flags, backup
+  rotates, upkeep skips work it already did)
+- RECALLKEEPER_BACKGROUND_JOBS=0 disables the whole thing for an operator who schedules the
+  CLI commands themselves
+
+The systemd timers remain the right choice on a server, because they survive a crashed or
+restarted service. This is the portable default, not a replacement.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from recallkeeper_mcp.store import MemoryStore
+
+log = logging.getLogger(__name__)
+
+# How often the scheduler wakes to see whether a job is due. One minute is far more precise
+# than a daily job needs and costs nothing.
+TICK_SECONDS = 60.0
+
+DEFAULT_BACKUP_HOUR = 3
+DEFAULT_UPKEEP_HOUR = 2
+DEFAULT_AUDIT_WEEKDAY = 0  # Monday, matching the systemd timer
+
+
+@dataclass
+class Job:
+    """One recurring job."""
+
+    name: str
+    run: Callable[[], Any]
+    hour: int
+    weekday: int | None = None  # None = daily; 0 = Monday
+    last_run: date | None = None
+
+    def due(self, now: datetime) -> bool:
+        """Whether this job should run now: past its hour, on its day, not run today."""
+        if self.weekday is not None and now.weekday() != self.weekday:
+            return False
+        if self.last_run == now.date():
+            return False
+        return now.hour >= self.hour
+
+
+@dataclass
+class Scheduler:
+    """Runs the background jobs on a timer in a daemon thread."""
+
+    store: "MemoryStore"
+    data_dir: Path
+    backup_hour: int = DEFAULT_BACKUP_HOUR
+    upkeep_hour: int = DEFAULT_UPKEEP_HOUR
+    audit_weekday: int = DEFAULT_AUDIT_WEEKDAY
+    keep_backups: int = 14
+    tick_seconds: float = TICK_SECONDS
+    jobs: list[Job] = field(default_factory=list)
+    _stop: threading.Event = field(default_factory=threading.Event, repr=False)
+    _thread: threading.Thread | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.jobs:
+            self.jobs = [
+                Job("upkeep", self._run_upkeep, self.upkeep_hour),
+                Job("backup", self._run_backup, self.backup_hour),
+                Job("audit", self._run_audit, self.upkeep_hour, weekday=self.audit_weekday),
+            ]
+
+    # ---- jobs ------------------------------------------------------------------------
+
+    def _run_upkeep(self) -> Any:
+        from recallkeeper_mcp.upkeep import run_upkeep
+
+        return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
+
+    def _run_audit(self) -> Any:
+        from recallkeeper_mcp.audit import run_audit
+
+        return run_audit(self.store, trigger="scheduler")
+
+    def _run_backup(self) -> Any:
+        """Take an online backup into <data dir>/backups and rotate, in pure Python.
+
+        The shell script is the systemd path and stays the richer one (off-device copies,
+        git bundle). This covers the essential case without requiring bash or a mount.
+        """
+        import sqlite3
+
+        dest_dir = self.data_dir / "backups"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        # "Once a day" is tracked in memory, and a stdio server is a new process for every
+        # client session. Without this check each session after the backup hour would write
+        # another copy, and rotation would push whole days out of the kept set.
+        today = sorted(dest_dir.glob(f"recallkeeper-{now.strftime('%Y%m%d')}T*.db"))
+        if today:
+            return str(today[-1])
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        dest = dest_dir / f"recallkeeper-{stamp}.db"
+        src = sqlite3.connect(self.store.db_path)
+        try:
+            dst = sqlite3.connect(dest)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        try:
+            dest.chmod(0o600)
+        except OSError:  # Windows: the profile ACL governs access
+            pass
+        self._rotate(dest_dir)
+        return str(dest)
+
+    def _rotate(self, dest_dir: Path) -> None:
+        files = sorted(dest_dir.glob("recallkeeper-*.db"))
+        for old in files[: max(0, len(files) - self.keep_backups)]:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    Path(str(old) + suffix).unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log.warning("could not remove old backup %s: %s", old, exc)
+
+    # ---- loop ------------------------------------------------------------------------
+
+    def run_due(self, now: datetime | None = None) -> dict[str, str]:
+        """Run every job that is due. Returns job name -> outcome. Never raises."""
+        now = now or datetime.now(timezone.utc)
+        out: dict[str, str] = {}
+        for job in self.jobs:
+            if not job.due(now):
+                continue
+            try:
+                job.run()
+                job.last_run = now.date()
+                out[job.name] = "ok"
+                log.info("background job %s finished", job.name)
+            except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
+                job.last_run = now.date()  # do not hammer a broken job all day
+                out[job.name] = f"failed: {type(exc).__name__}"
+                log.exception("background job %s failed", job.name)
+        return out
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="recallkeeper-jobs", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            self._thread = None
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_due()
+            except Exception:  # noqa: BLE001 - the loop must never die
+                log.exception("background scheduler tick failed")
+            self._stop.wait(self.tick_seconds)
+
+
+def start_scheduler(
+    store: "MemoryStore", data_dir: Path, *, enabled: bool = True
+) -> Scheduler | None:
+    """Start the in-process scheduler unless it is disabled by configuration."""
+    if not enabled:
+        log.info("background jobs disabled (RECALLKEEPER_BACKGROUND_JOBS=0)")
+        return None
+    scheduler = Scheduler(store=store, data_dir=data_dir)
+    scheduler.start()
+    return scheduler

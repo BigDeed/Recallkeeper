@@ -1,0 +1,16 @@
+[Unit]
+Description=Recallkeeper MCP weekly contradiction and stale-memory audit (writes flags only)
+OnFailure=recallkeeper-notify@%n.service
+
+[Service]
+Type=oneshot
+Environment=RECALLKEEPER_DATA_DIR=@DATA_DIR@
+# The audit reads stored vectors only; this keeps any future model load off the private /tmp.
+Environment=FASTEMBED_CACHE_PATH=@DATA_DIR@/fastembed_cache
+EnvironmentFile=-@SITE_ENV@
+WorkingDirectory=@REPO_ROOT@
+UMask=0077
+ExecStart=@REPO_ROOT@/.venv/bin/recallkeeper audit --trigger timer
+# Writable: the data dir only (database and lock).
+BindPaths=@DATA_DIR@
+@SANDBOX@

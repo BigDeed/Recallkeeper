@@ -1,0 +1,24 @@
+[Unit]
+Description=Recallkeeper MCP SQLite backup
+OnFailure=recallkeeper-notify@%n.service
+
+[Service]
+Type=oneshot
+Environment=RECALLKEEPER_DATA_DIR=@DATA_DIR@
+Environment=RECALLKEEPER_SITE_ENV=@SITE_ENV@
+# Off-device settings (RECALLKEEPER_OFFSITE_DIR, RECALLKEEPER_OFFSITE_MOUNT) come from here.
+EnvironmentFile=-@SITE_ENV@
+WorkingDirectory=@REPO_ROOT@
+UMask=0077
+# backup.sh writes its own log ($DATA_DIR/backup.log); stdout and stderr go to the journal.
+ExecStart=@REPO_ROOT@/scripts/backup.sh
+# Writable: the data dir (backups/ and the shared lock <db>.lock) and the off-device dir.
+BindPaths=@DATA_DIR@
+@OFFSITE_RW@
+# Read-only, for the config snapshot: the site settings file and the recallkeeper unit files.
+# The repo (for the git bundle) is bound read-only by the sandbox block below; a git
+# worktree also gets its shared git dir.
+BindReadOnlyPaths=-@SITE_ENV@
+@UNIT_FILE_BINDS@
+@GIT_BIND@
+@SANDBOX@

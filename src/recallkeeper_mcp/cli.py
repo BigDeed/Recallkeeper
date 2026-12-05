@@ -1,0 +1,886 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from recallkeeper_mcp.auth import generate_token, read_token_file
+from recallkeeper_mcp.config import load_settings
+from recallkeeper_mcp.dbguard import MissingDatabaseError
+from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.migrations import SchemaVersionError, schema_status
+from recallkeeper_mcp.oauth_store import OAuthStore
+from recallkeeper_mcp.server import run_server
+from recallkeeper_mcp.store import MemoryStore
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    if getattr(args, "stdio", False):
+        from recallkeeper_mcp.server import run_stdio_server
+
+        run_stdio_server()
+        return 0
+    run_server()
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    path = Path(args.file)
+    store = MemoryStore(
+        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        migrate=False,
+    )
+    try:
+        if path.suffix.lower() == ".jsonl":
+            from recallkeeper_mcp.jsonl_io import ImportFormatError, import_lines
+
+            with path.open(encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            try:
+                res = import_lines(store, lines)
+            except ImportFormatError as exc:
+                print(f"Import failed, nothing was written: {exc}", file=sys.stderr)
+                return 1
+            print(
+                f"Imported {res.imported} memories from {path} "
+                f"(skipped existing {res.skipped_existing}, legacy format {res.legacy}, "
+                f"tombstoned {res.tombstoned})"
+            )
+        else:
+            text = path.read_text(encoding="utf-8")
+            defaults = {
+                "kind": args.kind,
+                "source_bot": args.source_bot,
+            }
+            ids = store.import_markdown_bullets(text, defaults)
+            print(f"Imported {len(ids)} bullet memories from {path}")
+    finally:
+        store.close()
+    return 0
+
+
+def _install_token_policies(settings: Any) -> None:
+    """Load the token policies, as the server does, so a nightly command knows which writers
+    may replace an owner's rule on their own (client_policy.may_replace_owner_rules). Without
+    them only the primary token counts, and every other writer's change waits as a card."""
+    from recallkeeper_mcp.auth import FileTokenVerifier
+    from recallkeeper_mcp.client_policy import install_policies
+
+    try:
+        install_policies(FileTokenVerifier(settings.token_file, settings.tokens_dir).policies)
+    except Exception as exc:  # noqa: BLE001 - the command still runs, with the safe default
+        logging.getLogger(__name__).warning("Token policies not loaded (%s)", type(exc).__name__)
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    settings = load_settings()
+    _install_token_policies(settings)
+    # The audit reads stored vectors, so it does not need to load the embedding model.
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    try:
+        result = store.run_audit(trigger=args.trigger)
+    finally:
+        store.close()
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_backfill_embeddings(args: argparse.Namespace) -> int:
+    """Embed rows that have no vector yet. Uses the local model cache only (no download)."""
+    settings = load_settings()
+    embeddings = EmbeddingService.create(allow_download=False)
+    if not embeddings.enabled:
+        print(
+            "Embeddings are unavailable (model not cached or disabled); nothing was done.",
+            file=sys.stderr,
+        )
+        return 1
+    store = MemoryStore(settings.db_path, embeddings, recall_min_cosine=settings.recall_min_cosine, migrate=False)
+    try:
+        counts = store.backfill_embeddings(limit=args.limit)
+    finally:
+        store.close()
+    print(json.dumps(counts))
+    return 0
+
+
+def cmd_secrets_scan(_args: argparse.Namespace) -> int:
+    """Read-only: list stored memories that look like they hold a secret (ids and kinds only)."""
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.secrets_guard import find_secret
+
+    settings = load_settings()
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    hits = []
+    try:
+        for row in store._conn.execute(
+            "SELECT id, content, subject, tags, source_ref FROM memories WHERE forgotten_at IS NULL"
+        ):
+            # source_ref skips the card check: chat ids are long digit runs that often pass Luhn.
+            for text, cards in (
+                (row["content"], True),
+                (row["subject"], True),
+                (row["tags"], True),
+                (row["source_ref"], False),
+            ):
+                kind = find_secret(text or "", cards=cards)
+                if kind:
+                    hits.append({"id": row["id"], "looks_like": kind})
+                    break
+    finally:
+        store.close()
+    print(json.dumps({"flagged": len(hits), "items": hits}))
+    return 0 if not hits else 1
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.ingest import ingest_file
+
+    settings = load_settings()
+    _install_token_policies(settings)
+    store = MemoryStore(
+        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        migrate=False,
+    )
+    try:
+        res = ingest_file(
+            store,
+            Path(args.file),
+            default_bot=args.source_bot,
+            dry_run=args.dry_run,
+            only_decisions=not args.all_bullets,
+        )
+    finally:
+        store.close()
+    print(json.dumps(res))
+    return 0 if res["error"] == 0 else 1
+
+
+def cmd_ingest_inbox(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.ingest import ingest_inbox
+
+    settings = load_settings()
+    _install_token_policies(settings)
+    inbox = Path(args.dir) if args.dir else settings.data_dir / "inbox"
+    store = MemoryStore(
+        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        migrate=False,
+    )
+    try:
+        res = ingest_inbox(store, inbox, dry_run=args.dry_run)
+        if not args.dry_run and not getattr(args, "no_upkeep", False):
+            # The nightly upkeep (R3-b) rides on this nightly timer: summaries and other
+            # automatic changes, each with a receipt.
+            from recallkeeper_mcp.upkeep import run_upkeep
+
+            res["upkeep"] = run_upkeep(store)
+    finally:
+        store.close()
+    print(json.dumps(res))
+    # The ingest is committed before the upkeep runs. A failed upkeep job still fails the
+    # timer (exit 1), so OnFailure alerts (R3-d1); the same test as `recallkeeper upkeep`.
+    return 0 if res["errors"] == 0 and not _upkeep_failed(res.get("upkeep") or {}) else 1
+
+
+def _upkeep_failed(res: dict) -> bool:
+    return any(isinstance(v, dict) and "error" in v for v in res.values())
+
+
+def cmd_upkeep(_args: argparse.Namespace) -> int:
+    """Run the nightly upkeep now (summaries and other automatic changes, with receipts)."""
+    from recallkeeper_mcp.upkeep import run_upkeep
+
+    settings = load_settings()
+    _install_token_policies(settings)
+    store = MemoryStore(
+        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        migrate=False,
+    )
+    try:
+        res = run_upkeep(store)
+    finally:
+        store.close()
+    print(json.dumps(res))
+    return 0 if not _upkeep_failed(res) else 1
+
+
+def cmd_rejected(args: argparse.Namespace) -> int:
+    """Owner path for rejected values (R3-b): list them, or lift one (with a receipt)."""
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.rejections import list_rejections, remove_rejection
+    from recallkeeper_mcp.store import utc_now_iso
+
+    settings = load_settings()
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    try:
+        if args.action == "list":
+            print(json.dumps({"rejected": list_rejections(store)}))
+            return 0
+        if args.id is None:
+            print("recallkeeper rejected remove needs the id from recallkeeper rejected list", file=sys.stderr)
+            return 2
+        try:
+            with store._write_transaction():
+                out = remove_rejection(store, args.id, by="owner-cli", now=utc_now_iso())
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(json.dumps({"removed": out["id"], "receipt_id": out["receipt_id"]}))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_export(_args: argparse.Namespace) -> int:
+    import os
+    import stat
+
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.jsonl_io import export_lines
+
+    settings = load_settings()
+    # Export only reads, so it does not need the embedding model.
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    try:
+        lines = export_lines(store)
+    finally:
+        store.close()
+    try:
+        fd = sys.stdout.fileno()
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    except (AttributeError, OSError, ValueError):
+        pass  # stdout is a pipe, a terminal or a capture object
+    for line in lines:
+        sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+    print(
+        "Note: this export holds forgotten rows and medical and id text. Keep the file private.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def cmd_purge(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    store = MemoryStore(
+        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        migrate=False,
+    )
+    try:
+        result = store.hard_purge_detailed(args.id)
+        if not result["purged"]:
+            print(f"Memory not found: {args.id}", file=sys.stderr)
+            return 1
+        print(f"Purged {args.id}")
+        if result["revived"]:
+            print("Current again (no newer version is left): " + ", ".join(result["revived"]))
+        if result["relinked"]:
+            print("Now superseded by the next version: " + ", ".join(result["relinked"]))
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.restore import main_restore
+
+    return main_restore(args, load_settings())
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.setup_wizard import DEFAULT_CLIENT, run_init
+
+    return run_init(
+        args.client or DEFAULT_CLIENT, transport=args.transport, owner_name=args.owner_name
+    )
+
+
+def cmd_bot_add(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.site_profile import (
+        ProfileError,
+        load_profile,
+        profile_path,
+        with_bot,
+        write_profile,
+    )
+
+    path = profile_path()
+    try:
+        profile = with_bot(
+            load_profile(path),
+            args.id,
+            args.name,
+            tuple(args.alias or ()),
+            privileged=args.privileged,
+        )
+        write_profile(profile, path)
+    except ProfileError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    print(f"Added bot {args.id!r} to {path}.")
+    print("Restart the server (or the client that starts it) to pick it up.")
+    return 0
+
+
+def cmd_profile(_args: argparse.Namespace) -> int:
+    """Where the profile is and which ids it defines. Names and aliases are not printed."""
+    from recallkeeper_mcp.site_profile import ProfileError, load_profile, profile_path
+
+    path = profile_path()
+    try:
+        profile = load_profile(path)
+    except ProfileError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    print(f"profile: {path} ({'present' if path.exists() else 'not present, built-in defaults apply'})")
+    print(f"owner id: {profile.owner_id}")
+    print(f"bot ids: {', '.join(sorted(profile.registry()))}")
+    print(f"privileged: {', '.join(sorted(profile.privileged_viewers()))}")
+    print(f"seed entities: {len(profile.entities)}")
+    settings = load_settings()
+    if settings.db_path.exists():
+        import sqlite3
+
+        from recallkeeper_mcp.bots import canonical_bot
+
+        conn = sqlite3.connect(f"{settings.db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            authors = [r[0] for r in conn.execute("SELECT DISTINCT source_bot FROM memories")]
+        except sqlite3.Error:
+            authors = []
+        finally:
+            conn.close()
+        unknown = sorted(a for a in authors if canonical_bot(a) is None)
+        if unknown:
+            print(f"authors in the database with no bot id: {', '.join(unknown)}")
+            print("  These bots are refused until the profile lists them (recallkeeper bot-add <id>).")
+    return 0
+
+
+def _request_reload() -> None:
+    """Ask a running systemd service to re-read tokens. Best effort; never fails the command.
+
+    The server also re-reads token files within a few seconds on its own, so this is an
+    optimization for systemd hosts and a no-op everywhere else.
+    """
+    import shutil
+    import subprocess
+
+    if shutil.which("systemctl") is None:
+        return
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "reload", "recallkeeper-mcp.service"],
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cmd_token_issue(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.token_admin import TokenError, issue_token
+
+    settings = load_settings()
+    tokens_dir = settings.tokens_dir or settings.data_dir / "tokens"
+    try:
+        out = issue_token(
+            args.name,
+            tokens_dir=tokens_dir,
+            bots=args.bot,
+            read_only=args.read_only,
+            sensitivity_read=args.sensitivity_read,
+            owner_words=args.owner_words,
+            projects=args.project,
+            owner_quotes=args.owner_quotes,
+            quotes_replace_rules=args.quotes_replace_rules,
+        )
+    except TokenError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    _request_reload()
+    print(f"Issued token for {out['client']!r}.")
+    print(f"Token file:  {out['token_file']}")
+    print(f"Policy file: {out['policy_file']}")
+    print(
+        "MCP URL:     http://<host>:<port>/mcp  with header  "
+        "Authorization: Bearer <contents of the token file>"
+    )
+    print("The token value is not printed. Read it from that file, and keep it private.")
+    print("A reload was requested; the server also picks up token changes within a few seconds.")
+    return 0
+
+
+def cmd_token_revoke(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.token_admin import TokenError, revoke_token
+
+    settings = load_settings()
+    tokens_dir = settings.tokens_dir or settings.data_dir / "tokens"
+    try:
+        out = revoke_token(args.name, tokens_dir=tokens_dir, data_dir=settings.data_dir)
+    except TokenError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    _request_reload()
+    for path in out["files"]:
+        print(f"Moved: {path}")
+    print(f"Kept in {out['moved_to']}. Move the files back to undo.")
+    print("A reload was requested; the server also picks up token changes within a few seconds.")
+    return 0
+
+
+def cmd_token_init(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    path = settings.token_file
+    if path.exists() and not args.force:
+        print(f"Token file already exists: {path}")
+        return 0
+    token = generate_token()
+    path.write_text(token + "\n", encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:  # Windows: the profile ACL governs access
+        pass
+    print(f"Wrote token to {path}")
+    return 0
+
+
+def cmd_token_show(_args: argparse.Namespace) -> int:
+    settings = load_settings()
+    token = read_token_file(settings.token_file)
+    print(token)
+    return 0
+
+
+def cmd_oauth_list(_args: argparse.Namespace) -> int:
+    """Print grant ids and the bot client each one is bound to. Never prints a token."""
+    settings = load_settings()
+    try:
+        rows = OAuthStore(settings.data_dir, create=False).list_grants()
+    except ValueError:
+        print("recallkeeper: OAuth state file is unreadable.", file=sys.stderr)
+        return 2
+    if not rows:
+        print("No OAuth grants.")
+        return 0
+    for row in rows:
+        created = row.get("created_at")
+        if isinstance(created, int):
+            stamp = datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            stamp = "unknown"
+        status = "revoked" if row.get("revoked") else "active"
+        print(
+            f"{row.get('id')}  bot={row.get('bot_client_id')}  "
+            f"oauth_client={row.get('oauth_client_id')}  redirect={row.get('redirect_uri')}  "
+            f"created={stamp}  status={status}"
+        )
+    return 0
+
+
+def cmd_oauth_revoke(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    store = OAuthStore(settings.data_dir, create=False)
+    if not store.path.is_file():
+        print("recallkeeper: no OAuth grants.", file=sys.stderr)
+        return 2
+    try:
+        count = store.revoke(args.target)
+    except ValueError:
+        print("recallkeeper: OAuth state file is unreadable.", file=sys.stderr)
+        return 2
+    if count == 0:
+        print(f"recallkeeper: no active OAuth grant matches {args.target!r}.", file=sys.stderr)
+        return 2
+    print(f"Revoked {count} OAuth grant(s).")
+    return 0
+
+
+# Commands that open the database. Each one is refused before it loads anything when the
+# database file is missing in a used folder (dbguard); MemoryStore checks again when it opens.
+# restore may create the file on purpose and is not listed; migrate checks the guard itself
+# (it has --new-database).
+DB_COMMANDS = {
+    "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
+    "ingest-inbox", "export", "purge", "upkeep", "rejected",
+}
+
+# Commands that must not be stopped by the schema gate.
+GATE_EXEMPT = {
+    "serve", "migrate", "restore", "token-init", "token-show", "token-issue", "token-revoke",
+    "oauth-list", "oauth-revoke", "init", "bot-add", "profile",
+}
+
+
+def _schema_gate(settings) -> int | None:
+    """Exit code 2 (with a message) when the live schema does not match this code, else None.
+    Runs before any embedding model is loaded and before the database is opened for writing."""
+    status = schema_status(settings.db_path)
+    if status.exists and not status.ok:
+        print(f"recallkeeper: {status.describe()}", file=sys.stderr)
+        return 2
+    return None
+
+
+def _service_answers(host: str, port: int, timeout_s: float = 2.0) -> bool:
+    import urllib.request
+
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1"}.get(host, host)
+    if ":" in target:
+        target = f"[{target}]"
+    try:
+        with urllib.request.urlopen(f"http://{target}:{port}/health", timeout=timeout_s):
+            return True
+    except Exception as exc:  # an HTTP error status still means a server answered
+        return hasattr(exc, "code")
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    import sqlite3
+
+    from recallkeeper_mcp import dblock
+    from recallkeeper_mcp.migrations import rollback_migration
+
+    settings = load_settings()
+    db = settings.db_path
+    status = schema_status(db)
+
+    if args.status:
+        if not status.exists:
+            print("database: new (no file yet); every migration is pending")
+        print(f"code expects: v{status.code_version}")
+        print(f"applied: {', '.join(f'v{v}' for v in status.applied) or 'none'}")
+        print(f"pending: {', '.join(f'v{v}' for v in status.pending) or 'none'}")
+        print(f"unknown (applied but not in this code): {', '.join(f'v{v}' for v in status.unknown) or 'none'}")
+        return 0
+
+    if args.rollback is not None:
+        target = args.rollback
+        if not args.yes:
+            print(
+                f"Refusing: rolling back to v{target} changes the live schema. Re-run with --yes.",
+                file=sys.stderr,
+            )
+            return 2
+        if not status.exists:
+            print("Nothing to roll back: the database does not exist.", file=sys.stderr)
+            return 2
+        if target < 0 or target >= (max(status.applied, default=0)):
+            print(
+                f"Nothing to roll back: the schema is at v{status.db_version}, target v{target}.",
+                file=sys.stderr,
+            )
+            return 2
+    elif not status.exists:
+        # A plain migrate creates and initializes a new database only in a fresh folder. In a
+        # folder that was used (the marker names this file), the database is lost: refuse like
+        # every other command, unless --new-database or RECALLKEEPER_ALLOW_NEW_DB=1 (R3-d1).
+        from recallkeeper_mcp import dbguard
+
+        if not args.new_database:
+            try:
+                dbguard.check_database(db)
+            except MissingDatabaseError as exc:
+                print(
+                    f"recallkeeper: {exc} To start a new empty database on purpose, run "
+                    "recallkeeper migrate --new-database.",
+                    file=sys.stderr,
+                )
+                return 2
+    elif status.unknown:
+        print(f"recallkeeper: {status.describe()}", file=sys.stderr)
+        return 2
+    elif not status.pending:
+        print(f"Schema is up to date (v{status.db_version}).")
+        return 0
+
+    if not args.force and _service_answers(settings.host, settings.port):
+        print(
+            "Refusing: the service answers on its configured port, so it holds the old schema "
+            "in memory. Stop the service first (or use --force if you know it is safe).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.rollback is not None:
+        fd = dblock.acquire_shared(db)
+        conn = sqlite3.connect(str(db), check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            while True:
+                current = schema_status(db).applied
+                if not current or max(current) <= args.rollback:
+                    break
+                v = max(current)
+                rollback_migration(conn, v, db)
+                print(f"Rolled back v{v} (backup written to {db.parent / 'backups'})")
+        finally:
+            conn.close()
+            dblock.release(fd)
+        print(f"Schema is now v{schema_status(db).db_version}.")
+        return 0
+
+    # migrate may create a new database on purpose: a fresh folder, --new-database or
+    # RECALLKEEPER_ALLOW_NEW_DB=1 (checked above). restore creates its own file.
+    store = MemoryStore(
+        db, EmbeddingService(model_name="unused", enabled=False), migrate=True,
+        allow_create=bool(args.new_database) or not status.exists,
+    )
+    store.close()
+    after = schema_status(db)
+    applied = [v for v in status.pending if v in after.applied]
+    print(
+        f"Applied {', '.join(f'v{v}' for v in applied) or 'nothing'}; "
+        f"schema is now v{after.db_version}."
+    )
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="recallkeeper")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    serve = sub.add_parser(
+        "serve",
+        help="Run the MCP server: HTTP by default, or --stdio when a client starts it",
+    )
+    serve.add_argument(
+        "--stdio", action="store_true",
+        help="Talk MCP over stdin and stdout instead of listening on a port",
+    )
+    serve.set_defaults(func=cmd_serve)
+
+    imp = sub.add_parser(
+        "import",
+        help="Import a JSONL export (v2 or legacy) or Markdown bullets",
+        description=(
+            "FILE.jsonl is an export from `recallkeeper export`. A version 2 export keeps ids, "
+            "sensitivity, supersede chains, event dates, entity links and forgotten rows, and "
+            "skips ids that already exist. An older export is re-created as new rows with its "
+            "supersede chains rebuilt. Every line is checked first: a bad line exits 1 and "
+            "nothing is written. Any other file is read as Markdown bullets "
+            "(--kind and --source-bot apply)."
+        ),
+    )
+    imp.add_argument("file")
+    imp.add_argument("--kind", default="fact")
+    imp.add_argument("--source-bot", default="import")
+    imp.set_defaults(func=cmd_import)
+
+    aud = sub.add_parser("audit", help="Run the contradiction and stale audit (writes flags only)")
+    aud.add_argument("--trigger", default="cli")
+    aud.set_defaults(func=cmd_audit)
+
+    bf = sub.add_parser(
+        "backfill-embeddings",
+        help="Embed memories that have no vector yet (needs the model in the local cache)",
+    )
+    bf.add_argument("--limit", type=int, default=None, help="Embed at most N rows")
+    bf.set_defaults(func=cmd_backfill_embeddings)
+
+    scan = sub.add_parser("secrets-scan", help="List stored memories that look like they hold a secret (read-only)")
+    scan.set_defaults(func=cmd_secrets_scan)
+
+    ing = sub.add_parser("ingest", help="Ingest one JSONL or Markdown file of bot notes")
+    ing.add_argument("file")
+    ing.add_argument("--source-bot", default=None)
+    ing.add_argument("--dry-run", action="store_true")
+    ing.add_argument("--all-bullets", action="store_true", help="Do not filter Markdown bullets by decision cues")
+    ing.set_defaults(func=cmd_ingest)
+
+    inb = sub.add_parser("ingest-inbox", help="Nightly job: ingest every file in the inbox directory")
+    inb.add_argument("--dir", default=None)
+    inb.add_argument("--dry-run", action="store_true")
+    inb.add_argument(
+        "--no-upkeep", action="store_true",
+        help="Skip the nightly upkeep (summaries and other automatic changes) after the ingest",
+    )
+    inb.set_defaults(func=cmd_ingest_inbox)
+
+    upk = sub.add_parser(
+        "upkeep", help="Run the nightly upkeep now: summaries and other automatic changes, with receipts"
+    )
+    upk.set_defaults(func=cmd_upkeep)
+
+    exp = sub.add_parser(
+        "export",
+        help="Export every memory as JSONL (version 2, includes forgotten and sensitive rows)",
+        description=(
+            "Writes one JSON line per memory to stdout: all rows, including superseded, "
+            "forgotten, medical and id rows, with entity links. When stdout is a file, its mode "
+            "is set to 0600. Keep the file private."
+        ),
+    )
+    exp.set_defaults(func=cmd_export)
+
+    rej = sub.add_parser(
+        "rejected", help="Owner only: list rejected values, or remove one so bots may store it again"
+    )
+    rej.add_argument("action", choices=("list", "remove"))
+    rej.add_argument("id", nargs="?", type=int, help="the id from 'recallkeeper rejected list'")
+    rej.set_defaults(func=cmd_rejected)
+
+    purge = sub.add_parser("purge", help="Hard-delete a memory by id (admin)")
+    purge.add_argument("id")
+    purge.set_defaults(func=cmd_purge)
+
+    rst = sub.add_parser(
+        "restore",
+        help="List backups, or restore the database from one (dry run unless --yes)",
+        description=(
+            "recallkeeper restore --list [--dir D] lists candidate backups, newest first. "
+            "recallkeeper restore FILE checks FILE on a staging copy and compares counts "
+            "(dry run, changes nothing). recallkeeper restore FILE --yes replaces the live "
+            "database: it refuses while the service or a job has the database open or the "
+            "port is in use, keeps a pre-restore copy, moves the old files aside and rolls "
+            "back on failure. Exit codes: 0 ok, 1 bad backup or failed restore, 2 refused."
+        ),
+    )
+    rst.add_argument("file", nargs="?", help="Backup file to restore from")
+    rst.add_argument("--list", action="store_true", help="List candidate backups, newest first")
+    rst.add_argument("--dir", default=None, help="Directory for --list (default <data dir>/backups)")
+    rst.add_argument("--yes", action="store_true", help="Really restore (default is a dry run)")
+    rst.set_defaults(func=cmd_restore)
+
+    tok = sub.add_parser("init", help="First-run setup: create the data dir, database and token, then print client config")
+    tok.add_argument(
+        "--client", default=None,
+        help="Print config for this client: generic (default), claude, codex, cursor, grok-bot",
+    )
+    tok.add_argument(
+        "--transport", default=None, choices=["stdio", "http"],
+        help="stdio: the client starts the server. http: a shared server with a token. "
+             "Default: what the client normally uses",
+    )
+    tok.add_argument(
+        "--owner-name", default=None,
+        help="Your name, as agents should refer to you (written to a new profile only)",
+    )
+    tok.set_defaults(func=cmd_init)
+
+    bot = sub.add_parser(
+        "bot-add",
+        help="Register a bot id in the site profile, so it can write memories",
+    )
+    bot.add_argument("id", help="Bot id: lowercase letters, digits and '-'")
+    bot.add_argument("--name", default=None, help="Display name (default: the id)")
+    bot.add_argument("--alias", action="append", default=None, help="Another name for it (repeatable)")
+    bot.add_argument(
+        "--privileged", action="store_true",
+        help="Let it read medical and id records on the primary token",
+    )
+    bot.set_defaults(func=cmd_bot_add)
+
+    prof = sub.add_parser("profile", help="Show where the site profile is and which ids it defines")
+    prof.set_defaults(func=cmd_profile)
+
+    tok = sub.add_parser("token-init", help="Create bearer token file if missing")
+    tok.add_argument("--force", action="store_true")
+    tok.set_defaults(func=cmd_token_init)
+
+    issue = sub.add_parser(
+        "token-issue",
+        help="Create a per-client token and policy (works on any OS)",
+        description=(
+            "Writes NAME and NAME.policy.json into the tokens dir, both private. The policy is "
+            "validated before anything is written, and an existing file is never overwritten. "
+            "The token value is never printed."
+        ),
+    )
+    issue.add_argument("name", help="Client name: lowercase letters, digits and '-'")
+    issue.add_argument("--bot", action="append", default=None, metavar="ID",
+                       help="Bot id this client may use (repeatable; defaults to NAME)")
+    issue.add_argument("--read-only", action="store_true", help="Policy write=false")
+    issue.add_argument("--sensitivity-read", action="append", default=None, metavar="CLASS",
+                       choices=["medical", "id"], help="Allow reading medical or id rows (repeatable)")
+    issue.add_argument("--owner-words", action="store_true", help="Allow owner_words provenance")
+    issue.add_argument(
+        "--owner-quotes",
+        action="store_true",
+        help="Allow owner_words for text the owner typed in this bot's chat, with a source_ref "
+        "(narrower than --owner-words: no undo, no rejected values)",
+    )
+    issue.add_argument(
+        "--quotes-replace-rules",
+        action="store_true",
+        help="With --owner-quotes: a quoted change of mind replaces the older rule on its own "
+        "instead of raising a review card",
+    )
+    issue.add_argument("--project", action="append", default=None, metavar="NAME",
+                       help="Limit project memories to this project (repeatable; default any). "
+                       "With one, the token works in it unless a call names another.")
+    issue.set_defaults(func=cmd_token_issue)
+
+    revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
+    revoke.add_argument("name")
+    revoke.set_defaults(func=cmd_token_revoke)
+
+    show = sub.add_parser("token-show", help="Print bearer token (admin)")
+    show.set_defaults(func=cmd_token_show)
+
+    oauth_list = sub.add_parser("oauth-list", help="List OAuth grants (no tokens are printed)")
+    oauth_list.set_defaults(func=cmd_oauth_list)
+
+    oauth_revoke = sub.add_parser(
+        "oauth-revoke",
+        help="Revoke one OAuth grant, or every active grant bound to a bot client",
+    )
+    oauth_revoke.add_argument("target", help="A grant id or a bot client id")
+    oauth_revoke.set_defaults(func=cmd_oauth_revoke)
+
+    mig = sub.add_parser(
+        "migrate",
+        help="Show or change the database schema version (apply, status, rollback)",
+        description=(
+            "Every other command stops with exit 2 when the database schema does not match "
+            "this code. recallkeeper migrate --status lists applied, pending and unknown "
+            "versions. recallkeeper migrate applies pending migrations (a pre-migration backup "
+            "is written first). recallkeeper migrate --rollback N --yes rolls back one version "
+            "at a time down to N, with a pre-rollback backup for each. Apply and rollback "
+            "refuse (exit 2) while the service answers on its port, unless --force."
+        ),
+    )
+    mig.add_argument("--status", action="store_true", help="Print applied, pending and unknown versions")
+    mig.add_argument("--rollback", type=int, metavar="N", default=None, help="Roll back down to version N")
+    mig.add_argument("--yes", action="store_true", help="Confirm a rollback")
+    mig.add_argument("--force", action="store_true", help="Skip the running-service check")
+    mig.add_argument(
+        "--new-database", action="store_true",
+        help="Create a new empty database even though this folder was used before (the file is missing)",
+    )
+    mig.set_defaults(func=cmd_migrate)
+
+    args = parser.parse_args()
+    if args.command in DB_COMMANDS:
+        from recallkeeper_mcp.dbguard import check_database
+
+        try:
+            check_database(load_settings().db_path)
+        except MissingDatabaseError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+    if args.command not in GATE_EXEMPT:
+        code = _schema_gate(load_settings())
+        if code is not None:
+            raise SystemExit(code)
+    try:
+        raise SystemExit(args.func(args))
+    except SchemaVersionError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    except MissingDatabaseError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is the floor in pyproject; 3.12 is what the live install runs.
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --frozen --group dev --python ${{ matrix.python }}
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Type check
+        run: uv run mypy
+      - name: Test
+        # The default suite never touches the network: model-marked tests are deselected by
+        # addopts and a guard fixture fails any test that tries to build the real model.
+        run: uv run pytest -q -p no:cacheprovider
+
+  contract:
+    name: frozen tool contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --group dev --python 3.12
+      # Clients cache tool output shapes, so these two files are a compatibility promise and
+      # are worth failing loudly and separately.
+      - run: uv run pytest -q -p no:cacheprovider tests/test_tool_contract.py tests/test_visibility_boundaries.py

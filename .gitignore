@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+public_url
+public_url.tmp
+*.db
+/tmp/
+uploads/
+
+.env
+*.env
+token
+*.bak*
+*.db-*
+*.db.pre-upgrade-*
+
+# A personal site profile belongs in the data directory, never here.
+/profile.toml

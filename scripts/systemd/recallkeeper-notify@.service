@@ -1,0 +1,14 @@
+[Unit]
+Description=Recallkeeper MCP failure notice for %i
+# No OnFailure= here, so a failing notifier cannot start itself in a loop.
+
+[Service]
+Type=oneshot
+Environment=RECALLKEEPER_DATA_DIR=@DATA_DIR@
+# RECALLKEEPER_ALERT_CMD (optional) comes from here.
+EnvironmentFile=-@SITE_ENV@
+UMask=0077
+ExecStart=@REPO_ROOT@/scripts/notify.sh %i
+# Deliberately not sandboxed: logger and journalctl --user need the real journal and the
+# user runtime dir. NoNewPrivileges still stops the alert command from gaining privileges.
+NoNewPrivileges=yes

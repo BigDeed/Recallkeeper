@@ -1,0 +1,198 @@
+# Fixture profile for the test suite. Every owner, bot and entity here is invented.
+# conftest.py selects it through RECALLKEEPER_PROFILE before the package is imported.
+
+[owner]
+id = "robin"
+name = "Robin"
+aliases = ["milo", "milo marlow", "mister robin", "mr robin"]
+
+[bots.the-curator]
+name = "The Curator"
+aliases = ["curator", "curator-smoke"]
+
+[bots.dr-sprocket]
+name = "dr sprocket"
+aliases = ["sprocket", "dr. sprocket", "doctor sprocket"]
+
+[bots.outlook]
+name = "Outlook"
+aliases = ["outlook-bot"]
+
+[bots.quartermaster]
+name = "Quartermaster"
+aliases = ["qm", "quartermaster-ops-lead", "Quartermaster · Ops lead", "ops-lead"]
+privileged = true
+
+[bots.juno]
+name = "Juno"
+privileged = true
+
+[bots.abacus]
+name = "Abacus"
+
+[bots.bram]
+name = "Bram"
+
+[bots.wrench]
+name = "Wrench"
+
+[bots.otto]
+name = "Otto"
+
+[bots.spade]
+name = "Spade"
+
+[bots.pike]
+name = "Pike"
+
+[bots.mr-almanac]
+name = "Mr. Almanac"
+aliases = ["mr almanac", "mister almanac"]
+
+[bots.mr-q]
+name = "Mr. Q"
+aliases = ["mr q", "mister q"]
+
+[bots.mr-poll]
+name = "Mr. Poll"
+aliases = ["mr poll", "mister poll"]
+
+[bots.forager]
+name = "Forager"
+
+[bots.the-steward]
+name = "The Steward"
+aliases = ["steward"]
+
+[bots.switchboard]
+name = "Switchboard"
+
+[bots.pathfinder-navigator]
+name = "Pathfinder Navigator"
+aliases = ["navigator"]
+
+[bots.amos]
+name = "Amos"
+
+[bots.dealmaker]
+name = "Dealmaker"
+aliases = ["dmk"]
+
+[bots.agent-zero]
+name = "Agent Zero"
+aliases = ["agent0"]
+
+[bots.bug-report]
+name = "Bug Report"
+aliases = ["bugreport", "bug-reporter"]
+
+[bots.claude-code]
+name = "Claude Code"
+
+[entities.robin]
+name = "Robin (Milo Marlow)"
+type = "person"
+aliases = ["Robin", "Milo", "Milo Marlow", "Miles Marlow"]
+description = "The owner of the fleet. Full name Miles Marlow; signs outside email as Milo Marlow."
+
+[entities.tessa]
+name = "Tessa Marlow"
+type = "person"
+aliases = ["Tessa", "Tessa Marlow"]
+description = "Robin's wife."
+
+[entities.iris]
+name = "Iris Marlow"
+type = "person"
+aliases = ["Iris", "Iris Marlow"]
+description = "Child in the household."
+
+[entities.remy]
+name = "Remy Marlow"
+type = "person"
+aliases = ["Remy", "Remy Marlow"]
+description = "Child in the household."
+
+[entities.jonah]
+name = "Jonah Elias Marlow"
+type = "person"
+aliases = ["Jonah", "Jonah Elias Marlow", "baby"]
+description = "Son of Milo and Tessa, born 2026-03-09."
+
+[entities.house]
+name = "House (12 Alder Hollow Dr)"
+type = "thing"
+aliases = ["Alder Hollow", "12 Alder Hollow", "Fern Place", "HOA", "FCWS"]
+description = "The household's current address and its HOA and water accounts. The data names no second house, so there is one entity."
+
+[entities.ex7]
+name = "Norda EX7"
+type = "thing"
+aliases = ["EX7", "Norda", "carlink", "carlink mcp", "user norda"]
+description = "Robin's used 2024 Norda EX7 and its carlink connector."
+
+[entities.jobs]
+name = "Jobs and career"
+type = "thing"
+aliases = ["job hunt", "career", "job pipeline", "VANDELAY", "Initech title", "parental leave"]
+description = "Robin's current employer, past work history and the active job hunt."
+
+[entities.lantern]
+name = "LANTERN"
+type = "thing"
+aliases = ["LANTERN", "lantern ios", "lantern cloud"]
+description = "The LANTERN iOS app and its cloud service."
+
+[entities.linden-law]
+name = "Linden Law"
+type = "org"
+aliases = ["Linden Law", "lindenlg", "Selma Voss", "Selma", "Keller", "Will Keller"]
+description = "The law firm handling the legal matter."
+
+[entities.health-coverage]
+name = "Health coverage and doctors"
+type = "thing"
+aliases = ["Medicaid", "Clear Sky Health", "Open Door Health", "SkyChoice", "STDHS", "pediatrician", "Meadowlark", "health plan", "doctors"]
+description = "Household health plan details and care providers."
+
+[entities.iris-school]
+name = "Iris's school"
+type = "thing"
+aliases = ["RCSD", "Oakbank", "Riverton Middle", "homeschool", "homeschooled"]
+description = "Iris's schooling (Riverton County School District)."
+
+[entities.pudding]
+name = "Pudding (home server)"
+type = "thing"
+aliases = ["pudding", "home server", "closet server"]
+description = "The small server that hosts the bots' services."
+
+[entities.fleet]
+name = "The bot fleet"
+type = "thing"
+aliases = ["fleet", "Recallkeeper", "Notebook", "chat bots", "memory hygiene", "quiet mode"]
+description = "Robin's bots, their shared rules and their shared memory."
+
+[entities.household-bills]
+name = "Household bills"
+type = "thing"
+aliases = ["bills to juno", "bill", "bills", "autopay", "household bills", "bill pay"]
+description = "Bill notices, reminders and payments."
+
+[entities.the-scout]
+name = "THE SCOUT (markets)"
+type = "thing"
+aliases = ["the scout", "rates vs stocks"]
+description = "The market research and trading watch."
+
+[entities.meals]
+name = "Meals and kitchen"
+type = "thing"
+aliases = ["meal plan", "kitchen prefs", "dinners"]
+description = "Weekly meal plans and kitchen preferences."
+
+[entities.gift-card-surveys]
+name = "Gift-card surveys"
+type = "thing"
+aliases = ["gift card survey", "survey", "surveys"]
+description = "The survey watch that looks for prize surveys."

@@ -1,0 +1,3 @@
+# Optional cron alternative to the systemd user timer and the in-process scheduler.
+# Install: crontab -e
+0 3 * * * RECALLKEEPER_DATA_DIR=$HOME/.local/share/recallkeeper-mcp $HOME/recallkeeper-mcp/scripts/backup.sh >>$HOME/.local/share/recallkeeper-mcp/backups/backup.log 2>&1

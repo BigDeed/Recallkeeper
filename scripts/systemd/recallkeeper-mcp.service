@@ -1,0 +1,38 @@
+[Unit]
+Description=Recallkeeper MCP shared memory server
+After=network.target
+# Every failure starts the notifier, also a crash before an automatic restart
+# (RestartMode=normal). notify.sh sends at most one alert per unit per 12 hours.
+OnFailure=recallkeeper-notify@%n.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO_ROOT@
+Environment=RECALLKEEPER_DATA_DIR=@DATA_DIR@
+Environment=RECALLKEEPER_TOKEN_FILE=@TOKEN_FILE@
+Environment=RECALLKEEPER_HOST=@HOST@
+Environment=RECALLKEEPER_PORT=@PORT@
+# Keep the ONNX model in the data dir (not on the private /tmp) so it survives restarts.
+Environment=FASTEMBED_CACHE_PATH=@DATA_DIR@/fastembed_cache
+# Site settings such as RECALLKEEPER_ALLOWED_HOSTS. install.sh never overwrites this file.
+EnvironmentFile=-@SITE_ENV@
+UMask=0077
+ExecStart=@REPO_ROOT@/.venv/bin/recallkeeper serve
+# SIGHUP reloads the token files without a restart.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+# Exit code 2 is a refusal that retrying cannot fix: the memory database file is missing,
+# or its schema is newer than this code. Do not retry it; the alert says why.
+RestartPreventExitStatus=2
+# uvicorn's graceful shutdown is 10 s; then the WAL checkpoint and close run.
+TimeoutStopSec=30
+# Writable: the data dir only (database, lock, tokens, model cache).
+BindPaths=@DATA_DIR@
+@TOKEN_BIND@
+@SANDBOX@
+
+[Install]
+WantedBy=default.target
