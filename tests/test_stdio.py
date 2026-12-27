@@ -119,6 +119,12 @@ async def test_a_named_client_is_held_to_its_policy(tmp_path: Path) -> None:
     )
     assert results[0][0] is True and "read-only" in results[0][1]
     assert results[1][0] is False and "Should not be stored" not in results[1][1]
+    _, read_results = await _session(
+        _env(tmp_path, RECALLKEEPER_CLIENT="reader"),
+        [("bubble", {"project": "garden", "topic": "seedlings"})],
+    )
+    assert read_results[0][0] is False
+    assert "version" in read_results[0][1]
 
 
 async def test_the_default_offers_only_the_core_tools(tmp_path: Path) -> None:
@@ -139,9 +145,63 @@ async def test_the_default_offers_only_the_core_tools(tmp_path: Path) -> None:
     assert {t.name for t in tools} == CORE_TOOLS
     assert all(t.annotations is not None for t in tools)
     text = init.instructions or ""
-    for absent in ("review_cards", "receipts", "feedback", "timeline"):
+    for absent in ("review_cards", "receipts", "feedback", "timeline", "bubble"):
         assert absent not in text, absent
+    assert "bubble" not in {t.name for t in tools}
     assert denied.isError
+
+
+async def test_stdio_bubble_resumes_a_named_project(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    instructions, results = await _session(
+        env,
+        [
+            (
+                "remember",
+                {
+                    "content": "Water the tomato seedlings twice a week",
+                    "kind": "fact",
+                    "source_bot": "pike",
+                    "project": "garden",
+                },
+            ),
+            ("bubble", {"project": "garden", "topic": "tomato seedlings"}),
+        ],
+    )
+    assert "Start each chat with brief, except bubble for named projects" in instructions
+    assert "Pass project to ask, recall and remember" in instructions
+    assert [err for err, _ in results] == [False, False]
+    payload = json.loads(results[1][1])
+    assert payload["version"] == 1
+    assert set(payload) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert payload["mode"] == "full" and len(payload["cursor"]) == 16
+    assert payload["status"] in {"ok", "partial"}
+    assert "seedling" in results[1][1].lower()
+
+    tokens = tmp_path / "fresh" / "tokens"
+    tokens.mkdir(parents=True, exist_ok=True)
+    (tokens / "gardener.policy.json").write_text(
+        json.dumps({"allowed_bots": ["pike"], "write": True, "projects": ["garden"]}),
+        encoding="utf-8",
+    )
+    (tokens / "nobrief.policy.json").write_text(
+        json.dumps({"allowed_bots": ["juno"], "tools_denied": ["brief"]}),
+        encoding="utf-8",
+    )
+    _, denied = await _session(
+        _env(tmp_path, RECALLKEEPER_CLIENT="gardener"),
+        [
+            ("bubble", {"project": "lab", "topic": "tomato seedlings"}),
+            ("bubble", {"project": "garden", "topic": "tomato seedlings"}),
+        ],
+    )
+    assert denied[0][0] is True and "may not use project" in denied[0][1]
+    assert denied[1][0] is False and "seedling" in denied[1][1].lower()
+    _, brief_denied = await _session(
+        _env(tmp_path, RECALLKEEPER_CLIENT="nobrief"),
+        [("bubble", {"project": "garden", "topic": "tomato seedlings"})],
+    )
+    assert brief_denied[0][0] is True and "may not call" in brief_denied[0][1]
 
 
 def test_an_unknown_toolset_is_refused_in_one_sentence(tmp_path: Path) -> None:

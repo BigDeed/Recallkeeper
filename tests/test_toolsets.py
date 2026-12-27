@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from recallkeeper_mcp.bubbles import DEFAULT_BUDGET
 from recallkeeper_mcp.client_policy import FLEET_DEFAULT, KNOWN_TOOLS
 from recallkeeper_mcp.config import Settings, load_settings
 from recallkeeper_mcp.policy_enforcement import policy_test_override
@@ -29,7 +30,7 @@ from recallkeeper_mcp.toolsets import (
 # Tool names that are not also ordinary words in the instructions ("rules and decisions").
 DISTINCT_NAMES = (
     "review_cards", "answer_card", "review_queue", "resolve_review", "run_audit", "receipts",
-    "undo", "feedback", "timeline", "set_sensitivity", "update_entity", "add_entity",
+    "undo", "feedback", "timeline", "set_sensitivity", "update_entity", "add_entity", "bubble",
 )
 
 
@@ -54,6 +55,10 @@ def test_groups_cover_every_known_tool_once() -> None:
     assert ALL_TOOLS == KNOWN_TOOLS
     assert set(TOOL_HINTS) == KNOWN_TOOLS
     assert CORE_TOOLS == {"brief", "ask", "recall", "remember", "supersede", "forget"}
+    assert len(CORE_TOOLS) == 6
+    assert "bubble" not in CORE_TOOLS
+    assert TOOLSETS["bubbles"] == frozenset({"bubble"})
+    assert "bubble" in ALL_TOOLS
 
 
 @pytest.mark.parametrize(
@@ -65,6 +70,7 @@ def test_groups_cover_every_known_tool_once() -> None:
         ("all", ALL_TOOLS),
         (" ALL ", ALL_TOOLS),
         ("review", CORE_TOOLS | TOOLSETS["review"]),
+        ("bubbles", CORE_TOOLS | TOOLSETS["bubbles"]),
         ("core, browse ,admin", CORE_TOOLS | TOOLSETS["browse"] | TOOLSETS["admin"]),
         ("review,all", ALL_TOOLS),
     ],
@@ -74,7 +80,7 @@ def test_parse_toolsets(value: str | None, expected: frozenset[str]) -> None:
 
 
 def test_an_unknown_toolset_is_an_error_not_a_fallback() -> None:
-    with pytest.raises(ToolsetError, match="'everything'.*core, review, browse, admin"):
+    with pytest.raises(ToolsetError, match="'everything'.*core, review, browse, admin, bubbles"):
         parse_toolsets("core,everything")
 
 
@@ -113,6 +119,17 @@ async def test_every_tool_by_default_in_code(store: MemoryStore, tmp_data: Path)
 
 async def test_a_group_adds_its_tools(store: MemoryStore, tmp_data: Path) -> None:
     assert set(await _tools(store, tmp_data, "review")) == CORE_TOOLS | TOOLSETS["review"]
+    assert set(await _tools(store, tmp_data, "bubbles")) == CORE_TOOLS | TOOLSETS["bubbles"]
+    assert "bubble" not in await _tools(store, tmp_data, "core")
+    assert "bubble" in await _tools(store, tmp_data, "all")
+
+
+async def test_bubble_description_points_to_follow_up(store: MemoryStore, tmp_data: Path) -> None:
+    tool = (await _tools(store, tmp_data, "bubbles"))["bubble"]
+    text = tool.description or ""
+    assert "partial means evidence is missing; check follow_up" in text
+    assert "try again" not in text
+    assert tool.inputSchema["properties"]["budget"]["default"] == DEFAULT_BUDGET
 
 
 async def test_every_tool_carries_its_annotations(store: MemoryStore, tmp_data: Path) -> None:
@@ -127,7 +144,7 @@ async def test_every_tool_carries_its_annotations(store: MemoryStore, tmp_data: 
         assert hints.destructiveHint == (None if read_only else destructive), name
     for name in ("forget", "supersede", "answer_card", "undo"):
         assert TOOL_HINTS[name][1], name
-    for name in ("brief", "ask", "recall"):
+    for name in ("brief", "ask", "recall", "bubble"):
         assert TOOL_HINTS[name][0], name
 
 
@@ -181,10 +198,12 @@ async def test_without_review_tools_brief_points_to_none(store: MemoryStore, tmp
 
 
 def test_full_instructions_are_unchanged_by_toolsets() -> None:
-    assert server_instructions(tools=ALL_TOOLS) == server_instructions()
+    text = server_instructions(tools=ALL_TOOLS)
+    assert text == server_instructions()
+    assert len(text.split()) < 460
 
 
-@pytest.mark.parametrize("toolsets", ["core", "browse", "admin", "review", "all"])
+@pytest.mark.parametrize("toolsets", ["core", "browse", "admin", "review", "bubbles", "all"])
 def test_instructions_point_only_to_offered_tools(toolsets: str) -> None:
     tools = parse_toolsets(toolsets)
     text = server_instructions("Robin", tools)
@@ -203,6 +222,14 @@ def test_instructions_point_only_to_offered_tools(toolsets: str) -> None:
     ):
         assert needle in text, (toolsets, needle)
     assert "—" not in text and "–" not in text
+    if "bubble" in tools:
+        assert "Start each chat with brief, except bubble for named projects" in text
+        assert "Pass project to ask, recall and remember" in text
+        assert "Working on a project? Pass project to brief" not in text
+    else:
+        assert "Start each chat with brief. It lists" in text
+        assert "Working on a project? Pass project to brief, ask, recall and remember" in text
+        assert "except bubble" not in text
 
 
 def test_core_instructions_are_shorter() -> None:

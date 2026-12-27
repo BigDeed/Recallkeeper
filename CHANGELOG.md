@@ -5,6 +5,79 @@ sees differently.
 
 ## Unreleased
 
+### Memory bubbles Phase 2: content cursor, `rejected-path` trails, bidirectional overlap
+
+**What and why.**
+- Added `mode` (`"full"` or `"unchanged"`) and a 16-hex SHA-256 `cursor` to `BubbleV1`,
+  plus optional `since` on `MemoryStore.bubble` and the MCP `bubble` tool. The cursor
+  hashes every rendered field on every `BubbleItem` (including `unresolved` and
+  `expires_at`) plus `follow_up`, `status`, `project`, `topic`, and `client_id`, so a
+  conflict that flips `unresolved` without fitting in the budget still invalidates `since`.
+  `status="unavailable"` returns `cursor=""` and never matches `since`.
+- Reserved `"partial"`, `mode`, `cursor`, and the minimum follow-up hint space during
+  `pack_bubble`, preventing a later overflow from evicting the hint for an item that fit.
+- Added `"rejected-path"` to `PRIORITY_TAGS` (ahead of `"next-step"`) so retired approaches
+  and retry conditions survive recency burial.
+- Added permission-gated, bidirectional `applies-to-<project>` overlap compilation:
+  incoming foreign-project rows tagged `applies-to-<project>` enter `core` (owner rules
+  and decisions) or `details` (normal rows even without a priority tag) without leaking
+  untagged foreign siblings; outgoing `applies-to-<other>` tags on the current project pull
+  priority-tagged rows from permitted linked projects (capped at 8). Foreign queries apply
+  `scope_for` sensitivity/author filtering plus explicit `policy.projects`, `normal`
+  sensitivity, `scope='project'`, and exact second-precision expiry gates.
+- Intentionally omitted caller-supplied `held` hash arrays from the MCP tool (emitting
+  dozens of SHA-256 hashes wastes expensive LLM output tokens) and added the deferred
+  portable-export design note at `docs/memory-bubbles-export.md`.
+
+**Files.** `src/recallkeeper_mcp/bubbles.py`, `src/recallkeeper_mcp/store.py`,
+`src/recallkeeper_mcp/server.py`, `scripts/eval_bubbles.py`,
+`tests/fixtures/bubble_scenarios.py`, `tests/fixtures/bubble_cases.jsonl`,
+`tests/invariance.py`, `tests/test_bubbles.py`, `tests/test_eval_bubbles.py`,
+`tests/test_scopes.py`, `tests/test_policy_http.py`, `tests/test_tool_policy_matrix.py`,
+`tests/test_stdio.py`, `docs/memory-bubbles.md`, `docs/memory-bubbles-export.md`.
+
+**Tests and eval.** Extended `bubble_cases.jsonl` to 66 cases (44 dev, 22 holdout) with
+`rejected_path` and `overlap` categories plus `unchanged` retention scoring. On the
+keyword-only simulation at budget 4,096, `bubble` passed 66/66 on first handoff (vs 58/66
+for `brief`), returned `mode="unchanged"` on 66/66 repeat calls (median 129 serialized
+bytes), and kept both hidden-row differentials at 0 (including foreign `applies-to` rows).
+
+**Bot-visible behavior.** The optional `bubble` tool accepts optional `since` and adds
+`mode` and `cursor` to its response. Clients that cached the earlier 5-key `bubble` output
+schema must refresh. Default core tools and their response shapes are unchanged.
+
+### Project memory bubbles and native KV quantization lab
+
+**What and why.** `bubbles.py` and `MemoryStore.bubble` compile a small project handoff
+from current SQLite evidence, so an agent can resume work without replaying a conversation.
+Owner rules and decisions come first, followed by recorded goals, blockers, failed
+attempts, next steps and topic matches. No additional memory store or migration.
+
+**Tests and risks.** `test_bubbles.py`, `test_scopes.py` and `invariance.py` cover
+budgeting, attribution, conflicting evidence, access changes, expiry and updates from
+another connection. The result is selective, not a complete history. A partial result
+can omit an entire constraint; it must not be treated as clearance to proceed.
+
+**Experiments.** `scripts/eval_bubbles.py` compares handoffs on the invented
+`bubble_cases.jsonl` and `bubble_scenarios.py` fixtures. `experiments/bubbles/`
+compares fresh processing and native prefix reuse in isolation, including `--kv-type
+f16|q8_0|q4_0` and `--mode lossy` to compare exact F16 against quantized KV state and
+suffix-split `q4_stable`. On the pinned CPU helper, F16 matched tokens, skipped prefix
+eval on restore, reduced 30-repeat reload TTFT by 80% to 98% (512 to 8,192 tokens,
+break-even 2), and grew to 224 MiB at 8,192 tokens. In the single unpadded lossy run,
+`q8_full` kept all three first-token hits at 53.2% of F16 state while `q4_full` and
+`q4_stable` missed all three (suffix eval still uses Q4 KV). `test_eval_bubbles.py` and
+`test_bubble_native.py` cover scoring, replay controls and kv-type isolation. The
+simulator is not model quality; the CPU helper is not a hosted latency SLA.
+
+**Bot-visible behavior.** `server.py`, `toolsets.py` and `client_policy.py` expose
+the read-only `bubble` tool with `RECALLKEEPER_TOOLSETS=core,bubbles` or `all`.
+Use it instead of `brief` to resume a named project. The default six tools and
+their response shapes are unchanged. Existing `all` installations gain one tool
+definition; select the individual groups without `bubbles` to opt out.
+`test_toolsets.py`, `test_tool_policy_matrix.py`, `test_stdio.py` and
+`test_policy_http.py` check registration, permissions and both transports.
+
 ### Test data and docs cleaned for a public release
 
 **What.** The test suite's site profile, household fixture and test strings no longer echo a

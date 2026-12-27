@@ -68,13 +68,14 @@ ARGS: dict[str, dict] = {
     "answer_card": {"card_id": "cnothing", "choice": "keep_all", "answered_by": "juno"},
     "ask": {"question": "spice"},
     "brief": {},
+    "bubble": {"project": "garden", "topic": "seedlings"},
     "receipts": {},
     "undo": {"receipt_id": "0000000000000000"},
     "feedback": {"rating": "right", "about": "ask"},
 }
 READ_TOOLS = [
     "recall", "decisions", "entities", "timeline", "review_queue", "review_cards", "bots", "stats",
-    "ask", "brief", "receipts",
+    "ask", "brief", "bubble", "receipts",
 ]
 
 
@@ -388,3 +389,74 @@ async def test_oversize_content_rejected(mcp) -> None:
     ):
         with pytest.raises(Exception, match="exceeds"):
             await call(mcp, FLEET_DEFAULT, name, args)
+    with pytest.raises(Exception, match="exceeds"):
+        await call(mcp, FLEET_DEFAULT, "bubble", {"project": "garden", "topic": big})
+
+
+# ------------------------------------------------------------------ bubble (optional tool)
+
+
+async def _seed_garden(mcp) -> None:
+    await call(mcp, FLEET_DEFAULT, "remember", {
+        "content": "Water the tomato seedlings twice a week",
+        "kind": "fact", "source_bot": "pike", "project": "garden",
+    })
+    await call(mcp, FLEET_DEFAULT, "remember", {
+        "content": "Never water the seedlings at night",
+        "kind": "rule", "source_bot": "robin", "provenance": "owner_words",
+        "source_ref": "chat:1", "project": "garden",
+    })
+
+
+def _assert_bubble_shape(out: dict) -> None:
+    assert set(out) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert out["version"] == 1
+    assert out["status"] in {"ok", "partial", "empty", "unavailable"}
+    assert out["mode"] in {"full", "unchanged"}
+    assert isinstance(out["cursor"], str)
+    if out["status"] != "unavailable":
+        assert len(out["cursor"]) == 16
+    for item in [*out["core"], *out["details"]]:
+        assert "id" not in item
+        assert {"text", "kind", "source"} <= set(item)
+
+
+async def test_bubble_returns_eligible_project_evidence(mcp) -> None:
+    await _seed_garden(mcp)
+    out = await call(mcp, FLEET_DEFAULT, "bubble", {
+        "project": "garden", "topic": "tomato seedlings",
+    })
+    _assert_bubble_shape(out)
+    assert out["status"] in {"ok", "partial"}
+    blob = json.dumps(out).lower()
+    assert "seedling" in blob
+    assert out["follow_up"] is None or isinstance(out["follow_up"], str)
+
+
+async def test_bubble_needs_an_explicit_allowed_project(mcp) -> None:
+    gardener = _policy(
+        "gardener", allowed_bots=frozenset({"pike"}), owner_words=False,
+        write=True, projects=frozenset({"garden"}),
+    )
+    install_policies({**POLICIES, "gardener": gardener})
+    await _seed_garden(mcp)
+    with pytest.raises(Exception, match="bubble needs a project"):
+        await call(mcp, gardener, "bubble", {"project": "  ", "topic": "seedlings"})
+    with pytest.raises(Exception, match="may not use project"):
+        await call(mcp, gardener, "bubble", {"project": "lab", "topic": "seedlings"})
+    out = await call(mcp, gardener, "bubble", {"project": "garden", "topic": "seedlings"})
+    _assert_bubble_shape(out)
+    assert out["status"] in {"ok", "partial"}
+
+
+async def test_bubble_denied_when_brief_is_denied(mcp) -> None:
+    policy = _policy("nobrief", tools_denied=frozenset({"brief"}))
+    with pytest.raises(Exception, match="may not call tool 'brief'"):
+        await call(mcp, policy, "bubble", ARGS["bubble"])
+
+
+async def test_bubble_read_only_token_still_reads(mcp) -> None:
+    await _seed_garden(mcp)
+    out = await call(mcp, READ_ONLY, "bubble", {"project": "garden", "topic": "seedlings"})
+    _assert_bubble_shape(out)
+    assert out["status"] != "unavailable"

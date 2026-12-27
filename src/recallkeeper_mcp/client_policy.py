@@ -26,7 +26,7 @@ KNOWN_TOOLS = frozenset(
         "remember", "recall", "decisions", "supersede", "forget", "history", "about",
         "entities", "add_entity", "update_entity", "timeline", "ingest", "run_audit",
         "review_queue", "resolve_review", "set_sensitivity", "bots", "stats",
-        "review_cards", "answer_card", "ask", "brief", "receipts", "undo", "feedback",
+        "review_cards", "answer_card", "ask", "brief", "bubble", "receipts", "undo", "feedback",
     }
 )
 
