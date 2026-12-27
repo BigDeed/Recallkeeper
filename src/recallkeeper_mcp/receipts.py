@@ -55,6 +55,7 @@ RECEIPT_KINDS = (
     "rejection_removed",
     "summary_unfolded",
     "owner_update",
+    "goal_superseded",
 )
 RECEIPTS_MAX = 100
 UNDO_NOT_ALLOWED = (
@@ -217,6 +218,8 @@ def undo(
         from recallkeeper_mcp.owner_updates import undo_owner_update
 
         summary = undo_owner_update(store, ref, stamp)
+    elif kind == "goal_superseded":
+        summary = _undo_goal_superseded(store, ref, stamp)
     elif kind == "summary_unfolded":
         _refuse(UNFOLD_NOT_UNDONE)
     else:  # pragma: no cover - the CHECK is in write_receipt
@@ -355,3 +358,19 @@ def _set_rejection(
         "UPDATE rejected_values SET removed_at = ?, removed_by = ? WHERE id = ?", (stamp, client_id, row["id"])
     )
     return "The value is no longer rejected: bots may store it again."
+
+
+def _undo_goal_superseded(store: MemoryStore, ref: dict[str, Any], stamp: str) -> str:
+    conn = store._conn
+    old_id, new_id = ref.get("old_id"), ref.get("new_id")
+    row = conn.execute(
+        "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (old_id,)
+    ).fetchone()
+    if row is None or row["forgotten_at"] is not None or row["superseded_by"] != new_id:
+        _refuse("The previous project goal changed again since, so this replacement cannot be undone.")
+    conn.execute(
+        "UPDATE memories SET superseded_by = NULL WHERE id = ? AND superseded_by = ?",
+        (old_id, new_id),
+    )
+    block_scope(store, f"goal_keep:{old_id}", stamp)
+    return "The previous project goal is active again, and Recallkeeper will not replace it on its own."

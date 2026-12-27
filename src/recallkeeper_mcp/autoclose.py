@@ -57,7 +57,9 @@ def _raised_before(created_at: str, cutoff: date) -> bool:
     return when.astimezone(timezone.utc).date() <= cutoff
 
 
-def auto_close_cards(store: MemoryStore, today: date, now: str | None = None) -> dict[str, int]:
+def auto_close_cards(
+    store: MemoryStore, today: date, now: str | None = None, *, dry_run: bool = False
+) -> dict[str, Any]:
     """Close the low-stakes flags nobody answered, each with a receipt. Counts only."""
     from recallkeeper_mcp.audit import flag_memory_ids
     from recallkeeper_mcp.receipts import write_receipt
@@ -68,6 +70,31 @@ def auto_close_cards(store: MemoryStore, today: date, now: str | None = None) ->
     counts = {"closed": 0, "kept_open": 0}
     conn = store._conn
     marks = ",".join("?" * len(AUTO_CLOSE_TYPES))
+    if dry_run:
+        flags = conn.execute(
+            f"SELECT * FROM pending_review WHERE status = 'pending' AND flag_type IN ({marks}) ORDER BY id",
+            AUTO_CLOSE_TYPES,
+        ).fetchall()
+        blocked = {
+            r[0] for r in conn.execute(
+                "SELECT scope FROM summary_state WHERE disabled = 1 AND scope LIKE 'autoclose:%'"
+            )
+        }
+        would_close = 0
+        kept_open = 0
+        for f in flags:
+            if not _raised_before(f["created_at"], cutoff):
+                continue
+            if f"autoclose:{f['id']}" in blocked:
+                kept_open += 1
+                continue
+            ids = flag_memory_ids(json.loads(f["memory_ids"]), json.loads(f["detail"]))
+            rows = [conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone() for mid in ids]
+            if not ids or not all(_plain_normal_live(r) for r in rows):
+                kept_open += 1
+                continue
+            would_close += 1
+        return {"dry_run": True, "would_close": would_close, "kept_open": kept_open}
     with store._write_transaction():
         flags = conn.execute(
             f"SELECT * FROM pending_review WHERE status = 'pending' AND flag_type IN ({marks}) ORDER BY id",

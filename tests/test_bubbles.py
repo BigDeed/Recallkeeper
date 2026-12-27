@@ -352,8 +352,8 @@ def test_denial_only_partial_has_no_misleading_follow_up(store: MemoryStore) -> 
 
 
 def test_follow_up_drops_control_characters(store: MemoryStore) -> None:
-    _project(store, "The seedling budget is $50 this spring", subject="seedling budget", tags=["goal"])
-    _project(store, "The seedling budget is $80 this spring", subject="seedling budget", tags=["goal"])
+    _project(store, "The seedling budget is $50 this spring", subject="seedling budget", tags=["blocker"])
+    _project(store, "The seedling budget is $80 this spring", subject="seedling budget", tags=["blocker"])
     out = _bubble(store, topic="seedling\x00\x1f budget\x7f " + "x" * 500)
     assert out["follow_up"] is not None
     assert all(c.isprintable() or c == " " for c in out["follow_up"])

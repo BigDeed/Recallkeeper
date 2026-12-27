@@ -5,6 +5,49 @@ sees differently.
 
 ## Unreleased
 
+### Second-pass `ask`, project summaries, singleton `goal` compaction, `upkeep --preview`, and hard LLM eval tier
+
+**What and why.**
+- **Second-pass `ask` (`store.py`):** When Pass 1 returns `not sure` or `don't know` on an
+  undisputed question, `_ask_pass2_candidates` expands through visible cued entity aliases
+  and Pass 1 top subjects, rescoring every new row strictly against the original question
+  text and vector before accepting a higher-confidence answer. Also suppresses
+  subject-keyed project summaries when a live row on the same subject matches.
+- **Project-scoped summaries and `dry_run` (`summaries.py`):** `run_summaries` now folds
+  older normal, non-expiring `scope="project"` plain fact/note series strictly within each
+  project boundary (by linked entity or normalized subject), skipping active constraint tags
+  (`goal`, `blocker`, `failed-attempt`, `rejected-path`, `applies-to-*`). Added
+  `dry_run=True` for non-mutating previews.
+- **Singleton project `goal` auto-supersede (`store.py`, `receipts.py`, `server.py`):**
+  Writing a new normal project `goal` automatically supersedes the previous active normal
+  `goal` in the same project and writes a `goal_superseded` receipt (undo restores it and
+  blocks future auto-supersede). `owner_words` governed goals stay protected unless the
+  writer may replace owner rules, and `next-step` rows continue to warn only.
+- **`recallkeeper upkeep --preview` (`upkeep.py`, `autoclose.py`, `store.py`, `cli.py`):**
+  Reports `would_forget`, `would_build`/`would_fold`, `would_replace`, `would_close`, and
+  entity learning counts read-only without loading the embedding model or mutating the DB.
+- **Hard multi-turn LLM eval tier (`scripts/eval_bubbles_llm.py`):** Added `--tier hard`
+  (12 invented cases across cursor invalidation mid-session, cross-project indirect
+  injection, superseded goal distractors, and partial-with-conflict priority) and
+  `--tier all` (28 cases).
+
+**Files.** `src/recallkeeper_mcp/store.py`, `src/recallkeeper_mcp/summaries.py`,
+`src/recallkeeper_mcp/receipts.py`, `src/recallkeeper_mcp/autoclose.py`,
+`src/recallkeeper_mcp/upkeep.py`, `src/recallkeeper_mcp/server.py`,
+`src/recallkeeper_mcp/cli.py`, `scripts/eval_bubbles_llm.py`,
+`tests/test_eval_bubbles_llm.py`, `tests/test_stage2_retrieval_compaction.py`,
+`README.md`, `CHANGELOG.md`.
+
+**Tests and risks.** Added unit, CLI, and hidden-row invariance tests for Pass 2 alias
+expansion and confidence honesty, isolated project summary folding and undo, singleton
+`goal` auto-supersede and undo, `upkeep --preview`, and the 12-case hard eval tier. No
+schema migration and no `core` tool schema changes.
+
+**Bot-visible behavior.** `ask` can recover answers phrased via entity aliases or shared
+subjects without inflating confidence. Saving a new project `goal` supersedes the prior
+normal project `goal` with a warning and undoable `goal_superseded` receipt. Old plain
+project series now fold within their project.
+
 ### Per-token toolsets, macOS portability, launchd installer, and CI matrix
 
 **What and why.**

@@ -559,7 +559,7 @@ recallkeeper purge <uuid>                 # hard delete (admin)
 recallkeeper audit                        # contradiction and stale audit (flags only)
 recallkeeper ingest notes.md --source-bot assistant [--dry-run] [--all-bullets]
 recallkeeper ingest-inbox [--dir DIR] [--dry-run] [--no-upkeep]
-recallkeeper upkeep                       # the nightly upkeep now (summaries, auto-close, entity learning)
+recallkeeper upkeep [--preview]           # the nightly upkeep now (or dry-run preview without writing)
 recallkeeper rejected list                # values the owner called wrong (ids and keys only)
 recallkeeper rejected remove <id>         # lift one, with a receipt
 recallkeeper secrets-scan                 # read-only

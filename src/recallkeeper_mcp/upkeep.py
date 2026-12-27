@@ -37,22 +37,48 @@ from recallkeeper_mcp.config import env
 log = logging.getLogger(__name__)
 
 
-def run_upkeep(store: MemoryStore, today: date | None = None, now: str | None = None) -> dict[str, Any]:
+def run_upkeep(
+    store: MemoryStore,
+    today: date | None = None,
+    now: str | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
     from recallkeeper_mcp.autoclose import auto_close_cards
     from recallkeeper_mcp.entity_learning import learn_entities
+    from recallkeeper_mcp.owner_updates import apply_owner_updates
     from recallkeeper_mcp.summaries import run_summaries
 
     today = today or datetime.now(timezone.utc).date()
     out: dict[str, Any] = {}
-    jobs = [
-        ("expired", lambda: {"forgotten": store.expire_due(now)}),
-        ("summaries", lambda: run_summaries(store, today, now)),
-        ("owner_updates", lambda: _owner_updates(store, now)),
-        ("auto_close", lambda: auto_close_cards(store, today, now)),
-        ("entities", lambda: learn_entities(
-            store, today, now, dry_run=env("ENTITY_LEARNING") != "1"
-        )),
-    ]
+    if dry_run:
+        jobs = [
+            ("expired", lambda: {"dry_run": True, "would_forget": store.count_expired_due(now)}),
+            ("summaries", lambda: run_summaries(store, today, now, dry_run=True)),
+            (
+                "owner_updates",
+                lambda: {**apply_owner_updates(store, now, dry_run=True), "enabled": env("OWNER_UPDATES") == "1"},
+            ),
+            ("auto_close", lambda: auto_close_cards(store, today, now, dry_run=True)),
+            (
+                "entities",
+                lambda: {
+                    "dry_run": True,
+                    **learn_entities(store, today, now, dry_run=True),
+                    "enabled": env("ENTITY_LEARNING") == "1",
+                },
+            ),
+        ]
+    else:
+        jobs = [
+            ("expired", lambda: {"forgotten": store.expire_due(now)}),
+            ("summaries", lambda: run_summaries(store, today, now)),
+            ("owner_updates", lambda: _owner_updates(store, now)),
+            ("auto_close", lambda: auto_close_cards(store, today, now)),
+            ("entities", lambda: learn_entities(
+                store, today, now, dry_run=env("ENTITY_LEARNING") != "1"
+            )),
+        ]
     for name, job in jobs:
         try:
             out[name] = job()

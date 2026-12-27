@@ -1192,6 +1192,58 @@ class MemoryStore:
             for stag in _SINGLETON_PROJECT_TAGS:
                 if stag not in lowered_tags:
                     continue
+                if stag == "goal" and sens == "normal" and where.expires_at is None:
+                    prior = self._conn.execute(
+                        f"""
+                        SELECT m.id, m.kind, m.note, m.provenance FROM memories m
+                        WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL
+                          AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ?
+                          AND m.sensitivity = 'normal' AND m.expires_at IS NULL{subj_filter}
+                          AND EXISTS (SELECT 1 FROM json_each(m.tags) je
+                                      WHERE LOWER(CAST(je.value AS TEXT)) = 'goal')
+                        ORDER BY m.created_at DESC, m.rowid DESC
+                        LIMIT 1
+                        """,
+                        (memory_id, where.key, *subj_params),
+                    ).fetchone()
+                    if prior is not None:
+                        from recallkeeper_mcp.client_policy import may_replace_owner_rules
+                        from recallkeeper_mcp.receipts import write_receipt
+
+                        prior_governed = prior["provenance"] == "owner_words" or (
+                            not prior["note"] and prior["kind"] in ("rule", "decision", "preference")
+                        )
+                        can_replace_governed = (not prior_governed) or (
+                            decision.provenance == "owner_words" and may_replace_owner_rules(client_id)
+                        )
+                        blocked = (
+                            self._conn.execute(
+                                "SELECT 1 FROM summary_state WHERE scope = ? AND disabled = 1",
+                                (f"goal_keep:{prior['id']}",),
+                            ).fetchone()
+                            is not None
+                        )
+                        if can_replace_governed and not blocked:
+                            self._mark_superseded(prior["id"], memory_id, bot, client_id)
+                            write_receipt(
+                                self,
+                                "goal_superseded",
+                                f"A newer project goal in {where.key} replaced the previous active goal. "
+                                "The older goal is kept in history.",
+                                memory_ids=[prior["id"], memory_id],
+                                ref={"old_id": prior["id"], "new_id": memory_id, "project": where.key},
+                                now=ts,
+                            )
+                            warnings.append(
+                                f"superseded prior active goal {prior['id']} in project {where.key!r} "
+                                "(undoable via receipts)"
+                            )
+                        else:
+                            warnings.append(
+                                f"project {where.key!r} already has an active goal ({prior['id']}); "
+                                "call supersede if this replaces it"
+                            )
+                    continue
                 prior = self._conn.execute(
                     f"""
                     SELECT m.id FROM memories m
@@ -1734,6 +1786,16 @@ class MemoryStore:
             raise ScopeError(f"This token may not write to project {where.key!r}.")
 
     @_locked
+    def count_expired_due(self, now: str | None = None) -> int:
+        """Count memories whose expiry has passed without modifying the database."""
+        stamp = now or utc_now_iso()
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM memories "
+            "WHERE forgotten_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?",
+            (stamp,),
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
     def expire_due(self, now: str | None = None) -> int:
         """Forget every memory whose expiry has passed (reason "expired"). Reads already hide
         them; this retires them for good, so they stop counting anywhere. Returns how many."""
@@ -2034,40 +2096,204 @@ class MemoryStore:
                 )
                 if span is not None and entity is None:
                     candidates = self._with_entity_range(question, candidates, span, viewer, client_id, tz)
+            from recallkeeper_mcp.ask import CONFIDENCE_LEVELS
             from recallkeeper_mcp.summaries import is_summary
 
-            # Summary hooks (R3-b). A summary holds the OLD values of a series. When a current
-            # note that shares one of its entities is also a candidate, the summary is left out,
-            # so it can neither outrank nor lower the confidence of the newest value. Otherwise
-            # it may answer, but it never joins a series (its entity links are left out of the
-            # candidate, so ask.same_series rule 2 fails); being newer, it would else become the
-            # "current" value of the very series it summarizes.
-            plain_ents = {
-                e for c in candidates if not is_summary(c) for e in (c.get("entities") or [])
-            }
-            candidates = [
-                {**c, "entities": []} if is_summary(c) else c
-                for c in candidates
-                if not (is_summary(c) and set(c.get("entities") or []) & plain_ents)
-            ]
-            with self._write_lock:
-                out = build_ask(
-                    self,
-                    question,
+            def _eval_candidates(cands: list[dict[str, Any]]) -> dict[str, Any]:
+                # Summary hooks (R3-b). A summary holds the OLD values of a series. When a current
+                # note that shares one of its entities (or its subject for subject-keyed project
+                # summaries) is also a candidate, the summary is left out, so it can neither
+                # outrank nor lower the confidence of the newest value. Otherwise it may answer,
+                # but it never joins a series.
+                plain_ents = {
+                    e for c in cands if not is_summary(c) for e in (c.get("entities") or [])
+                }
+                plain_subjs = {
+                    (c.get("subject") or "").strip().lower()
+                    for c in cands
+                    if not is_summary(c)
+                } - {""}
+                filtered = [
+                    {**c, "entities": []} if is_summary(c) else c
+                    for c in cands
+                    if not (
+                        is_summary(c)
+                        and (
+                            (set(c.get("entities") or []) & plain_ents)
+                            or (
+                                not (c.get("entities") or [])
+                                and (c.get("subject") or "").strip().lower() in plain_subjs
+                            )
+                        )
+                    )
+                ]
+                with self._write_lock:
+                    built = build_ask(
+                        self,
+                        question,
+                        filtered,
+                        entity=entity,
+                        viewer=viewer,
+                        client_id=client_id,
+                        span=span,
+                        tz=tz,
+                        with_dispute="review_cards" not in denied,
+                        today=today,
+                    )
+                    return self._summary_answer(built, filtered)
+
+            out = _eval_candidates(candidates)
+            if (
+                out["confidence"] in ("don't know", "not sure")
+                and not out.get("disputed")
+                and bool(re.search(r"\w", text))
+            ):
+                merged = self._ask_pass2_candidates(
+                    text,
                     candidates,
                     entity=entity,
+                    limit=limit,
+                    pool=pool,
+                    span=span,
                     viewer=viewer,
                     client_id=client_id,
-                    span=span,
-                    tz=tz,
-                    with_dispute="review_cards" not in denied,
-                    today=today,
                 )
-                return self._summary_answer(out, candidates)
+                if len(merged) > len(candidates):
+                    if span is not None and entity is None:
+                        merged = self._with_entity_range(question, merged, span, viewer, client_id, tz)
+                    out2 = _eval_candidates(merged)
+                    if CONFIDENCE_LEVELS.index(out2["confidence"]) > CONFIDENCE_LEVELS.index(
+                        out["confidence"]
+                    ):
+                        return out2
+            return out
         except ValueError:
             raise  # a bad argument (for example an unknown as_bot) is the caller's error
         except Exception as exc:  # noqa: BLE001 - any read failure is "unavailable"
             return self._unavailable("ask", exc)
+
+    def _ask_pass2_candidates(
+        self,
+        text: str,
+        candidates: list[dict[str, Any]],
+        *,
+        entity: str | None,
+        limit: int,
+        pool: int,
+        span: Any,
+        viewer: str | None,
+        client_id: str,
+    ) -> list[dict[str, Any]]:
+        """Deterministic second-pass candidate expansion (R3-e) when Pass 1 is unsure.
+
+        Expands only through visible entities and Pass 1 subjects, then rescores every newly
+        added row strictly against the original question text and embedding so expanded queries
+        never inflate confidence.
+        """
+        from recallkeeper_mcp.ask import _content_words, common_entities
+        from recallkeeper_mcp.cues import entity_cues
+        from recallkeeper_mcp.entities import resolve_entity
+        from recallkeeper_mcp.vector_index import normalized
+
+        with self._write_lock:
+            common = common_entities(self, viewer, client_id)
+            cued: list[str] = []
+            if entity is None:
+                cued = [
+                    e for e in entity_cues(text, EntityMatcher(self._conn))
+                    if e not in common and self._can_view_entity(e, viewer, client_id)
+                ][:2]
+            else:
+                erow = resolve_entity(self._conn, entity)
+                if erow is not None and self._can_view_entity(erow["id"], viewer, client_id):
+                    cued = [erow["id"]]
+            entity_aliases: dict[str, list[str]] = {}
+            text_low = text.lower()
+            for eid in cued:
+                erow = self._conn.execute(
+                    "SELECT name, aliases FROM entities WHERE id = ?", (eid,)
+                ).fetchone()
+                if erow is None:
+                    continue
+                raw_aliases: list[str] = [str(erow["name"] or "")]
+                try:
+                    raw_aliases.extend(str(a) for a in json.loads(erow["aliases"] or "[]"))
+                except ValueError:
+                    pass
+                tokens: list[str] = []
+                for phrase in raw_aliases:
+                    for tok in re.findall(r"[A-Za-z0-9]+", phrase):
+                        low = tok.lower()
+                        if len(low) >= 3 and low not in text_low and low not in tokens:
+                            tokens.append(low)
+                        if len(tokens) >= 4:
+                            break
+                    if len(tokens) >= 4:
+                        break
+                if tokens:
+                    entity_aliases[eid] = tokens
+
+        extra: list[dict[str, Any]] = []
+        for eid in cued:
+            if entity is None:
+                extra.extend(
+                    self.recall(text, limit=pool, entity=eid, viewer=viewer, client_id=client_id)
+                )
+            alias_tokens = entity_aliases.get(eid)
+            if alias_tokens:
+                extra.extend(
+                    self.recall(
+                        f"{text} {' '.join(alias_tokens)}",
+                        limit=pool,
+                        viewer=viewer,
+                        client_id=client_id,
+                    )
+                )
+        if span is None:
+            subjs: list[str] = []
+            for item in candidates[:3]:
+                s = str(item.get("subject") or "").strip()
+                if s and len(s) <= 80 and s.lower() not in {x.lower() for x in subjs}:
+                    subjs.append(s)
+                if len(subjs) >= 2:
+                    break
+            subj_limit = max(limit * 2, 10)
+            for subj in subjs:
+                extra.extend(
+                    self.recall(text, limit=subj_limit, subject=subj, viewer=viewer, client_id=client_id)
+                )
+                extra.extend(
+                    self.recall("", limit=subj_limit, subject=subj, viewer=viewer, client_id=client_id)
+                )
+
+        seen = {c["id"] for c in candidates}
+        new_rows: list[dict[str, Any]] = []
+        for row in extra:
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                new_rows.append(row)
+        if not new_rows:
+            return candidates
+
+        qvec = normalized(self._embed_foreground(text)) if self.embeddings.enabled and text.strip() else None
+        orig_words = set(_content_words(text))
+        merged = list(candidates)
+        with self._write_lock:
+            vecs = self._note_vectors([r["id"] for r in new_rows]) if qvec is not None else {}
+            for row in new_rows:
+                vec = vecs.get(row["id"])
+                true_cos = round(float(np.dot(vec, qvec)), 4) if (qvec is not None and vec is not None) else None
+                row_words = set(_content_words(f"{row.get('content') or ''} {row.get('subject') or ''}"))
+                has_orig_word = bool(orig_words & row_words)
+                has_sem = true_cos is not None and true_cos >= self.recall_floor.soft
+                matched_by = (
+                    "both" if (has_orig_word and has_sem)
+                    else "semantic" if has_sem
+                    else "keyword" if has_orig_word
+                    else "text"
+                )
+                merged.append({**row, "cosine": true_cos, "matched_by": matched_by})
+        return merged
 
     def _note_vectors(self, memory_ids: Sequence[str]) -> dict[str, np.ndarray]:
         """R3-d2: the stored, L2-normalized vectors of the given memories, read from the vector
