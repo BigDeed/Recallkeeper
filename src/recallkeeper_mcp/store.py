@@ -64,6 +64,7 @@ from recallkeeper_mcp.bubbles import (
     item_from_row,
     pack_bubble,
     parse_since,
+    prune_stale_next_steps,
     unchanged_bubble,
 )
 from recallkeeper_mcp.kinds import parse_kind
@@ -101,6 +102,7 @@ _BUBBLE_TAG_LIMIT = 24
 _BUBBLE_POOL = 48
 _BUBBLE_OVERLAP_PROJECTS_MAX = 8
 _APPLIES_TO_RE = re.compile(r"^applies-to-([a-z0-9][a-z0-9-]*)$")
+_SINGLETON_PROJECT_TAGS = ("goal", "next-step")
 
 # FTS5's bm25 (sqlite ext/fts5/fts5_aux.c): k1, b, and the floor of a phrase's idf.
 _BM25_K1 = 1.2
@@ -1179,6 +1181,35 @@ class MemoryStore:
                 f"near-duplicate of {dup_id} (cosine {cosine:.3f}): this text rewords an existing "
                 "memory. If it replaces that one, call supersede instead of remember."
             )
+        if replaces is None and not supersedes_id and where.scope == "project" and where.key:
+            lowered_tags = {t.strip().lower() for t in tag_list}
+            subj_norm = "" if _blank(subject) else subject.strip().lower()
+            subj_filter = ""
+            subj_params: tuple[Any, ...] = ()
+            if subj_norm and subj_norm != where.key:
+                subj_filter = " AND (COALESCE(TRIM(m.subject), '') = '' OR LOWER(TRIM(m.subject)) IN (?, ?))"
+                subj_params = (subj_norm, where.key)
+            for stag in _SINGLETON_PROJECT_TAGS:
+                if stag not in lowered_tags:
+                    continue
+                prior = self._conn.execute(
+                    f"""
+                    SELECT m.id FROM memories m
+                    WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL
+                      AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ?
+                    {visible_sql}{subj_filter}
+                      AND EXISTS (SELECT 1 FROM json_each(m.tags) je
+                                  WHERE LOWER(CAST(je.value AS TEXT)) = ?)
+                    ORDER BY m.created_at DESC, m.rowid DESC
+                    LIMIT 1
+                    """,
+                    (memory_id, where.key, *visible_params, *subj_params, stag),
+                ).fetchone()
+                if prior is not None:
+                    warnings.append(
+                        f"project {where.key!r} already has an active {stag} ({prior['id']}); "
+                        "call supersede if this replaces it"
+                    )
         return {
             **self._write_scope_out(row_values),
             "id": memory_id,
@@ -2466,7 +2497,32 @@ class MemoryStore:
                     outgoing_tag_rows.extend(ext_rows)
                     incomplete = incomplete or ext_full
 
-            for mid, item, subject in (*tag_rows, *incoming_detail_rows, *outgoing_tag_rows, *ranked):
+            # Bridge legacy normal shared rows that explicitly name this project
+            # via exact subject or exact tag, ranked behind native project rows.
+            legacy_where = (
+                f"{active}{visible_sql} AND m.sensitivity = 'normal'"
+                " AND m.scope = 'shared'"
+                " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+                f" AND NOT ({governed})"
+                " AND (LOWER(TRIM(m.subject)) = ?"
+                " OR EXISTS (SELECT 1 FROM json_each(m.tags) je"
+                " WHERE LOWER(CAST(je.value AS TEXT)) = ?))"
+            )
+            legacy_params: list[Any] = [*visible_params, now, project, project]
+            legacy_tag_rows, legacy_tag_full = self._bubble_tagged(legacy_where, legacy_params)
+            legacy_plain_rows, legacy_plain_full = self._bubble_tagged(
+                legacy_where, legacy_params, require_priority_tag=False
+            )
+            incomplete = incomplete or legacy_tag_full or legacy_plain_full
+
+            for mid, item, subject in (
+                *tag_rows,
+                *legacy_tag_rows,
+                *incoming_detail_rows,
+                *outgoing_tag_rows,
+                *ranked,
+                *legacy_plain_rows,
+            ):
                 if mid in seen_ids or normalize_content(item["text"]) in seen_content:
                     continue
                 seen_ids.add(mid)
@@ -2478,7 +2534,8 @@ class MemoryStore:
         conflict_candidates = candidates
         if sentinel is not None and sentinel[0] not in seen_ids:
             conflict_candidates = [*candidates, sentinel]
-        unresolved = self._bubble_unresolved(conflict_candidates, denied)
+        unresolved, has_review_card = self._bubble_unresolved(conflict_candidates, denied)
+        details = prune_stale_next_steps(details, unresolved)
         packed = pack_bubble(
             [(mid, item) for mid, item, _s in core],
             [(mid, item) for mid, item, _s in details],
@@ -2491,6 +2548,7 @@ class MemoryStore:
             denied=denied,
             limited_by_denial=limited_by_denial,
             client_id=client_id,
+            has_review_card=has_review_card,
         )
         want = parse_since(since)
         if want is not None and packed["cursor"] and want == packed["cursor"]:
@@ -2519,8 +2577,9 @@ class MemoryStore:
 
     def _bubble_unresolved(
         self, candidates: list[tuple[str, BubbleItem, str | None]], denied: frozenset[str]
-    ) -> set[str]:
-        """The candidate rows that eligible evidence leaves unresolved.
+    ) -> tuple[set[str], bool]:
+        """The candidate rows that eligible evidence leaves unresolved, plus
+        whether a pending conflict review card touches those candidates.
 
         Computed over every candidate, not only the rows that fit, so a
         row stays marked when the row it disagrees with was left out.
@@ -2534,6 +2593,7 @@ class MemoryStore:
         between project rows.
         """
         unresolved: set[str] = set()
+        has_review_card = False
         candidate_ids = {mid for mid, _item, _s in candidates}
         if len(candidates) >= 2 and "review_cards" not in denied:
             clauses = " OR ".join("memory_ids LIKE ?" for _mid in candidates)
@@ -2554,6 +2614,7 @@ class MemoryStore:
                 named_set = {mid for mid in named if isinstance(mid, str)}
                 if len(named_set) >= 2 and named_set <= candidate_ids:
                     unresolved |= named_set
+                    has_review_card = True
         by_subject: dict[str, list[tuple[str, BubbleItem]]] = {}
         for mid, item, subject in candidates:
             if subject:
@@ -2563,7 +2624,7 @@ class MemoryStore:
                 for mid_b, item_b in group[i + 1:]:
                     if differing_types(item_a["text"], item_b["text"]):
                         unresolved.update((mid_a, mid_b))
-        return unresolved
+        return unresolved, has_review_card
 
     def _unavailable(self, tool: str, exc: Exception) -> dict[str, Any]:
         """Log a failed ask or brief read and return ask's "unavailable" result.

@@ -5,6 +5,51 @@ sees differently.
 
 ## Unreleased
 
+### Memory bubbles Phase 3: write guidance, legacy bridge, stale-step cap, review cards, project brief, LLM eval
+
+**What and why.**
+- **Write-side tag guidance (`server.py`):** Updated `server_instructions` (when `bubble`
+  is offered, keeping full instructions at 450 words) and `remember`'s docstring to teach
+  agents to tag project state with `goal`, `blocker`, `failed-attempt`, `rejected-path`,
+  `next-step`, or `applies-to-<project>`.
+- **Legacy shared-project bridge (`store.py`):** Normal non-governed `scope="shared"` rows
+  whose exact `subject` or exact tag matches the requested project now enter `bubble`
+  `details` behind native `scope="project"` rows, while untargeted shared chatter stays
+  excluded.
+- **Stale `next-step` cap and supersede hint (`bubbles.py`, `store.py`):**
+  `prune_stale_next_steps` keeps at most 3 pure `next-step` breadcrumbs unless marked
+  `unresolved`; `remember` appends a gentle supersede warning naming the prior active
+  `goal` or `next-step` id in the same project.
+- **Conflict review card prompt (`bubbles.py`, `store.py`):** `_bubble_unresolved` reports
+  when a permitted pending conflict card matches compiled candidates so `follow_up` prompts
+  the agent to call `review_cards`. Resolving the card changes `follow_up` and invalidates
+  `since`.
+- **Project-aware `brief(project=...)` (`ask.py`):** Inside a project call scope, `brief`
+  ranks project owner rules and decisions ahead of unrelated shared ones and prioritizes
+  project-matching resumption-tagged rows even past 14 days, keeping `core`-only installs
+  useful with zero extra tool-catalog bytes.
+- **Opt-in LLM behavioral eval (`scripts/eval_bubbles_llm.py`):** Added a 16-case invented
+  behavioral suite (12 dev, 4 holdout) covering conditional rejected paths, partial
+  obedience, unresolved conflicts, and prompt-injection resistance (`--provider dry-run`
+  and `--provider openai`, counts only, never run in CI).
+
+**Files.** `src/recallkeeper_mcp/bubbles.py`, `src/recallkeeper_mcp/store.py`,
+`src/recallkeeper_mcp/server.py`, `src/recallkeeper_mcp/ask.py`,
+`scripts/eval_bubbles_llm.py`, `tests/test_eval_bubbles_llm.py`,
+`tests/test_bubbles.py`, `tests/test_ask_brief.py`, `tests/test_toolsets.py`,
+`docs/memory-bubbles.md`, `README.md`, `CHANGELOG.md`.
+
+**Tests and risks.** Unit and invariance tests cover legacy shared bridging, hidden
+legacy medical rows, the 3-step cap with preserved conflicts, supersede warnings, review
+card follow-up hints and cursor invalidation, project-scoped `brief`, instruction word
+limits, and the dry-run + mock OpenAI LLM evaluator.
+
+**Bot-visible behavior.** `server_instructions` and `remember` now list project-state
+tags. `bubble` can now surface project-tagged legacy shared rows and `review_cards`
+follow-up hints, and `remember` may include a supersede hint warning for duplicate active
+project `goal`/`next-step` rows. `brief(project=...)` prioritizes project evidence. No
+schema migration and no frozen tool contract changes.
+
 ### Memory bubbles Phase 2: content cursor, `rejected-path` trails, bidirectional overlap
 
 **What and why.**

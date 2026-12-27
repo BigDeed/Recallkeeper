@@ -53,6 +53,10 @@ DEFAULT_BUDGET = 4096
 # Tags that mark a project row as recorded resumption evidence, in the
 # order a resuming agent needs them.
 PRIORITY_TAGS = ("goal", "blocker", "failed-attempt", "rejected-path", "next-step")
+_HIGHER_PRIORITY_TAGS = frozenset({"goal", "blocker", "failed-attempt", "rejected-path"})
+# Cap pure next-step breadcrumbs (unless part of an active conflict) so old
+# unfinished steps cannot crowd out current project evidence.
+MAX_ACTIVE_NEXT_STEPS = 3
 
 _FOLLOW_TOPIC_CHARS = 48
 
@@ -182,6 +186,31 @@ def item_from_row(row: Any) -> BubbleItem:
     return item
 
 
+def prune_stale_next_steps(
+    details: list[tuple[str, BubbleItem, str | None]],
+    unresolved_ids: set[str] | frozenset[str],
+    *,
+    max_active: int = MAX_ACTIVE_NEXT_STEPS,
+) -> list[tuple[str, BubbleItem, str | None]]:
+    """Keep at most `max_active` pure next-step breadcrumbs unless unresolved.
+
+    Rows carrying a higher-priority tag (goal, blocker, failed-attempt,
+    rejected-path) or flagged unresolved are never pruned.
+    """
+    out: list[tuple[str, BubbleItem, str | None]] = []
+    kept_steps = 0
+    for entry in details:
+        mid, item, _subject = entry
+        tags = set(item["tags"])
+        is_pure_next = "next-step" in tags and not (_HIGHER_PRIORITY_TAGS & tags)
+        if is_pure_next and mid not in unresolved_ids:
+            if kept_steps >= max_active:
+                continue
+            kept_steps += 1
+        out.append(entry)
+    return out
+
+
 def _follow_up(
     status: BubbleStatus,
     project: str,
@@ -189,21 +218,34 @@ def _follow_up(
     denied: frozenset[str],
     unresolved: bool,
     evidence_omitted: bool,
+    has_review_card: bool = False,
 ) -> str | None:
     """One bounded follow-up naming a tool the caller may still use.
 
     Control characters are dropped from the echoed topic, so the string
     stays printable and short however the topic was spelled. A partial
     bubble caused only by a denied tool says nothing about evidence
-    fitting, so it gets no follow-up.
+    fitting, so it gets no follow-up unless an open review card is permitted.
     """
     clean = " ".join("".join(c for c in topic if c.isprintable() or c == " ").split())
     shown = clean[:_FOLLOW_TOPIC_CHARS]
     about = f" on '{shown}'" if shown else ""
+    card_allowed = has_review_card and "review_cards" not in denied
     if status == "partial":
         if evidence_omitted and "recall" not in denied:
+            if card_allowed:
+                return (
+                    f"Run recall{about} in project '{project}' for the evidence that did not fit, "
+                    "and review_cards for open conflicts."
+                )
             return f"Run recall{about} in project '{project}' for the evidence that did not fit."
+        if card_allowed:
+            return f"Run review_cards in project '{project}' to resolve the open conflict."
         return None
+    if card_allowed:
+        if "recall" not in denied and "ask" not in denied:
+            return f"Run review_cards or ask{about} in project '{project}' to review the unresolved evidence."
+        return f"Run review_cards in project '{project}' to resolve the open conflict."
     if unresolved and "recall" not in denied and "ask" not in denied:
         return f"Run ask{about} in project '{project}' to review the unresolved evidence."
     return None
@@ -222,6 +264,7 @@ def pack_bubble(
     denied: frozenset[str],
     limited_by_denial: bool = False,
     client_id: str = "",
+    has_review_card: bool = False,
 ) -> BubbleV1:
     """Pack whole items, core first, while the compact JSON fits.
 
@@ -233,7 +276,13 @@ def pack_bubble(
     `mode` and the 16-hex `cursor` is reserved during packing so stamping
     the final cursor never pushes the response past `budget`.
     """
-    min_hint = "Run recall." if "recall" not in denied else None
+    card_allowed = has_review_card and "review_cards" not in denied
+    if card_allowed:
+        min_hint: str | None = (
+            "Run recall and review_cards." if "recall" not in denied else "Run review_cards."
+        )
+    else:
+        min_hint = "Run recall." if "recall" not in denied else None
     packed_core: list[BubbleItem] = []
     packed_details: list[BubbleItem] = []
     for is_core, group in ((True, core), (False, details)):
@@ -274,7 +323,10 @@ def pack_bubble(
         return out
 
     while True:
-        follow = _follow_up(status_now(), project, topic, denied, bool(unresolved_ids), incomplete)
+        follow = _follow_up(
+            status_now(), project, topic, denied, bool(unresolved_ids), incomplete,
+            has_review_card=has_review_card,
+        )
         out = render(follow)
         if compact_size(out) <= budget:
             return finalize(out)

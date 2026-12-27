@@ -635,3 +635,138 @@ def test_similar_name_without_tag_does_not_overlap(bow_store: MemoryStore) -> No
     blob = " ".join(_texts([*out["core"], *out["details"]]))
     assert "plot=north" in blob
     assert "plot=lab" not in blob
+
+
+# ------------------------------------------------------------------ phase 3
+
+
+def test_legacy_shared_rows_bridge_behind_native_project_rows(bow_store: MemoryStore) -> None:
+    native = _project(bow_store, "Native garden watering note", tags=["next-step"])
+    assert native
+    bow_store.remember(
+        "Legacy shared garden note by subject", "fact", "pike", subject="garden",
+        created_at=_ago(40),
+    )
+    bow_store.remember(
+        "Legacy shared garden blocker by tag", "fact", "otto", tags=["garden", "blocker"],
+        created_at=_ago(35),
+    )
+    bow_store.remember(
+        "Unrelated shared household note about porch paint", "fact", "juno",
+        subject="porch", created_at=_ago(1),
+    )
+    out = _bubble(bow_store, project="garden", topic="watering")
+    details = _texts(out["details"])
+    assert "Native garden watering note" in details
+    assert "Legacy shared garden blocker by tag" in details
+    assert "Legacy shared garden note by subject" in details
+    assert all("porch paint" not in t for t in details)
+    # Native project row leads the legacy rows.
+    assert details.index("Native garden watering note") < details.index("Legacy shared garden note by subject")
+
+
+def test_legacy_shared_hidden_rows_do_not_change_bubble_or_cursor(tmp_path: Path) -> None:
+    emb = BowEmbeddings(model_name="bow", enabled=True, _model=None)
+    full = MemoryStore(tmp_path / "full-legacy.db", emb)
+    plain = MemoryStore(tmp_path / "plain-legacy.db", emb)
+    install_policies({
+        "fleet": FLEET_DEFAULT,
+        "restricted": ClientPolicy(
+            client_id="restricted", allowed_bots=frozenset({"claude-code"}),
+            owner_words=False, sensitivity_read=frozenset(), write=True,
+            tools_denied=frozenset(), projects=None,
+        ),
+    })
+    try:
+        for s, inc in ((full, True), (plain, False)):
+            _project(s, "Garden tomato hose note", created_at=_ago(10))
+            s.remember("Legacy visible garden note", "fact", "pike", subject="garden", created_at=_ago(20))
+            if inc:
+                s.remember(
+                    "Legacy medical garden note", "fact", "juno",
+                    subject="garden", sensitivity="medical", created_at=_ago(5),
+                )
+        a = _bubble(full, viewer="claude-code", client_id="restricted")
+        b = _bubble(plain, viewer="claude-code", client_id="restricted")
+        assert a == b
+        assert all("medical" not in t for t in _texts(a["details"]))
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+        full.close()
+        plain.close()
+
+
+def test_stale_next_steps_capped_at_three_while_conflicts_survive(bow_store: MemoryStore) -> None:
+    for i in range(6):
+        _project(
+            bow_store, f"Next step {i} for garden beds",
+            tags=["next-step"], created_at=_ago(6 - i),
+        )
+    out = _bubble(bow_store, project="garden", topic="beds", budget=8192)
+    step_texts = [i["text"] for i in out["details"] if "next-step" in i["tags"]]
+    assert len(step_texts) == 3
+    assert step_texts == [
+        "Next step 5 for garden beds",
+        "Next step 4 for garden beds",
+        "Next step 3 for garden beds",
+    ]
+    assert out["status"] == "ok"
+
+    # Older conflicting next-steps must never be pruned away.
+    _project(
+        bow_store, "Old step A costs $40", subject="old cost",
+        tags=["next-step"], created_at=_ago(30),
+    )
+    _project(
+        bow_store, "Old step B costs $90", subject="old cost",
+        tags=["next-step"], created_at=_ago(29),
+    )
+    out2 = _bubble(bow_store, project="garden", topic="beds", budget=8192)
+    texts2 = _texts(out2["details"])
+    assert "Old step A costs $40" in texts2
+    assert "Old step B costs $90" in texts2
+
+
+def test_remember_warns_on_duplicate_active_goal_or_next_step(bow_store: MemoryStore) -> None:
+    first_goal = bow_store.remember_detailed(
+        "Goal for garden: grow tomatoes", "fact", "pike",
+        write_scope=PROJECT, subject="tomatoes", tags=["goal"],
+    )
+    second_goal = bow_store.remember_detailed(
+        "Goal for garden: grow peppers", "fact", "pike",
+        write_scope=PROJECT, subject="tomatoes", tags=["goal"],
+    )
+    assert any(first_goal["id"] in w and "goal" in w for w in second_goal["warnings"])
+
+    first_step = bow_store.remember_detailed(
+        "Next step for garden: water beds", "fact", "pike",
+        write_scope=PROJECT, subject="garden", tags=["next-step"],
+    )
+    second_step = bow_store.remember_detailed(
+        "Next step for garden: stake vines", "fact", "pike",
+        write_scope=PROJECT, subject="garden", tags=["next-step"],
+    )
+    assert any(first_step["id"] in w and "next-step" in w for w in second_step["warnings"])
+
+
+def test_open_conflict_review_card_surfaces_in_follow_up_and_cursor(store: MemoryStore) -> None:
+    a = _project(store, "The lantern battery lasts all night", subject="lantern")
+    b = _project(store, "The lantern battery lasts all week", subject="lantern")
+    store._conn.execute(
+        "INSERT INTO pending_review (fingerprint, flag_type, severity, memory_ids, summary,"
+        " detail, status, created_at, last_seen_at) VALUES ('fp-card', 'conflict', 'medium', ?,"
+        " 'x', '{}', 'pending', ?, ?)",
+        (json.dumps([a, b]), _ago(0), _ago(0)),
+    )
+    store._conn.commit()
+    allowed = _bubble(store, topic="lantern")
+    assert allowed["follow_up"] is not None and "review_cards" in allowed["follow_up"]
+    denied = _bubble(store, topic="lantern", denied=frozenset({"review_cards"}))
+    assert denied["follow_up"] is None or "review_cards" not in denied["follow_up"]
+
+    store._conn.execute("UPDATE pending_review SET status = 'resolved' WHERE fingerprint = 'fp-card'")
+    store._conn.commit()
+    after = _bubble(store, topic="lantern", since=allowed["cursor"])
+    assert after["mode"] == "full"
+    assert after["cursor"] != allowed["cursor"]
+    assert after["follow_up"] is None or "review_cards" not in after["follow_up"]

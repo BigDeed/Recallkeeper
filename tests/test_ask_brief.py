@@ -448,6 +448,35 @@ def test_brief_on_an_empty_store(store: MemoryStore) -> None:
     assert "No rules or decisions" in out["text"] and "No open review questions" in out["text"]
 
 
+def test_brief_with_project_scope_prioritizes_project_rules_and_priority_tags(store: MemoryStore) -> None:
+    from recallkeeper_mcp.scopes import WriteScope, call_scope
+
+    garden = WriteScope("project", "garden")
+    store.remember_detailed(
+        "Never water garden seedlings at night", "rule", "robin",
+        provenance="owner_words", source_ref="chat:g1", write_scope=garden,
+        created_at=day(1, 10),
+    )
+    store.remember_detailed(
+        "Do not repeat: flood tray. Retry when: soil dries.", "fact", "pike",
+        write_scope=garden, tags=["rejected-path"], created_at=day(1, 15),
+    )
+    for i in range(10):
+        store.remember(
+            f"Unrelated shared household rule number {i}", "rule", "robin",
+            provenance="owner_words", source_ref=f"chat:s{i}", created_at=day(11, 1 + i),
+        )
+        store.remember(
+            f"Unrelated shared household note number {i}", "fact", "juno",
+            created_at=day(11, 5 + (i % 10)),
+        )
+    with call_scope(project="garden"):
+        out = store.brief(viewer="robin", now=NOW)
+    assert any("water garden seedlings" in r["text"] for r in out["rules"])
+    assert any("flood tray" in r["text"] for r in out["recent"])
+    assert all("household note" not in r["text"] for r in out["recent"])
+
+
 # ------------------------------------------------------------------ speed
 
 

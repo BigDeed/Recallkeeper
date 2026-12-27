@@ -224,7 +224,8 @@ def test_instructions_point_only_to_offered_tools(toolsets: str) -> None:
     assert "—" not in text and "–" not in text
     if "bubble" in tools:
         assert "Start each chat with brief, except bubble for named projects" in text
-        assert "Pass project to ask, recall and remember" in text
+        assert "Pass project to ask, recall and remember; tag project state goal, blocker" in text
+        assert "failed-attempt, rejected-path, next-step or applies-to-<project>" in text
         assert "Working on a project? Pass project to brief" not in text
     else:
         assert "Start each chat with brief. It lists" in text
