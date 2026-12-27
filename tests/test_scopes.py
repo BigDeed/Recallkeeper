@@ -559,6 +559,49 @@ def test_bubble_recomputes_after_expiry_without_a_write(
         store.close()
 
 
+def test_bubble_hidden_foreign_applies_to_rows_do_not_change_output_or_cursor(tmp_path: Path) -> None:
+    """Foreign rows tagged applies-to-garden that are private, medical, or in an
+    unpermitted project must leave a restricted caller's bubble and cursor identical."""
+    emb = _bow()
+    full, plain = MemoryStore(tmp_path / "full-ov.db", emb), MemoryStore(tmp_path / "plain-ov.db", emb)
+    narrow = _project_policy("narrow", "claude-code", frozenset({"garden"}))
+    install_policies({"fleet": FLEET_DEFAULT, "restricted": _RESTRICTED, "narrow": narrow})
+    lab = WriteScope("project", "lab")
+    try:
+        with inv.stable_ids(full):
+            _seed_visible(full)
+            _write_row(
+                full, "Lab normal cross-project note for garden", "pike",
+                where=lab, tags=["applies-to-garden"], created_at=_T[3],
+            )
+            _write_row(
+                full, "Lab medical cross-project note for garden", "juno",
+                where=lab, sensitivity="medical", tags=["applies-to-garden"], created_at=_T[4],
+            )
+            _write_row(
+                full, "Lab private cross-project note", "pike",
+                where=PRIVATE, tags=["applies-to-garden"], created_at=_T[5],
+            )
+        with inv.stable_ids(plain):
+            _seed_visible(plain)
+        # Unpermitted project client: sees neither normal nor sensitive lab rows.
+        narrow_view = inv.assert_bubble_invariant(
+            full, plain, project="garden", topic=_BUBBLE_TOPIC,
+            viewer="claude-code", client_id="narrow",
+        )
+        assert narrow_view["cursor"] and len(narrow_view["cursor"]) == 16
+        assert all("Lab " not in t for t in _texts(narrow_view))
+        # Permitted-all-projects restricted client: sees normal lab row, never medical/private.
+        restricted_view = _bubble(full, viewer="claude-code", client_id="restricted")
+        texts = _texts(restricted_view)
+        assert "Lab normal cross-project note for garden" in texts
+        assert all("medical cross-project" not in t and "private cross-project" not in t for t in texts)
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+        full.close()
+        plain.close()
+
+
 def test_bubble_recomputes_after_supersede_and_forget(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "chg.db", _bow())
     barrel = "The garden restore test uses the spare barrel on the east bed."

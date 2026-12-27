@@ -409,9 +409,13 @@ async def _seed_garden(mcp) -> None:
 
 
 def _assert_bubble_shape(out: dict) -> None:
-    assert set(out) == {"version", "status", "core", "details", "follow_up"}
+    assert set(out) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
     assert out["version"] == 1
     assert out["status"] in {"ok", "partial", "empty", "unavailable"}
+    assert out["mode"] in {"full", "unchanged"}
+    assert isinstance(out["cursor"], str)
+    if out["status"] != "unavailable":
+        assert len(out["cursor"]) == 16
     for item in [*out["core"], *out["details"]]:
         assert "id" not in item
         assert {"text", "kind", "source"} <= set(item)

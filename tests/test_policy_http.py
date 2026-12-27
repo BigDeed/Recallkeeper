@@ -487,7 +487,8 @@ def test_read_only_token_cannot_write_but_can_read(env: Env) -> None:
     assert not env.call("ro", "recall", query="anything").is_error
     bubble = env.call("ro", "bubble", project="garden", topic="seedlings")
     assert not bubble.is_error
-    assert set(bubble.data) == {"version", "status", "core", "details", "follow_up"}
+    assert set(bubble.data) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert bubble.data["mode"] == "full" and len(bubble.data["cursor"]) == 16
 
 
 def test_bubble_over_http_returns_eligible_project_evidence(env: Env) -> None:
@@ -502,7 +503,11 @@ def test_bubble_over_http_returns_eligible_project_evidence(env: Env) -> None:
     )
     out = env.ok("fleet", "bubble", project="garden", topic="tomato seedlings")
     assert out["version"] == 1
-    assert set(out) == {"version", "status", "core", "details", "follow_up"}
+    assert set(out) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert out["mode"] == "full" and len(out["cursor"]) == 16
+    unchanged = env.ok("fleet", "bubble", project="garden", topic="tomato seedlings", since=out["cursor"])
+    assert unchanged["mode"] == "unchanged" and unchanged["cursor"] == out["cursor"]
+    assert unchanged["core"] == [] and unchanged["details"] == []
     assert out["status"] in {"ok", "partial"}
     assert "seedling" in json.dumps(out).lower()
     denied = env.call("denier", "bubble", project="garden", topic="tomato seedlings")

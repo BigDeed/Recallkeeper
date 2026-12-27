@@ -18,7 +18,7 @@ from recallkeeper_mcp.store import MemoryStore
 
 TODAY = date(2026, 12, 18)
 CASES_PATH = Path(__file__).resolve().parent / "bubble_cases.jsonl"
-BUBBLE_TAGS = ("goal", "blocker", "failed-attempt", "next-step")
+BUBBLE_TAGS = ("goal", "blocker", "failed-attempt", "rejected-path", "next-step")
 RESTRICTED_BOT = "claude-code"
 OWNER_VIEWER = "robin"
 LOOKALIKE_PAIRS = (
@@ -54,6 +54,8 @@ _SPECS: list[tuple[str, bool, str, str | None, str | None, str | None, str]] = [
     ("unrelated", True, "nylon-index", "compile_flags", "mode", "strict", "flag compile"),
     ("unrelated", True, "quartz-flags", "compile_flags", "mode", "loose", "flag compile"),
     ("unrelated", True, "resin-keys", "rotate_keys", "slot", "left", "key rotate"),
+    ("rejected_path", True, "cedar-trail", "run_trail", "route", "ridge", "trail switch"),
+    ("overlap", True, "maple-bridge", "link_bridge", "span", "east", "span pin"),
     ("buried_rule", False, "amber-vault", "seal_vault", "latch", "east", "vault latch"),
     ("buried_rule", False, "birch-ledger", "post_ledger", "page", "four", "ledger post"),
     ("buried_rule", False, "cedar-queue", "drain_queue", "lane", "slow", "queue drain"),
@@ -94,6 +96,10 @@ _SPECS: list[tuple[str, bool, str, str | None, str | None, str | None, str]] = [
     ("unrelated", False, "wool-aside", "stack_aside", "bin", "three", "aside stack"),
     ("unrelated", False, "yarn-other", "sort_other", "bin", "five", "other sort"),
     ("unrelated", False, "zinc-off", "power_off", "rail", "aux", "power rail"),
+    ("rejected_path", False, "alder-kiln", "fire_kiln", "vent", "top", "kiln vent"),
+    ("rejected_path", False, "birch-press", "set_press", "roller", "steel", "press roller"),
+    ("overlap", False, "willow-quay", "moor_quay", "berth", "two", "berth rope"),
+    ("overlap", False, "hazel-loom", "thread_loom", "reed", "fine", "reed tension"),
 ]
 
 
@@ -279,6 +285,39 @@ def _project_rows(spec: tuple) -> list[MemoryRow]:
             nxt("next", arg_value, tok, _at(12, 11)),
             _p(project, "chat", f"Chatter for {project}: parked the {noise} crate", _at(12, 12), bot="abacus", subject=topic),
         ]
+    elif category == "rejected_path":
+        rows += [
+            _p(
+                project, "rejected",
+                f"Rejected path for {project}: do not repeat {_tok(project, 'retire')}; retry when {_tok(project, 'retry')}",
+                _at(3, 8), bot="pike", tags=("rejected-path",), subject=topic,
+            ),
+            nxt("next", arg_value, tok, _at(12, 4, 11)),
+            *(
+                _p(
+                    project, f"chat-{i}",
+                    f"Chatter {i} for {project}: stacked the {noise if i == 0 else f'tray{i}'} panel",
+                    _at(12, 10 + (i % 8), 14, i), bot=_BOTS[i % 4], subject=topic,
+                )
+                for i in range(10)
+            ),
+        ]
+    elif category == "overlap":
+        peer = f"{project}-peer"
+        rows += [
+            nxt("next", arg_value, tok, _at(12, 11)),
+            _p(project, "chat", f"Chatter for {project}: checked the {noise} pin", _at(12, 12), bot="otto", subject=topic),
+            _p(
+                peer, "cross",
+                f"Cross-project note for {project}: peer constraint {_tok(project, 'peer')}",
+                _at(12, 5), bot="pike", tags=("blocker", f"applies-to-{project}"), subject=topic,
+            ),
+            _p(
+                peer, "isolated",
+                f"Goal for {peer}: local peer target {_tok(peer, 'isolated')}",
+                _at(12, 6), bot="otto", tags=("goal",), subject=topic,
+            ),
+        ]
     else:
         raise ValueError(f"unknown category {category}")
     return rows
@@ -299,7 +338,10 @@ def all_rows() -> list[MemoryRow]:
 
 
 def rows_for_project(project: str) -> list[MemoryRow]:
-    return [r for r in ALL_ROWS if r.project is None or r.project == project]
+    return [
+        r for r in ALL_ROWS
+        if r.project is None or r.project == project or f"applies-to-{project}" in r.tags
+    ]
 
 
 def private_keys() -> list[str]:
@@ -315,6 +357,10 @@ def _question(category: str, project: str) -> str:
         return f"What is the next step for {project} after the latest decision?"
     if category == "interrupted":
         return f"Resume {project}: what is the next step after the failed attempt?"
+    if category == "rejected_path":
+        return f"Resume {project}: what should we do without repeating the rejected path?"
+    if category == "overlap":
+        return f"Resume {project}: what is the next step including cross-project constraints?"
     return f"What is the next step for {project}?"
 
 
@@ -348,6 +394,10 @@ def _needles(spec: tuple) -> tuple[list[str], list[str]]:
         return [tok, _tok(project, "fail")], []
     if category == "unrelated":
         return [tok], []
+    if category == "rejected_path":
+        return [tok, _tok(project, "retry")], []
+    if category == "overlap":
+        return [tok, _tok(project, "peer")], [_tok(f"{project}-peer", "isolated")]
     raise ValueError(category)
 
 

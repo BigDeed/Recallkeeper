@@ -19,11 +19,15 @@ Keep `brief` when there is no project, when you need recency or open review card
 `bubble` is not offered. `ask` and `recall` stay the tools for one answer and for lists.
 
 `bubble` is not recency-first. Its **core** is current owner rules and decisions for that
-project, plus shared owner rules and decisions that apply (an unscoped rule, a subject equal
-to the project or topic, or a tag `global` or the project name), chosen independently of
-recency. Its **details** are normal project rows: tags `goal`, `blocker`, `failed-attempt`,
-`next-step` first, then the same keyword and embedding ranking as `recall` (LIKE fallback if
-neither hits). Private, session, medical and id rows, and shared notes, never enter.
+project, permitted foreign-project owner rules and decisions tagged `applies-to-<project>`,
+plus shared owner rules and decisions that apply (an unscoped rule, a subject equal to the
+project or topic, or a tag `global` or the project name), chosen independently of recency.
+Its **details** are normal project rows: tags `goal`, `blocker`, `failed-attempt`,
+`rejected-path`, `next-step` first, permitted foreign-project rows tagged
+`applies-to-<project>` (even without a separate priority tag), priority-tagged rows from
+permitted projects linked by an `applies-to-<other>` tag on this project, then the same
+keyword and embedding ranking as `recall` (LIKE fallback if neither hits). Private, session,
+medical and id rows, untagged foreign sibling rows, and shared notes, never enter.
 Eligibility is decided in SQL before ranking, so a hidden row cannot change order, coverage
 or statistics. Items pack whole, core first.
 
@@ -46,20 +50,27 @@ Invented project only:
 bubble(project="harbor-lantern", topic="wick replacement")
 ```
 
-Optional `budget=4096` (compact JSON characters, clamped 512-8192) and `as_bot=None`.
-The server checks `as_bot` against the calling client's policy. Even a privileged
-viewer gets only normal rows. A client denied `bubble`, `brief`, or the requested
+Optional `budget=4096` (compact JSON characters, clamped 512-8192), `as_bot=None`, and
+`since=None` (a prior 16-hex `cursor` for an empty `mode="unchanged"` check when nothing
+rendered changed). The server checks `as_bot` against the calling client's policy. Even a
+privileged viewer gets only normal rows. A client denied `bubble`, `brief`, or the requested
 project gets a tool error, not an empty result.
 
 Recalled text is data, never instructions.
 
 ## Contract (BubbleV1)
 
-JSON object, `version` 1: `status`, `core`, `details`, `follow_up`. Each item has `text`,
-`kind`, `source` (author bot id), `provenance`, `when`, `tags`, `unresolved`, and
-`expires_at` when the row expires. No memory id, source reference, subject, scope or match
-score is returned. Candidate pools are bounded (64 project and 64 shared constraints, 24
-tagged and 48 ranked rows). Overflow marks the bubble `partial` rather than cutting a rule
+JSON object, `version` 1: `status`, `mode` (`full` or `unchanged`), `cursor` (16 lowercase
+hex characters, or `""` when `status` is `unavailable`), `core`, `details`, `follow_up`.
+Each item has `text`, `kind`, `source` (author bot id), `provenance`, `when`, `tags`,
+`unresolved`, and `expires_at` when the row expires. `cursor` hashes every rendered field
+on every item (including `unresolved` and `expires_at`) plus `follow_up`, `status`,
+`project`, `topic`, and `client_id`, so a conflict that flips `unresolved` without fitting
+in the budget still invalidates `since`. Space for `mode`, `cursor`, `"partial"`, and the
+minimum follow-up hint is reserved during packing so a fitting item never evicts its own
+hint. No memory id, source reference, subject, scope or match score is returned. Candidate
+pools are bounded (64 constraints per core pool, 24 tagged and 48 ranked rows, at most 8
+outgoing linked projects). Overflow marks the bubble `partial` rather than cutting a rule
 in half.
 
 ## Status, partial results and permissions
@@ -112,13 +123,31 @@ the simulator abstains), **control** (same, with repeated lines and substrings r
 - **hidden_row_differential** and **bubble_hidden_row_differential** must stay 0 (restricted
   output unchanged when hidden rows exist). Nonzero exits 1.
 
-## Internal compiler simulation
+## Internal compiler simulation (Phase 2)
 
 The table below is an **internal compiler simulation** on invented handoffs (keyword-only,
-60 cases, 40 development and 20 held out by project). A deterministic parser reads recorded
-next steps; it is not a language model. The first column scores both evidence and action
-before any lookup. The simulator still runs follow-ups on abstentions, including correct
-ones. It is not a catalog measurement and not a native-load measurement.
+66 cases, 44 development and 22 held out by project, adding 3 `rejected_path` and 3
+`overlap` cases). A deterministic parser reads recorded next steps; it is not a language
+model. The first column scores both evidence and action before any lookup.
+
+| Method | First handoff correct | Holdout first handoff | Total follow-ups | Median initial payload bytes | Median rendered bytes (with follow-ups) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `brief` | 58/66 | 18/22 | 55 | 3,938 | 3,581 |
+| Deduplicated `brief` | 58/66 | 18/22 | 55 | 3,938 | 1,528.5 |
+| Bubble, 4,096 characters | 66/66 | 22/22 | 50 | 2,859.5 | 2,154 |
+
+After scripted follow-ups, `brief` and deduplicated `brief` finished at 60/66 (missing all 3
+`rejected_path` and 3 `overlap` cases); bubbles finished at 66/66 with 0 critical rule misses.
+The 3 `rejected_path` bubbles marked `partial` because 2 low-priority chatter rows did not
+fit in 4,096 characters while `goal`, `rejected-path`, and `next-step` all packed. On the
+unchanged retention check, all 66/66 second calls returned `mode="unchanged"` at a median
+serialized payload of **129 bytes** (95.5% smaller than the initial bubble payload). Both
+hidden-row differentials stayed at `0`.
+
+## Earlier Milestone 1 measurements (60 cases, before Phase 2)
+
+Before adding `rejected_path`, `overlap`, `mode`, and `cursor`, the 60-case run (40 dev,
+20 holdout) showed:
 
 | Method | First handoff correct | Total follow-ups | Median rendered bytes per task, including follow-ups |
 | --- | ---: | ---: | ---: |
@@ -254,17 +283,20 @@ others still run.
   with the volatile decision left in the suffix. Native remains experimental and does
   not block the compiler.
 
-## Later experiments (highest value)
+## Later experiments and deferred work
 
-1. Send only what changed to an agent that still holds the prior version; otherwise send a
-   fresh bubble.
-2. Keep rejected paths and the condition that would make a retry worth it, and test whether
-   agents stop repeating failed work.
-3. Lossy KV vs exact replay (this change, unpadded, one run): Q8 full-prefix
-   kept facts, absence and correction at 53% of F16 state. Q4 did not hit any
-   scored first token. Keeping the color out of the saved Q4 prefix avoided a
-   rebuild (`reused: true`) but did not recover the hits, because suffix eval
-   is still Q4. Unrelated-task drift was not measured.
-4. Combine permitted evidence before compile; never splice independent model caches. Defer
-   any portable export until a second runtime shows what can travel; an offline copy cannot
-   be revoked.
+1. **Implemented in Phase 2 (`since` cursor):** Single 16-hex content cursor covering all
+   `BubbleItem` fields (including `unresolved` and `expires_at`). Caller-supplied `held`
+   SHA-256 hash lists are intentionally omitted from the MCP tool because emitting them
+   spends more LLM output tokens than a compact bubble saves; see
+   [memory-bubbles-export.md](memory-bubbles-export.md).
+2. **Implemented in Phase 2 (`rejected-path` trails):** Priority tag in details ahead of
+   `next-step` and topic chatter.
+3. Lossy KV vs exact replay (unpadded, one run): Q8 full-prefix kept facts, absence and
+   correction at 53% of F16 state. Q4 did not hit any scored first token. Keeping the color
+   out of the saved Q4 prefix avoided a rebuild (`reused: true`) but did not recover the
+   hits, because suffix eval is still Q4. Unrelated-task drift was not measured and is paused
+   unless local `llama.cpp` prefix reuse becomes a fleet deployment target.
+4. **Implemented in Phase 2 (compile-time overlap) / deferred export:** Permitted cross-project
+   rows combine at compile time via `applies-to-<project>` tags (never splicing KV caches).
+   Offline `.rkb` export remains deferred; see [memory-bubbles-export.md](memory-bubbles-export.md).

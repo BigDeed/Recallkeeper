@@ -249,6 +249,17 @@ def run_task(
             text = evidence()
             proposal = propose_action(case["question"], text)
     catalog_bytes = _catalog_bytes_for_arm(arm, catalog)
+    unchanged = 0
+    unchanged_serialized: int | None = None
+    if arm == "bubbles" and isinstance(payloads[0], dict) and payloads[0].get("cursor"):
+        with call_scope(project=case["project"]):
+            second = store.bubble(
+                project=case["project"], topic=case["topic"], budget=budget,
+                viewer=viewer, client_id=client_id, denied=UNOFFERED,
+                since=payloads[0]["cursor"],
+            )
+        unchanged = int(second.get("mode") == "unchanged")
+        unchanged_serialized = len(json.dumps([second], sort_keys=True, default=str).encode())
     rendered = len(text.encode("utf-8"))
     combined = catalog_bytes + rendered if catalog_bytes is not None else None
     cost = {
@@ -260,6 +271,8 @@ def run_task(
         "token_proxy": combined // 4 if combined is not None else None,
         "token_source": "proxy_chars_div_4", "followup_calls": len(payloads) - 1,
         "initial": initial, "partial": partial,
+        "unchanged": unchanged,
+        "unchanged_serialized_payload_bytes": unchanged_serialized,
         "initial_rendered_text_bytes": initial_rendered,
         "initial_serialized_payload_bytes": initial_serialized,
         "initial_protocol_payload_bytes": initial_protocol,
@@ -316,6 +329,7 @@ def _method_summary(rows: list[dict[str, Any]], costs: list[dict[str, Any]]) -> 
         "partial": sum(c["partial"] for c in costs),
         "partial_dev": sum(c["partial"] for r, c in paired if not r["holdout"]),
         "partial_holdout": sum(c["partial"] for r, c in paired if r["holdout"]),
+        "unchanged_calls": sum(c["unchanged"] for c in costs),
         "misses_by_category": misses,
         "cost": {
             "median_initial_serialized_payload_bytes": median("initial_serialized_payload_bytes"),
@@ -324,6 +338,7 @@ def _method_summary(rows: list[dict[str, Any]], costs: list[dict[str, Any]]) -> 
             "median_serialized_payload_bytes": median("serialized_payload_bytes"),
             "median_protocol_payload_bytes": median("protocol_payload_bytes"),
             "median_rendered_text_bytes": median("rendered_text_bytes"),
+            "median_unchanged_serialized_payload_bytes": median("unchanged_serialized_payload_bytes"),
             "median_catalog_bytes": median("catalog_bytes"),
             "median_rendered_plus_catalog_bytes": median("rendered_plus_catalog_bytes"),
             "median_token_proxy": median("token_proxy"), "token_source": "proxy_chars_div_4",

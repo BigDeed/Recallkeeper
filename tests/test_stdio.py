@@ -173,7 +173,8 @@ async def test_stdio_bubble_resumes_a_named_project(tmp_path: Path) -> None:
     assert [err for err, _ in results] == [False, False]
     payload = json.loads(results[1][1])
     assert payload["version"] == 1
-    assert set(payload) == {"version", "status", "core", "details", "follow_up"}
+    assert set(payload) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert payload["mode"] == "full" and len(payload["cursor"]) == 16
     assert payload["status"] in {"ok", "partial"}
     assert "seedling" in results[1][1].lower()
 

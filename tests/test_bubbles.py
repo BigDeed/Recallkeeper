@@ -61,12 +61,16 @@ def _texts(items: list[dict]) -> list[str]:
 
 def test_empty_bubble_shape_and_no_internal_references(store: MemoryStore) -> None:
     out = _bubble(store)
-    assert out == {"version": 1, "status": "empty", "core": [], "details": [], "follow_up": None}
+    assert set(out) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert out["version"] == 1 and out["status"] == "empty"
+    assert out["core"] == [] and out["details"] == [] and out["follow_up"] is None
+    assert out["mode"] == "full" and len(out["cursor"]) == 16
     _project(store, "Water the tomato seedlings twice a week")
     _owner_rule(store, "Never water the seedlings at night")
     out = _bubble(store)
     assert out["status"] == "ok" and out["version"] == 1
-    assert set(out) == {"version", "status", "core", "details", "follow_up"}
+    assert set(out) == {"version", "status", "core", "details", "follow_up", "mode", "cursor"}
+    assert out["mode"] == "full" and len(out["cursor"]) == 16
     for item in [*out["core"], *out["details"]]:
         assert set(item) <= {"text", "kind", "source", "provenance", "when", "tags", "unresolved", "expires_at"}
         assert {"text", "kind", "source", "provenance", "when"} <= set(item)
@@ -398,7 +402,7 @@ def test_sentinel_row_marks_a_conflict_without_being_shown(store: MemoryStore) -
 
 
 def test_a_fitting_core_rule_survives_its_follow_up(store: MemoryStore) -> None:
-    _owner_rule(store, "Critical rule: " + "keep the gate shut and label every tray. " * 6)
+    _owner_rule(store, "Critical rule: " + "keep the gate shut and label every tray. " * 5)
     _owner_rule(store, "Second rule: " + "a much longer rule that cannot also fit here. " * 12, days_ago=20)
     out = _bubble(store, budget=512)
     assert compact_size(out) <= 512
@@ -469,3 +473,165 @@ def test_project_the_token_may_not_use_is_refused(store: MemoryStore) -> None:
             _bubble(store, viewer="bram", client_id="gardener")
     finally:
         install_policies({"fleet": FLEET_DEFAULT})
+
+
+# ------------------------------------------------------------------ phase 2: cursor, trails, overlap
+
+
+def test_bubble_cursor_is_stable_16_hex_and_since_short_circuits(bow_store: MemoryStore) -> None:
+    _owner_rule(bow_store, "Never water the seedlings at night")
+    _project(bow_store, "Water the tomato seedlings twice a week")
+    first = _bubble(bow_store)
+    second = _bubble(bow_store)
+    assert first["mode"] == "full" and second["mode"] == "full"
+    assert first["cursor"] == second["cursor"] and len(first["cursor"]) == 16
+    assert first["cursor"] == first["cursor"].lower()
+    assert set(first["cursor"]) <= set("0123456789abcdef")
+
+    again = _bubble(bow_store, since=first["cursor"])
+    assert again["mode"] == "unchanged"
+    assert again["cursor"] == first["cursor"]
+    assert again["core"] == [] and again["details"] == []
+    assert again["status"] == first["status"]
+    assert again["follow_up"] is None
+    assert compact_size(again) < compact_size(first)
+
+
+def test_bad_or_mismatched_since_rebuilds_full(bow_store: MemoryStore) -> None:
+    _project(bow_store, "Water the tomato seedlings twice a week")
+    first = _bubble(bow_store)
+    for bad in ("not-a-cursor", "0" * 15, "0" * 64, ""):
+        out = _bubble(bow_store, since=bad)
+        assert out["mode"] == "full"
+        assert out["details"]
+    _owner_rule(bow_store, "Never water the seedlings at night")
+    changed = _bubble(bow_store, since=first["cursor"])
+    assert changed["mode"] == "full"
+    assert changed["cursor"] != first["cursor"]
+    assert any("night" in i["text"] for i in changed["core"])
+
+
+def test_cursor_changes_when_conflict_flips_unresolved_under_tight_budget(store: MemoryStore) -> None:
+    topic = "seedling budget tomato watering spring"
+    _project(store, f"{topic} is $50", subject="seedling budget")
+    for n in range(47):
+        _project(store, f"{topic} filler {n} for the beds")
+    first = _bubble(store, topic=topic, budget=8192)
+    partner_before = [i for i in first["details"] if i["text"].endswith("is $50")]
+    assert partner_before and not partner_before[0]["unresolved"]
+
+    # Adding one contradicting row past the pool flips unresolved=True on the
+    # already-packed item without appearing in details itself.
+    _project(store, "Seedling is $80", subject="seedling budget")
+    after = _bubble(store, topic=topic, budget=8192, since=first["cursor"])
+    assert after["mode"] == "full"
+    assert after["cursor"] != first["cursor"]
+    assert "Seedling is $80" not in _texts(after["details"])
+    partner_after = [i for i in after["details"] if i["text"].endswith("is $50")]
+    assert partner_after and partner_after[0]["unresolved"]
+
+
+def test_unavailable_bubble_has_empty_cursor_and_never_matches_since(store: MemoryStore) -> None:
+    out = _bubble(store, denied=frozenset({"brief"}), since="")
+    assert out["status"] == "unavailable"
+    assert out["mode"] == "full"
+    assert out["cursor"] == ""
+
+
+def test_rejected_path_outranks_topic_filler_and_keeps_retry_when(bow_store: MemoryStore) -> None:
+    _owner_rule(bow_store, "Never water the seedlings at night")
+    _project(
+        bow_store,
+        "Do not repeat: soak. Retry when: the tray is dry. Night soak burned the tomatoes.",
+        tags=["rejected-path"],
+    )
+    _project(bow_store, "The greenhouse fan hummed at noon")
+    out = _bubble(bow_store, topic="fan")
+    texts = _texts(out["details"])
+    assert any("Do not repeat: soak" in t for t in texts)
+    assert any("Retry when: the tray is dry" in t for t in texts)
+    assert "rejected-path" in out["details"][0]["tags"]
+
+
+def test_outgoing_overlap_includes_tagged_foreign_project_row(bow_store: MemoryStore) -> None:
+    _owner_rule(bow_store, "Never water the seedlings at night")
+    _project(bow_store, "Water the tomato seedlings twice a week", tags=["applies-to-lab"])
+    bow_store.remember_detailed(
+        "Lab soil stays at forty units", "fact", "pike", write_scope=OTHER_PROJECT,
+        tags=["goal"],
+    )
+    out = _bubble(bow_store, project="garden")
+    assert any("forty units" in t for t in _texts(out["details"]))
+
+
+def test_incoming_overlap_includes_foreign_row_tagged_applies_to_project_without_leaking_siblings(
+    bow_store: MemoryStore,
+) -> None:
+    _project(bow_store, "Water the tomato seedlings twice a week")
+    bow_store.remember_detailed(
+        "Lab valve pressure limit applies to garden beds",
+        "fact", "pike", write_scope=OTHER_PROJECT, tags=["applies-to-garden"],
+    )
+    bow_store.remember_detailed(
+        "Lab owner rule for garden frost covers",
+        "rule", "robin", write_scope=OTHER_PROJECT, provenance="owner_words",
+        source_ref="chat:lab-1", tags=["applies-to-garden"],
+    )
+    bow_store.remember_detailed(
+        "Lab untagged sibling secret target nine",
+        "fact", "pike", write_scope=OTHER_PROJECT, tags=["goal"],
+    )
+    out = _bubble(bow_store, project="garden")
+    core_texts = _texts(out["core"])
+    detail_texts = _texts(out["details"])
+    assert "Lab owner rule for garden frost covers" in core_texts
+    assert "Lab valve pressure limit applies to garden beds" in detail_texts
+    assert all("sibling secret target nine" not in t for t in [*core_texts, *detail_texts])
+
+
+def test_overlap_skips_foreign_project_the_token_cannot_use(bow_store: MemoryStore) -> None:
+    install_policies({
+        "fleet": FLEET_DEFAULT,
+        "narrow": ClientPolicy(
+            client_id="narrow", allowed_bots=frozenset({"otto", "pike", "robin"}),
+            owner_words=False, sensitivity_read=frozenset(), write=True,
+            tools_denied=frozenset(), projects=frozenset({"garden"}),
+        ),
+    })
+    try:
+        _project(bow_store, "Water the tomato seedlings twice a week", tags=["applies-to-lab"])
+        bow_store.remember_detailed(
+            "Lab outgoing goal stays at forty units", "fact", "pike",
+            write_scope=OTHER_PROJECT, tags=["goal"],
+        )
+        bow_store.remember_detailed(
+            "Lab incoming note tagged for garden", "fact", "pike",
+            write_scope=OTHER_PROJECT, tags=["applies-to-garden"],
+        )
+        bow_store.remember_detailed(
+            "Lab incoming rule tagged for garden", "rule", "robin",
+            write_scope=OTHER_PROJECT, provenance="owner_words",
+            source_ref="chat:lab-2", tags=["applies-to-garden"],
+        )
+        out = _bubble(bow_store, client_id="narrow")
+        blob = " ".join(_texts([*out["core"], *out["details"]]))
+        assert "forty units" not in blob
+        assert "Lab incoming note" not in blob
+        assert "Lab incoming rule" not in blob
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+
+
+def test_similar_name_without_tag_does_not_overlap(bow_store: MemoryStore) -> None:
+    bow_store.remember_detailed(
+        "North garden uses plot=north", "fact", "pike",
+        write_scope=WriteScope("project", "north-garden"), tags=["next-step"],
+    )
+    bow_store.remember_detailed(
+        "Lab uses plot=lab", "fact", "pike",
+        write_scope=WriteScope("project", "north-garden-lab"), tags=["next-step"],
+    )
+    out = _bubble(bow_store, project="north-garden", topic="bed layout")
+    blob = " ".join(_texts([*out["core"], *out["details"]]))
+    assert "plot=north" in blob
+    assert "plot=lab" not in blob

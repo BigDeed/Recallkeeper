@@ -123,6 +123,8 @@ def assert_bubble_shape(view: dict[str, Any]) -> None:
     assert view.get("version") == 1 and view.get("status") in BUBBLE_STATUSES, view
     assert isinstance(view.get("core"), list) and isinstance(view.get("details"), list)
     assert view.get("follow_up") is None or isinstance(view.get("follow_up"), str)
+    assert view.get("mode") in {"full", "unchanged"}
+    assert isinstance(view.get("cursor"), str)
 
 
 def snapshot(

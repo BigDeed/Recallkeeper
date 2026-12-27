@@ -26,7 +26,7 @@ _SPEC.loader.exec_module(ev)
 
 REQUIRED = {
     "buried_rule", "changed_decision", "conflict", "missing",
-    "similar_name", "interrupted", "unrelated",
+    "similar_name", "interrupted", "unrelated", "rejected_path", "overlap",
 }
 CORE_NAMES = {"brief", "ask", "recall", "remember", "supersede", "forget"}
 COST = (
@@ -45,10 +45,10 @@ def summary() -> dict:
 
 def test_cases_split_and_needles() -> None:
     cases = bs.load_cases()
-    assert len(cases) == 60
-    assert len({c["project"] for c in cases}) == 60
+    assert len(cases) == 66
+    assert len({c["project"] for c in cases}) == 66
     dev, hold = bs.split_cases(cases)
-    assert len(dev) == 40 and len(hold) == 20
+    assert len(dev) == 44 and len(hold) == 22
     assert {c["project"] for c in dev}.isdisjoint({c["project"] for c in hold})
     assert REQUIRED <= {c["category"] for c in cases}
     assert REQUIRED <= {c["category"] for c in hold}
@@ -344,10 +344,10 @@ def test_evaluate_counts_and_costs(summary: dict, capsys) -> None:
             part = method[split]
             for key in ("abstentions", "correct_abstentions", "critical_rule_misses"):
                 assert key in part
-        assert method["initial"]["n"] == 60
+        assert method["initial"]["n"] == 66
         assert method["initial"]["hit"] <= method["dev"]["hit"] + method["holdout"]["hit"]
-        assert method["initial_dev"]["n"] == 40 and method["initial_holdout"]["n"] == 20
-        assert 0 <= method["partial"] <= 60
+        assert method["initial_dev"]["n"] == 44 and method["initial_holdout"]["n"] == 22
+        assert 0 <= method["partial"] <= 66
         assert method["partial"] == method["partial_dev"] + method["partial_holdout"]
         assert "misses_by_category" in method
     # Dedup changes rendered text only; MCP payload bytes match baseline.
@@ -364,3 +364,12 @@ def test_evaluate_counts_and_costs(summary: dict, capsys) -> None:
         assert case["question"] not in out
         if case["holdout"]:
             assert case["id"] not in words
+
+
+def test_eval_records_unchanged_short_circuit_and_zero_differential(summary: dict) -> None:
+    bubbles = summary["methods"]["bubbles"]
+    assert bubbles["unchanged_calls"] == 66
+    unchanged_bytes = bubbles["cost"]["median_unchanged_serialized_payload_bytes"]
+    assert unchanged_bytes is not None and unchanged_bytes < 150
+    assert summary["hidden_row_differential"] == 0
+    assert summary["bubble_hidden_row_differential"] == 0
