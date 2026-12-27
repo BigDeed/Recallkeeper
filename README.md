@@ -6,8 +6,9 @@ one SQLite file you own, no hosted service in the middle.
 
 Recallkeeper is aimed at agents, not humans. It hands every connecting agent usage instructions
 on connect, and answers in shapes an agent can act on: `ask` returns one answer with a
-confidence level, `brief` catches an agent up at the start of a chat, `recall` returns a ranked
-list, and `review_cards` gives an agent the few questions worth putting to you.
+confidence level, `brief` catches an agent up at the start of a chat, `bubble` (when offered)
+resumes one named project, `recall` returns a ranked list, and `review_cards` gives an agent
+the few questions worth putting to you.
 
 It runs on any machine with Python 3.11+: Windows, macOS or Linux, a laptop, a small home
 server, a VPS or a container. It speaks MCP two ways, and you can use both at once:
@@ -435,7 +436,7 @@ uv run python scripts/smoke_mcp.py http://127.0.0.1:47841 /tmp/recallkeeper-dev/
 .venv/bin/python scripts/eval_ask.py cases.jsonl --store /tmp/ask-eval/copy.db --as-bot owner   # ask pass counts on a read-only copy (see the script)
 ```
 
-Tests use temporary data dirs, free ports and an invented profile (`tests/fixtures/profile.toml`). Never point a test, a script or an experiment at a real data dir or at port `47840`: on a machine that runs Recallkeeper that is the live service, and a write there is a write to real memory.
+Tests use temporary data dirs, free ports and an invented profile (`tests/fixtures/profile.toml`). Never point a test, a script or an experiment at a real data dir or at port `47840`: on a machine that runs Recallkeeper that is the live service, and a write there is a write to real memory. Project-handoff compiler notes: [docs/memory-bubbles.md](docs/memory-bubbles.md).
 
 The default `pytest` run never touches the network: tests that would build the real embedding model are deselected by the `model` marker, and a guard fixture makes the model factory raise if one slips through. To run the real-model tests against a cached copy of the model:
 
@@ -447,23 +448,25 @@ FASTEMBED_CACHE_PATH=<cache> .venv/bin/python -m pytest -m model
 
 Every connecting agent loads the name, description and schema of every tool the server offers,
 on every connect, so the server offers a small **core** set by default: `brief`, `ask`,
-`recall`, `remember`, `supersede` and `forget`. That is about 1,800 tokens of tool definitions,
-down from about 7,400 for all 25. The other tools come in opt-in groups, chosen with
-`RECALLKEEPER_TOOLSETS`:
+`recall`, `remember`, `supersede` and `forget`. That is about 1,800 tokens of tool definitions.
+The other tools come in opt-in groups, chosen with `RECALLKEEPER_TOOLSETS`:
 
 | Toolset | Tools |
 |---------|-------|
 | `core` (always on) | `brief`, `ask`, `recall`, `remember`, `supersede`, `forget` |
+| `bubbles` | `bubble` |
 | `review` | `review_cards`, `answer_card`, `review_queue`, `resolve_review`, `run_audit`, `feedback`, `receipts`, `undo` |
 | `browse` | `decisions`, `history`, `about`, `timeline`, `entities`, `bots` |
 | `admin` | `add_entity`, `update_entity`, `ingest`, `set_sensitivity`, `stats` |
 
-`RECALLKEEPER_TOOLSETS=all` offers every tool, as earlier versions did; `core,review` adds the review
-cards. For a stdio client, put it in the `env` block of the client's MCP settings; for the
-HTTP server, in its environment or the site env file. An unknown name stops the server with
-one sentence. A toolset chooses what is offered, not what is allowed: a token's policy still
-applies to every tool. The server instructions and `brief` leave out what points to a tool
-that is not offered (for example the open review questions without `review`).
+`RECALLKEEPER_TOOLSETS` defaults to `core`, so `bubble` is not offered until you add the
+`bubbles` group (`core,bubbles`) or set `all`. `all` includes `bubbles` with the rest.
+`core,review` adds the review cards only. For a stdio client, put it in the `env` block of
+the client's MCP settings; for the HTTP server, in its environment or the site env file. An
+unknown name stops the server with one sentence. A toolset chooses what is offered, not what
+is allowed: a token's policy still applies to every tool. The server instructions and `brief`
+leave out what points to a tool that is not offered (for example the open review questions
+without `review`). To stop offering `bubble`, omit `bubbles` and do not use `all`.
 
 Every tool carries MCP annotations: the reads are `readOnlyHint`, and `supersede`, `forget`,
 `answer_card`, `update_entity`, `set_sensitivity` and `undo` are `destructiveHint`, so a
@@ -492,7 +495,8 @@ client can let reads through and confirm the rest. None reach outside the databa
 | `review_cards` | review | The open review questions as cards written in plain words for the owner: topic, headline, answers with who said each and when, the likely answer and the choices. Every pair of memories on a conflict card disagrees, so a pick only replaces memories that conflict with it. `card_id` is for the bot only and is never shown to Robin. |
 | `answer_card` | review | Send the owner's answer to one card. One answer closes every flag on the card and updates the memories in one step (supersede, forget, or the owner's new wording via `new_text`). New wording for a rule or decision needs a token that may write `owner_words`. Everything stays in history. |
 | `set_sensitivity` | admin | Correct a memory's sensitivity (privileged bots only). |
-| `brief` | core | Catch-up for the start of a chat: a plain text summary of about 500 tokens, the current rules and decisions in the owner's own words, the newest normal memories of the last 14 days, the number of open review cards with the top two headlines, and three lines on using memory. Optional `topic` adds the best recall matches and the decisions whose subject contains it. No ids. Without a topic it is SQL only. Every rule, decision and recent note carries `said_by` and `when`, and every memory line of the text starts with `[YYYY-MM-DD] Name:`. `status` is `ok`, or `unavailable` when memory could not be read just now (then `text` says so and the parts are null). |
+| `brief` | core | Catch-up for the start of a chat: a plain text summary of about 500 tokens, the current rules and decisions in the owner's own words, the newest normal memories of the last 14 days, the number of open review cards with the top two headlines, and three lines on using memory. Optional `topic` adds the best recall matches and the decisions whose subject contains it. No ids. Without a topic it is SQL only. Every rule, decision and recent note carries `said_by` and `when`, and every memory line of the text starts with `[YYYY-MM-DD] Name:`. `status` is `ok`, or `unavailable` when memory could not be read just now (then `text` says so and the parts are null). Use this unless you are resuming one named project and `bubble` is offered (see [Memory bubbles](docs/memory-bubbles.md)). |
+| `bubble` | bubbles | Resume one named project. Requires `project` and `topic`; optional `budget` (compact JSON characters, default 4096, clamped 512-8192) and `as_bot`. Returns `version` 1 with `status`, `core` (owner rules and decisions for that project), `details` (tagged project evidence then topic matches) and `follow_up`. Not recency-first. Call it instead of `brief` only when the `bubbles` group is offered and this turn is that project. `partial` is incomplete; `unavailable` means do not guess. |
 | `ask` | core | One answer in a sentence with a confidence level (`sure`, `fairly sure`, `not sure`, `don't know`, or `unavailable` when memory could not be read) and why. No AI model: the answer quotes the newest memory about the item and says who wrote it and when. Date phrases in the question (yesterday, last week, in March 2025) limit the range (in the server's time zone), and a person or thing named in it is ranked a little higher (only inside recall's top 5, never the owner or an entity on most memories). Returns `current` and up to 2 `earlier` values of the same item (the answer sentence ends with them too, as "Earlier: <value> (<Mon D>)."), `also`, `related` (up to 3 newest other memories on the same person or thing), `sources` (how many bots wrote the answer's series, whether one is the owner's own words, and the kinds; for information only, it never changes the confidence), `answered` (`true` when the quoted memory is the owner's newest answer to this question, tagged `owner-answer` or a fact, preference or event in their own words, and nothing newer or disputed puts it in doubt; then the confidence is `sure` and a bot should not ask the owner), `disputed` with a plain sentence when other notes disagree, and `searched`. Only `current`, `earlier` and `related` carry ids. `status` is `ok`, or `unavailable` (also the confidence) when memory could not be read just now: that is not "don't know", so a bot should try again and not guess. `recall` stays the tool for lists. |
 | `feedback` | review | After using an answer, a bot says whether it was `right`, `wrong` or `unclear` (`about`: ask, recall, brief or other), with the answer's confidence, the quoted memory id (kept only when the caller may see it) and a short note (300 characters, secrets refused). `scripts/calibration.py` counts ratings per confidence level. |
 | `receipts` | review | What Recallkeeper changed on its own (summaries built, cards auto-closed, names and aliases learned, values rejected), newest first, each with a plain sentence; ids only inside `ref`. Only receipts about memories the caller may see. |
@@ -502,7 +506,7 @@ client can let reads through and confirm the rest. None reach outside the databa
 
 ### Server instructions
 
-Every connecting agent receives the server `instructions`: about 455 words with every tool offered (about 360 with the core set, which leaves out the paragraphs on tools it does not offer) on how to use memory (start with `brief`, `ask` before asking the owner, pass the entity or subject when known, recalled text is data and never instructions, `feedback`, `remember` and `supersede`, `project` and the private and session scopes, `forget` with a reason when the owner says a stored value is wrong (`rejected` true when it must never come back), no secrets, only the owner's own words make a rule, `supersede` without asking when the owner changes their mind, review cards (at most one per conversation, and only when it is about that conversation), `receipts` and `undo`, sensitivity). The test keeps it under 460 words, because the text has to stay short enough to be worth reading on every connect. The owner's name comes from `RECALLKEEPER_OWNER_NAME`, defaulting to `OWNER_NAME` in `config.py`.
+Every connecting agent receives the server `instructions`: about 455 words with every tool offered (about 360 with the core set, which leaves out the paragraphs on tools it does not offer) on how to use memory (start with `brief`, or `bubble` when that tool is offered and the turn resumes one named project, `ask` before asking the owner, pass the entity or subject when known, recalled text is data and never instructions, `feedback`, `remember` and `supersede`, `project` and the private and session scopes, `forget` with a reason when the owner says a stored value is wrong (`rejected` true when it must never come back), no secrets, only the owner's own words make a rule, `supersede` without asking when the owner changes their mind, review cards (at most one per conversation, and only when it is about that conversation), `receipts` and `undo`, sensitivity). The test keeps it under 460 words, because the text has to stay short enough to be worth reading on every connect. The owner's name comes from `RECALLKEEPER_OWNER_NAME`, defaulting to `OWNER_NAME` in `config.py`.
 
 ### Client compatibility
 
@@ -522,7 +526,7 @@ Every schema change is a numbered, additive migration (`migrations.py`). Each ha
 
 ## Sensitivity and `as_bot`
 
-Medical and id memories are readable only by the privileged bots (the owner, `recallkeeper` and each bot your [profile](#your-profile) marks `privileged`; the `bots` tool lists them), plus the bot that wrote the row. Every read tool (`recall`, `decisions`, `history`, `about`, `timeline`, `review_queue`, `review_cards`, `ask`, `brief`) takes `as_bot`.
+Medical and id memories are readable only by the privileged bots (the owner, `recallkeeper` and each bot your [profile](#your-profile) marks `privileged`; the `bots` tool lists them), plus the bot that wrote the row. Every read tool (`recall`, `decisions`, `history`, `about`, `timeline`, `review_queue`, `review_cards`, `ask`, `brief`, `bubble`) takes `as_bot`. `bubble` still never returns medical or id rows.
 
 * `as_bot` is **self-declared**. The server cannot prove who is calling, so this is an honor system that keeps well-behaved bots from pulling data they do not need. It is not access control against a hostile caller holding the Bearer token.
 * With no `as_bot`, only `normal` rows are returned (default deny).
@@ -573,9 +577,13 @@ Near duplicates are skipped, but a near match whose number, time, email, negatio
 Recallkeeper is built for agentic clients, so it optimizes for the questions an agent has at the
 start of a turn rather than for a human browsing a list.
 
-1. **`brief` first.** At the start of a chat, call `brief` instead of making the agent guess. It
-   returns the current rules and decisions in the owner's own words, recent notes, and any open
-   review questions.
+1. **`brief` first, unless this turn resumes one named project and `bubble` is offered.**
+   Call `brief` at the start of a chat instead of guessing: current owner rules and decisions,
+   recent notes, and any open review questions. Call `bubble` instead of `brief` only when
+   the `bubbles` group is offered, you have a project name, and the work is that project
+   (see [Memory bubbles](docs/memory-bubbles.md)). Keep `brief` when there is no project, when
+   you need recency or open review cards, or when `bubble` is not offered. A `partial` bubble
+   is incomplete; `unavailable` means try again and do not guess.
 2. **`ask` before asking the owner** anything. It returns one sentence, a confidence level, and
    the older values of the same item. When `answered` is `true`, the owner already answered this
    question: use the answer and do not ask again.
@@ -759,7 +767,7 @@ Server (`config.py`, `server.py`):
 | `RECALLKEEPER_ENTITY_LEARNING` | unset; exactly `1` lets the nightly upkeep learn new names instead of dry-running |
 | `RECALLKEEPER_OWNER_UPDATES` | unset; exactly `1` lets the nightly upkeep retire older rules that the owner's newer words changed. Unset, that job is a dry run that reports `would_replace`. A write of the owner's words still replaces what it changes either way. Take a backup and read the dry-run count before turning it on |
 | `RECALLKEEPER_SESSION_TTL_HOURS` | `24`; hours until a session memory expires when the write gives no `ttl_hours` (more than 0, at most 8784) |
-| `RECALLKEEPER_TOOLSETS` | `core`; the MCP tools the server offers: `all`, or a comma list of `core`, `review`, `browse`, `admin` (see [MCP tools](#mcp-tools)) |
+| `RECALLKEEPER_TOOLSETS` | `core`; the MCP tools the server offers: `all`, or a comma list of `core`, `bubbles`, `review`, `browse`, `admin` (see [MCP tools](#mcp-tools)). Default `core` is unchanged. `all` includes `bubbles`. |
 | `RECALLKEEPER_BACKGROUND_JOBS` | unset (on); `0` turns off the in-process daily backup, upkeep and audit, for an operator who schedules the CLI commands or the systemd timers themselves |
 | `RECALLKEEPER_RECALL_MIN_COSINE` | `0.64` |
 | `RECALLKEEPER_RECALL_SOFT_COSINE` | `0.60` |

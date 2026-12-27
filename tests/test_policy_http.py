@@ -27,8 +27,8 @@ MEDICAL = "Jonah pediatrician is Meadowlark"
 KEY_REF = "https://x.test/?token=sk-abcdef0123456789abcdef"
 CHAT_ID = "1234567812345670"  # 16 digits, passes Luhn: must not be mistaken for a card
 
-CLIENTS = ("fleet", "claude-code", "ro", "helper", "robin", "denier")
-DENIED = ["recall", "stats", "remember"]
+CLIENTS = ("fleet", "claude-code", "ro", "helper", "robin", "denier", "gardener", "nobrief")
+DENIED = ["recall", "stats", "remember", "bubble"]
 
 
 def _write_token(path: Path, value: str) -> None:
@@ -138,6 +138,14 @@ def _build(tmp_path: Path, *, bad_primary_sidecar: bool = False) -> Iterator[Env
     _write_policy(
         tokens_dir / "denier.policy.json",
         {"allowed_bots": ["claude-code"], "tools_denied": DENIED},
+    )
+    _write_policy(
+        tokens_dir / "gardener.policy.json",
+        {"allowed_bots": ["pike"], "write": True, "projects": ["garden"]},
+    )
+    _write_policy(
+        tokens_dir / "nobrief.policy.json",
+        {"allowed_bots": ["claude-code"], "tools_denied": ["brief"]},
     )
     if bad_primary_sidecar:
         _write_policy(data / "token.policy.json", {"write": "false"})
@@ -463,6 +471,7 @@ def test_tools_denied_blocks_over_http(env: Env, tool: str) -> None:
         "recall": {"query": "x"},
         "stats": {},
         "remember": {"content": "denied write", "kind": "fact", "source_bot": "claude-code"},
+        "bubble": {"project": "garden", "topic": "seedlings"},
     }[tool]
     res = env.call("denier", tool, **args)
     assert res.is_error and "may not call tool" in res.text
@@ -476,6 +485,35 @@ def test_read_only_token_cannot_write_but_can_read(env: Env) -> None:
     assert res.is_error and "read-only" in res.text
     assert env.count() == 0
     assert not env.call("ro", "recall", query="anything").is_error
+    bubble = env.call("ro", "bubble", project="garden", topic="seedlings")
+    assert not bubble.is_error
+    assert set(bubble.data) == {"version", "status", "core", "details", "follow_up"}
+
+
+def test_bubble_over_http_returns_eligible_project_evidence(env: Env) -> None:
+    env.ok(
+        "fleet", "remember", content="Water the tomato seedlings twice a week",
+        kind="fact", source_bot="pike", project="garden",
+    )
+    env.ok(
+        "fleet", "remember", content="Never water the seedlings at night",
+        kind="rule", source_bot="robin", provenance="owner_words", source_ref="chat:1",
+        project="garden",
+    )
+    out = env.ok("fleet", "bubble", project="garden", topic="tomato seedlings")
+    assert out["version"] == 1
+    assert set(out) == {"version", "status", "core", "details", "follow_up"}
+    assert out["status"] in {"ok", "partial"}
+    assert "seedling" in json.dumps(out).lower()
+    denied = env.call("denier", "bubble", project="garden", topic="tomato seedlings")
+    assert denied.is_error and "may not call tool" in denied.text
+    brief_denied = env.call("nobrief", "bubble", project="garden", topic="tomato seedlings")
+    assert brief_denied.is_error and "may not call" in brief_denied.text
+    wrong = env.call("gardener", "bubble", project="lab", topic="tomato seedlings")
+    assert wrong.is_error and "may not use project" in wrong.text
+    allowed = env.ok("gardener", "bubble", project="garden", topic="tomato seedlings")
+    assert allowed["status"] in {"ok", "partial"}
+    assert "seedling" in json.dumps(allowed).lower()
 
 
 def test_fleet_as_owner_still_sees_medical_row(seeded: Env) -> None:

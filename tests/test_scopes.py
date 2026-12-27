@@ -39,6 +39,9 @@ from recallkeeper_mcp.store import MemoryStore
 from recallkeeper_mcp.token_admin import TokenError, issue_token
 from recallkeeper_mcp.upkeep import run_upkeep
 
+from . import invariance as inv
+from .test_audit import BowEmbeddings
+
 PRIVATE = WriteScope("private")
 
 
@@ -419,3 +422,249 @@ def test_a_v9_file_opens_with_every_row_shared(tmp_data: Path, disabled_embeddin
         assert set(_ids(reopened.recall("shed", viewer="otto"))) == set(ids)
     finally:
         reopened.close()
+
+
+# ------------------------------------------------------------------ project bubble (eligibility, freshness)
+
+
+_BUBBLE_TOPIC = "restore test"
+_OWNER_RULE = "Do not ship the garden release until the restore test passes."
+_GARDEN_HOSE = "The garden restore test uses the spare hose on the north bed."
+_GARDEN_NEXT = "Garden next step is to run the restore test before watering."
+_PRIVATE_NOTE = "Pike's garden restore test scratch note is under the blue pot."
+_SESSION_NOTE = "Draft garden restore test reply is in the outbox."
+_LAB_VACUUM = "The lab restore test uses the spare vacuum on the south bench."
+_MEDICAL_NOTE = "Garden volunteer dentist visit notes for the restore test."
+_ID_NOTE = "Garden volunteer account number for the restore test."
+_HIDDEN_TEXTS = (_PRIVATE_NOTE, _SESSION_NOTE, _LAB_VACUUM, _MEDICAL_NOTE, _ID_NOTE)
+_RESTRICTED = _project_policy("restricted", "claude-code", None)
+# created_at values in a fixed past so a host clock before late 2026 does not rewrite them.
+_T = tuple(f"2020-06-01T{h:02d}:00:00+00:00" for h in range(12, 20))
+
+
+def _bow() -> BowEmbeddings:
+    return BowEmbeddings(model_name="bow", enabled=True, _model=None)
+
+
+def _bubble(store: MemoryStore, **kw) -> dict:
+    defaults = dict(project="garden", topic=_BUBBLE_TOPIC, viewer="otto", client_id="fleet")
+    return inv.bubble_view(store, **(defaults | kw))
+
+
+def _texts(view: dict) -> list[str]:
+    return [item["text"] for item in [*view.get("core", []), *view.get("details", [])]]
+
+
+def _write_row(store: MemoryStore, text: str, bot: str, kind: str = "fact",
+               where: WriteScope | None = None, **kw) -> str:
+    return store.remember_detailed(text, kind, bot, write_scope=where, **kw)["id"]
+
+
+def _id_of(store: MemoryStore, text: str) -> str:
+    return store._conn.execute("SELECT id FROM memories WHERE content = ?", (text,)).fetchone()[0]
+
+
+def _seed_visible(store: MemoryStore) -> None:
+    garden = WriteScope("project", "garden")
+    _write_row(
+        store, _OWNER_RULE, "the-curator", "rule", provenance="owner_words",
+        source_ref="chat:garden-1", created_at=_T[0],
+    )
+    _write_row(store, _GARDEN_HOSE, "pike", where=garden, created_at=_T[1])
+    _write_row(store, _GARDEN_NEXT, "pike", where=garden, created_at=_T[2])
+
+
+def _seed_hidden(store: MemoryStore) -> None:
+    garden = WriteScope("project", "garden")
+    _write_row(store, _PRIVATE_NOTE, "pike", where=PRIVATE, created_at=_T[3])
+    _write_row(
+        store, _SESSION_NOTE, "pike",
+        where=WriteScope("session", "run-1", _ago(-24)), created_at=_T[4],
+    )
+    _write_row(store, _LAB_VACUUM, "otto", where=WriteScope("project", "lab"), created_at=_T[5])
+    _write_row(store, _MEDICAL_NOTE, "juno", where=garden, sensitivity="medical", created_at=_T[6])
+    _write_row(store, _ID_NOTE, "juno", where=garden, sensitivity="id", created_at=_T[7])
+
+
+def _assert_eligible_garden(view: dict) -> None:
+    inv.assert_bubble_shape(view)
+    texts = _texts(view)
+    assert view["status"] == "ok"
+    assert {_OWNER_RULE, _GARDEN_HOSE, _GARDEN_NEXT} <= set(texts)
+    assert not set(_HIDDEN_TEXTS) & set(texts)
+
+
+def _freeze_now(monkeypatch: pytest.MonkeyPatch, clock: dict) -> None:
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            n = clock["now"]
+            return n if tz is None else n.astimezone(tz)
+
+    monkeypatch.setattr("recallkeeper_mcp.scopes.datetime", FrozenDateTime)
+    monkeypatch.setattr("recallkeeper_mcp.store.datetime", FrozenDateTime)
+
+
+def test_bubble_hidden_rows_do_not_change_order_or_status(tmp_path: Path) -> None:
+    """Private, session, other-project and high-sensitivity rows are ineligible before
+    ranking, including for the private row's writer and a restricted token."""
+    emb = _bow()
+    full, plain = MemoryStore(tmp_path / "full.db", emb), MemoryStore(tmp_path / "plain.db", emb)
+    install_policies({"fleet": FLEET_DEFAULT, "restricted": _RESTRICTED})
+    try:
+        with inv.stable_ids(full):
+            _seed_visible(full)
+            _seed_hidden(full)
+        with inv.stable_ids(plain):
+            _seed_visible(plain)
+        for viewer, client_id in (
+            ("pike", "fleet"),
+            ("juno", "fleet"),
+            ("claude-code", "restricted"),
+        ):
+            view = inv.assert_bubble_invariant(
+                full, plain, project="garden", topic=_BUBBLE_TOPIC,
+                viewer=viewer, client_id=client_id,
+            )
+            _assert_eligible_garden(view)
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+        full.close()
+        plain.close()
+
+
+def test_bubble_recomputes_after_expiry_without_a_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": datetime(2020, 6, 15, 12, 0, tzinfo=timezone.utc)}
+    _freeze_now(monkeypatch, clock)
+    store = MemoryStore(tmp_path / "exp.db", _bow())
+    mulch = "Garden mulch restore test expires after the frost."
+    try:
+        with inv.stable_ids(store):
+            _seed_visible(store)
+            _write_row(
+                store, mulch, "pike",
+                where=WriteScope("project", "garden", (clock["now"] + timedelta(hours=2)).isoformat()),
+                created_at=_T[3],
+            )
+        live = _bubble(store)
+        _assert_eligible_garden(live)
+        assert mulch in _texts(live)
+        clock["now"] = clock["now"] + timedelta(hours=3)
+        stale = _bubble(store)
+        _assert_eligible_garden(stale)
+        assert mulch not in _texts(stale)
+    finally:
+        store.close()
+
+
+def test_bubble_recomputes_after_supersede_and_forget(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "chg.db", _bow())
+    barrel = "The garden restore test uses the spare barrel on the east bed."
+    try:
+        with inv.stable_ids(store):
+            _seed_visible(store)
+        _assert_eligible_garden(_bubble(store))
+        new_id = store.supersede(_id_of(store, _GARDEN_HOSE), barrel, "pike")
+        after_sup = _bubble(store)
+        inv.assert_bubble_shape(after_sup)
+        texts = _texts(after_sup)
+        assert _GARDEN_HOSE not in texts and barrel in texts
+        store.forget(new_id, "retired", "pike")
+        after_fg = _bubble(store)
+        inv.assert_bubble_shape(after_fg)
+        texts = _texts(after_fg)
+        assert barrel not in texts and _GARDEN_HOSE not in texts
+        assert _OWNER_RULE in texts and _GARDEN_NEXT in texts
+    finally:
+        store.close()
+
+
+def test_bubble_second_connection_commit_and_restart(tmp_path: Path) -> None:
+    emb = _bow()
+    path = tmp_path / "pair.db"
+    extra = "Garden restore test also checks the spare nozzle."
+    writer, reader = MemoryStore(path, emb), MemoryStore(path, emb)
+    try:
+        with inv.stable_ids(writer):
+            _seed_visible(writer)
+        _assert_eligible_garden(_bubble(reader))
+        with inv.stable_ids(writer):
+            _write_row(writer, extra, "pike", where=WriteScope("project", "garden"), created_at=_T[3])
+        assert extra in _texts(_bubble(reader))
+    finally:
+        writer.close()
+        reader.close()
+    restarted = MemoryStore(path, emb)
+    try:
+        again = _bubble(restarted)
+        _assert_eligible_garden(again)
+        assert extra in _texts(again)
+    finally:
+        restarted.close()
+
+
+def test_bubble_write_mid_read_is_coherent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forget on another connection after ranking cannot splice into this load."""
+    emb = _bow()
+    path = tmp_path / "mid.db"
+    reader, writer = MemoryStore(path, emb), MemoryStore(path, emb)
+    try:
+        with inv.stable_ids(writer):
+            _seed_visible(writer)
+        hose_id = _id_of(writer, _GARDEN_HOSE)
+        orig = reader._keyword_ranked
+
+        def ranked_then_forget(*args, **kwargs):
+            ranked = orig(*args, **kwargs)
+            if not forgotten:
+                forgotten.append(True)
+                writer.forget(hose_id, "retired", "pike")
+            return ranked
+
+        forgotten: list[bool] = []
+        monkeypatch.setattr(reader, "_keyword_ranked", ranked_then_forget)
+        during = _bubble(reader)
+        assert forgotten and _GARDEN_HOSE in _texts(during)
+        assert _GARDEN_HOSE not in _texts(_bubble(reader))
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_bubble_policy_narrowing_and_denied_tools(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "pol.db", _bow())
+    install_policies({
+        "fleet": FLEET_DEFAULT,
+        "gardener": _project_policy("gardener", "bram", {"garden", "lab"}),
+    })
+    try:
+        with inv.stable_ids(store):
+            _seed_visible(store)
+            _seed_hidden(store)
+        lab = _bubble(store, project="lab", viewer="bram", client_id="gardener")
+        inv.assert_bubble_shape(lab)
+        assert _LAB_VACUUM in _texts(lab) and _GARDEN_HOSE not in _texts(lab)
+
+        install_policies({
+            "fleet": FLEET_DEFAULT,
+            "gardener": _project_policy("gardener", "bram", {"garden"}),
+        })
+        with pytest.raises(ValueError, match="may not use project"):
+            store.bubble(
+                project="lab", topic=_BUBBLE_TOPIC, budget=2000,
+                viewer="bram", client_id="gardener",
+            )
+        _assert_eligible_garden(_bubble(store, viewer="bram", client_id="gardener"))
+
+        no_recall = _bubble(store, denied=frozenset({"recall"}))
+        assert no_recall["status"] == "partial" and no_recall["details"] == []
+        assert _OWNER_RULE in _texts(no_recall)
+        denied = _bubble(store, denied=frozenset({"brief"}))
+        assert denied["status"] == "unavailable" and _texts(denied) == []
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+        store.close()

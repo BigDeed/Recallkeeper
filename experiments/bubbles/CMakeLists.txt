@@ -1,0 +1,73 @@
+# Linux CPU native_helper. No FetchContent, downloads, or network.
+# Usage: cmake -S . -B build -DLLAMA_DIR=/path/to/llama.cpp
+
+cmake_minimum_required(VERSION 3.16)
+
+if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "native_helper CMake is Linux-only")
+endif()
+
+set(RK_LLAMA_PIN "5595b906da7fe0e9b60bdfa70ad657db6ca9e230")
+set(LLAMA_DIR "" CACHE PATH "Local llama.cpp git checkout at ${RK_LLAMA_PIN}")
+
+if(LLAMA_DIR STREQUAL "")
+    message(FATAL_ERROR "LLAMA_DIR is required (local llama.cpp at ${RK_LLAMA_PIN})")
+endif()
+
+get_filename_component(LLAMA_DIR "${LLAMA_DIR}" ABSOLUTE)
+if(NOT EXISTS "${LLAMA_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "LLAMA_DIR is not a llama.cpp tree: ${LLAMA_DIR}")
+endif()
+
+execute_process(
+    COMMAND git rev-parse HEAD
+    WORKING_DIRECTORY "${LLAMA_DIR}"
+    OUTPUT_VARIABLE RK_LLAMA_HEAD
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_VARIABLE RK_LLAMA_GIT_ERR
+    RESULT_VARIABLE RK_LLAMA_GIT_RC
+)
+if(NOT RK_LLAMA_GIT_RC EQUAL 0)
+    message(FATAL_ERROR "LLAMA_DIR is not a git checkout: ${RK_LLAMA_GIT_ERR}")
+endif()
+if(NOT RK_LLAMA_HEAD STREQUAL RK_LLAMA_PIN)
+    message(FATAL_ERROR
+        "LLAMA_DIR HEAD is ${RK_LLAMA_HEAD}, expected ${RK_LLAMA_PIN}")
+endif()
+
+project(rk_native_helper LANGUAGES C CXX)
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+set(GGML_CPU ON CACHE BOOL "" FORCE)
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_METAL OFF CACHE BOOL "" FORCE)
+set(GGML_HIP OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(GGML_SYCL OFF CACHE BOOL "" FORCE)
+set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+set(GGML_RPC OFF CACHE BOOL "" FORCE)
+set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+set(GGML_MUSA OFF CACHE BOOL "" FORCE)
+set(GGML_CANN OFF CACHE BOOL "" FORCE)
+set(GGML_KOMPUTE OFF CACHE BOOL "" FORCE)
+set(GGML_WEBGPU OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_REPACK OFF CACHE BOOL "" FORCE)
+set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(LLAMA_LLGUIDANCE OFF CACHE BOOL "" FORCE)
+
+add_subdirectory("${LLAMA_DIR}" "${CMAKE_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_executable(native_helper native_helper.cpp)
+target_link_libraries(native_helper PRIVATE llama)

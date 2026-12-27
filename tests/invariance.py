@@ -90,6 +90,41 @@ def _call(fn: Any, *args: Any, **kw: Any) -> Any:
         return {"error": str(exc)}
 
 
+BUBBLE_STATUSES = frozenset({"ok", "empty", "partial", "unavailable"})
+
+
+def bubble_view(
+    store: MemoryStore,
+    *,
+    project: str,
+    topic: str,
+    viewer: str | None,
+    client_id: str,
+    budget: int = 2000,
+    denied: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """One authorized bubble, cleaned like the other read paths (`VOLATILE_KEYS` only).
+
+    `stable_ids` on the writes makes ids match across a full/plain pair.
+    """
+    return _call(
+        store.bubble,
+        project=project,
+        topic=topic,
+        budget=budget,
+        viewer=viewer,
+        client_id=client_id,
+        denied=denied,
+    )
+
+
+def assert_bubble_shape(view: dict[str, Any]) -> None:
+    """Top-level store.bubble contract. Item dicts are compared in full elsewhere."""
+    assert view.get("version") == 1 and view.get("status") in BUBBLE_STATUSES, view
+    assert isinstance(view.get("core"), list) and isinstance(view.get("details"), list)
+    assert view.get("follow_up") is None or isinstance(view.get("follow_up"), str)
+
+
 def snapshot(
     store: MemoryStore,
     *,
@@ -101,9 +136,11 @@ def snapshot(
     memory_ids: list[str] = (),  # type: ignore[assignment]
     today: date = date(2026, 11, 18),
     tools: frozenset[str] | None = None,
+    projects: list[str] = (),  # type: ignore[assignment]
 ) -> dict[str, Any]:
     """Every read tool path for one viewer, as plain data. `tools` limits the paths (for the
-    large random runs); None runs them all."""
+    large random runs); None runs them all. `projects` adds bubble loads (opt-in, so existing
+    snapshots stay off the compiler until a test asks)."""
     def want(name: str) -> bool:
         return tools is None or name in tools
 
@@ -155,6 +192,12 @@ def snapshot(
     if want("history"):
         for mid in memory_ids:
             out[f"history:{mid}"] = _call(store.history, mid, **who)
+    if projects and want("bubble"):
+        for project in projects:
+            for q in queries:
+                out[f"bubble:{project}:{q}"] = _call(
+                    store.bubble, project=project, topic=q, budget=2000, **who,
+                )
     return out
 
 
@@ -283,3 +326,15 @@ def assert_invariant(
     b = snapshot(plain, viewer=viewer, client_id=client_id, queries=queries, **kw)
     diff = differences(a, b)
     assert not diff, f"{len(diff)} of {len(a)} read paths differ for {viewer}/{client_id}: {diff[:12]}"
+
+
+def assert_bubble_invariant(
+    full: MemoryStore, plain: MemoryStore, *, project: str, topic: str,
+    viewer: str | None, client_id: str, **kw: Any,
+) -> dict[str, Any]:
+    """The caller's bubble is the same on a store with hidden rows and one built without them."""
+    a = bubble_view(full, project=project, topic=topic, viewer=viewer, client_id=client_id, **kw)
+    b = bubble_view(plain, project=project, topic=topic, viewer=viewer, client_id=client_id, **kw)
+    diff = differences(a, b)
+    assert not diff, f"bubble differs for {viewer}/{client_id} {project!r}/{topic!r}: {diff[:12]}"
+    return a

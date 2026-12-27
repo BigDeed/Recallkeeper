@@ -5,6 +5,38 @@ sees differently.
 
 ## Unreleased
 
+### Project memory bubbles and native KV quantization lab
+
+**What and why.** `bubbles.py` and `MemoryStore.bubble` compile a small project handoff
+from current SQLite evidence, so an agent can resume work without replaying a conversation.
+Owner rules and decisions come first, followed by recorded goals, blockers, failed
+attempts, next steps and topic matches. No additional memory store or migration.
+
+**Tests and risks.** `test_bubbles.py`, `test_scopes.py` and `invariance.py` cover
+budgeting, attribution, conflicting evidence, access changes, expiry and updates from
+another connection. The result is selective, not a complete history. A partial result
+can omit an entire constraint; it must not be treated as clearance to proceed.
+
+**Experiments.** `scripts/eval_bubbles.py` compares handoffs on the invented
+`bubble_cases.jsonl` and `bubble_scenarios.py` fixtures. `experiments/bubbles/`
+compares fresh processing and native prefix reuse in isolation, including `--kv-type
+f16|q8_0|q4_0` and `--mode lossy` to compare exact F16 against quantized KV state and
+suffix-split `q4_stable`. On the pinned CPU helper, F16 matched tokens, skipped prefix
+eval on restore, reduced 30-repeat reload TTFT by 80% to 98% (512 to 8,192 tokens,
+break-even 2), and grew to 224 MiB at 8,192 tokens. In the single unpadded lossy run,
+`q8_full` kept all three first-token hits at 53.2% of F16 state while `q4_full` and
+`q4_stable` missed all three (suffix eval still uses Q4 KV). `test_eval_bubbles.py` and
+`test_bubble_native.py` cover scoring, replay controls and kv-type isolation. The
+simulator is not model quality; the CPU helper is not a hosted latency SLA.
+
+**Bot-visible behavior.** `server.py`, `toolsets.py` and `client_policy.py` expose
+the read-only `bubble` tool with `RECALLKEEPER_TOOLSETS=core,bubbles` or `all`.
+Use it instead of `brief` to resume a named project. The default six tools and
+their response shapes are unchanged. Existing `all` installations gain one tool
+definition; select the individual groups without `bubbles` to opt out.
+`test_toolsets.py`, `test_tool_policy_matrix.py`, `test_stdio.py` and
+`test_policy_http.py` check registration, permissions and both transports.
+
 ### Test data and docs cleaned for a public release
 
 **What.** The test suite's site profile, household fixture and test strings no longer echo a

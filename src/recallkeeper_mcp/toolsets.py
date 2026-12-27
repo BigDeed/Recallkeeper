@@ -4,10 +4,11 @@ Every connecting agent loads the name, description and schema of every registere
 its context on every connect, so a tool that an agent never calls still costs it tokens. The
 server therefore registers a small core set by default, and the rest are opt-in groups:
 
-  core    brief, ask, recall, remember, supersede, forget (always on)
-  review  review cards, the review queue, the audit, feedback, receipts and undo
-  browse  decisions, history, about, timeline, entities, bots
-  admin   add_entity, update_entity, ingest, set_sensitivity, stats
+  core     brief, ask, recall, remember, supersede, forget (always on)
+  review   review cards, the review queue, the audit, feedback, receipts and undo
+  browse   decisions, history, about, timeline, entities, bots
+  admin    add_entity, update_entity, ingest, set_sensitivity, stats
+  bubbles  bubble (project handoff; off unless named, and included in all)
 
 RECALLKEEPER_TOOLSETS is `all` or a comma list of group names (`core,review`). Core is always
 included. An unknown name is an error, never a silent fall back.
@@ -32,6 +33,7 @@ TOOLSETS: dict[str, frozenset[str]] = {
     ),
     "browse": frozenset({"decisions", "history", "about", "timeline", "entities", "bots"}),
     "admin": frozenset({"add_entity", "update_entity", "ingest", "set_sensitivity", "stats"}),
+    "bubbles": frozenset({"bubble"}),
 }
 
 ALL_TOOLS: frozenset[str] = frozenset().union(*TOOLSETS.values())
@@ -79,6 +81,7 @@ TOOL_HINTS: dict[str, tuple[bool, bool, bool]] = {
     "brief": (True, False, True),
     "ask": (True, False, True),
     "recall": (True, False, True),
+    "bubble": (True, False, True),
     "decisions": (True, False, True),
     "history": (True, False, True),
     "about": (True, False, True),

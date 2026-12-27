@@ -53,6 +53,17 @@ from recallkeeper_mcp.entities import (
     require_entities,
     update_entity as _update_entity,
 )
+from recallkeeper_mcp.audit import differing_types
+from recallkeeper_mcp.bubbles import (
+    DEFAULT_BUDGET,
+    PRIORITY_TAGS,
+    BubbleItem,
+    BubbleV1,
+    clamp_budget,
+    empty_bubble,
+    item_from_row,
+    pack_bubble,
+)
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp import dblock, dbguard
 from recallkeeper_mcp.migrations import SchemaVersionError, apply_migrations, schema_status
@@ -63,12 +74,14 @@ from recallkeeper_mcp.scopes import (
     WriteScope,
     call_scope,
     current_call_scope,
+    parse_project,
     row_get,
     visibility_now,
 )
 from recallkeeper_mcp.visibility import (
     FLEET_CLIENT_ID,
     VisibilityScope,
+    _projects_of,
     report_scope_for,
     scope_for,
 )
@@ -78,6 +91,12 @@ log = logging.getLogger(__name__)
 _WHITESPACE = re.compile(r"\s+")
 # recall's LIKE fallback matches at most this many characters of the query.
 TEXT_MATCH_CHARS = 200
+
+# The bubble selector's bounded candidate pools. Every pool is fetched with
+# one bounded query; a pool that comes back full marks the bubble partial.
+_BUBBLE_CORE_LIMIT = 64
+_BUBBLE_TAG_LIMIT = 24
+_BUBBLE_POOL = 48
 
 # FTS5's bm25 (sqlite ext/fts5/fts5_aux.c): k1, b, and the floor of a phrase's idf.
 _BM25_K1 = 1.2
@@ -647,7 +666,12 @@ class MemoryStore:
 
     def _stats_cache(self) -> dict[Any, Any]:
         """A cache for per-query statistics that is emptied whenever the data may have changed
-        (a commit on another connection, or any write unit on this one). Caller holds the lock."""
+        (a commit on another connection, or any write unit on this one). Caller holds the lock.
+        Inside a transaction (a write unit, or a read snapshot such as bubble's) the cache is
+        ephemeral: a fresh dict each call, so statistics read under an old snapshot can never
+        be stored under a newer data version."""
+        if self._conn.in_transaction:
+            return {}
         version = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
         key = (version, self._write_gen, self._tx_depth > 0)
         if key != self._stat_cache_key or self._tx_depth > 0:
@@ -2163,6 +2187,287 @@ class MemoryStore:
             self._unavailable("brief", exc)
             return unavailable_brief(topic)
 
+    def bubble(
+        self,
+        *,
+        project: str,
+        topic: str,
+        budget: int = DEFAULT_BUDGET,
+        viewer: str | None,
+        client_id: str,
+        denied: frozenset[str] = frozenset(),
+    ) -> BubbleV1:
+        """A managed, budgeted bundle of project memory for resuming work.
+
+        The core is the caller's current owner rules and decisions for the
+        project (project rows, plus shared owner rules and decisions that
+        apply everywhere), selected independently of recency. The details
+        are normal project rows: rows tagged goal, blocker, failed-attempt
+        or next-step first, then the rows the topic ranks highest with the
+        same keyword and semantic machinery as recall, with a LIKE fallback
+        when neither matches. Only normal-sensitivity project rows and
+        normal shared owner rules and decisions are ever candidates;
+        private and session rows and shared notes are not, for any viewer.
+        Eligibility (state, visibility, scope, expiry) is decided in SQL
+        before any ranking or counting, so a row the caller may not use
+        cannot change the order, the statistics or the coverage of the
+        answer. The result is read-only and deterministic for a fixed
+        database. A caller denied brief gets unavailable; one denied
+        decisions gets no core and one denied recall gets no details.
+        Items are never cut in half: what does not fit makes the status
+        partial and the follow-up name a focused lookup.
+        """
+        validated = parse_project(project)
+        if validated is None:
+            raise ScopeError("bubble needs a project.")
+        topic = "" if topic is None else str(topic)
+        size = clamp_budget(budget)
+        if "brief" in denied or {"recall", "decisions"} <= set(denied):
+            return empty_bubble("unavailable")
+        # Embedded before taking the store lock, as recall does.
+        qvec = self._embed_foreground(topic) if topic.strip() and "recall" not in denied else None
+        try:
+            with self._write_lock:
+                # One read snapshot for the whole compilation, so a row
+                # changed by another connection mid-bubble is seen whole
+                # or not at all. A caller already in a transaction gives
+                # the snapshot; nothing here writes either way.
+                snapshot = self._tx_depth == 0 and not self._conn.in_transaction
+                if snapshot:
+                    self._conn.execute("BEGIN")
+                try:
+                    with call_scope(validated, None):
+                        return self._bubble_locked(
+                            validated, topic.strip(), size, qvec, viewer, client_id, denied
+                        )
+                finally:
+                    if snapshot:
+                        self._conn.rollback()
+        except ValueError:
+            raise  # a bad argument or a project the token may not use
+        except Exception as exc:  # noqa: BLE001 - any read failure is "unavailable"
+            self._unavailable("bubble", exc)
+            return empty_bubble("unavailable")
+
+    def _bubble_locked(
+        self,
+        project: str,
+        topic: str,
+        budget: int,
+        qvec: Any,
+        viewer: str | None,
+        client_id: str,
+        denied: frozenset[str],
+    ) -> BubbleV1:
+        projects = _projects_of(client_id)
+        if projects is not None and project not in projects:
+            allowed = ", ".join(sorted(projects)) or "none"
+            raise ValueError(
+                f"Token client {client_id!r} may not use project {project!r}; "
+                f"allowed projects: {allowed}."
+            )
+        visible_sql, visible_params = self._visible_clause(viewer, client_id)
+        active = self._active_filter(False)
+        # Bubble's expiry clock is exact, to the second: a row is never
+        # delivered after its expires_at. The per-query statistics caches
+        # are ephemeral inside the read snapshot, so this ever-changing
+        # parameter cannot grow or poison them.
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        # The candidate gate, in SQL: fresh visibility and state (from the
+        # two calls above), normal sensitivity, current expiry, and only a
+        # project row of this project or a shared owner rule or decision.
+        eligible_sql = (
+            " AND m.sensitivity = 'normal'"
+            " AND ((m.scope = 'shared' AND m.provenance = 'owner_words'"
+            " AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0)"
+            " OR (m.scope = 'project' AND m.scope_key = ?))"
+            " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+        )
+        base_where = f"{active}{visible_sql}{eligible_sql}"
+        base_params: list[Any] = [*visible_params, project, now]
+        governed = "m.provenance = 'owner_words' AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0"
+        order = (
+            " ORDER BY CASE WHEN m.kind = 'rule' THEN 0 ELSE 1 END,"
+            " m.created_at ASC, m.rowid ASC LIMIT ?"
+        )
+        incomplete = False
+
+        # Core, project rows before shared ones, each independent of
+        # recency. A shared row only joins when it applies to this project
+        # (see bubbles.shared_rule_applies); the two bounded queries are
+        # deduplicated against each other, project first.
+        core: list[tuple[str, BubbleItem, str | None]] = []
+        limited_by_denial = False
+        if "decisions" in denied:
+            limited_by_denial = True
+        else:
+            project_rows = self._conn.execute(
+                f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
+                " AND m.scope = 'project'" + order,
+                (*base_params, _BUBBLE_CORE_LIMIT + 1),
+            ).fetchall()
+            # The one authoritative shared relevance expression, applied
+            # before the pool cut so an irrelevant shared row can neither
+            # mark the bubble partial nor crowd a relevant one out: a
+            # general unscoped rule, an exact project or topic subject,
+            # or an exact global/project tag (via json_each).
+            relevance = (
+                " AND ((m.kind = 'rule' AND COALESCE(TRIM(m.subject), '') = '')"
+                " OR LOWER(TRIM(m.subject)) = ? OR LOWER(TRIM(m.subject)) = ?"
+                " OR EXISTS (SELECT 1 FROM json_each(m.tags) je"
+                " WHERE LOWER(CAST(je.value AS TEXT)) IN (?, 'global')))"
+            )
+            relevance_params: list[Any] = [project, " ".join(topic.lower().split()), project]
+            shared_rows = self._conn.execute(
+                f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
+                " AND m.scope = 'shared'" + relevance + order,
+                (*base_params, *relevance_params, _BUBBLE_CORE_LIMIT + 1),
+            ).fetchall()
+            incomplete = len(project_rows) > _BUBBLE_CORE_LIMIT or len(shared_rows) > _BUBBLE_CORE_LIMIT
+            seen: set[str] = set()
+            for row in project_rows[:_BUBBLE_CORE_LIMIT]:
+                core.append((row["id"], item_from_row(row), row["subject"]))
+                seen.add(normalize_content(row["content"]))
+            for row in shared_rows[:_BUBBLE_CORE_LIMIT]:
+                item = item_from_row(row)
+                if normalize_content(item["text"]) in seen:
+                    continue
+                seen.add(normalize_content(item["text"]))
+                core.append((row["id"], item, row["subject"]))
+
+        seen_ids = {mid for mid, _item, _s in core}
+        seen_content = {normalize_content(item["text"]) for _mid, item, _s in core}
+        details: list[tuple[str, BubbleItem, str | None]] = []
+        sentinel: tuple[str, BubbleItem, str | None] | None = None
+        if "recall" in denied:
+            limited_by_denial = True
+        else:
+            project_where = f"{base_where} AND m.scope = 'project'"
+            if "decisions" in denied:
+                project_where += f" AND NOT ({governed})"
+            tag_rows, tag_full = self._bubble_tagged(project_where, base_params)
+            ranked: list[tuple[str, BubbleItem, str | None]] = []
+            if topic:
+                # The one ranking path: recall's own, with the detail
+                # eligibility predicate applied with visibility before
+                # any ranking or statistic. Denied decisions are kept
+                # out of the predicate, so they cannot move the ranking.
+                detail_sql = (
+                    " AND m.scope = 'project' AND m.scope_key = ? AND m.sensitivity = 'normal'"
+                    " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+                )
+                detail_params: list[Any] = [project, now]
+                if "decisions" in denied:
+                    detail_sql += (
+                        " AND NOT (m.provenance = 'owner_words'"
+                        " AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0)"
+                    )
+                # One sentinel row past the pool: a full pool alone does
+                # not prove truncation, the sentinel does.
+                hits = self._recall_locked(
+                    topic, _BUBBLE_POOL + 1, None, None, None, False, None, viewer,
+                    client_id, qvec, self.recall_floor, False,
+                    eligibility_sql=detail_sql, eligibility_params=detail_params,
+                )
+                # The sentinel is truncated from the packable details,
+                # but kept for the conflict check below: it is evidence
+                # that was omitted, so a row it disagrees with is still
+                # unresolved.
+                incomplete = incomplete or len(hits) > _BUBBLE_POOL
+                ranked = [(h["id"], item_from_row(h), h.get("subject")) for h in hits[:_BUBBLE_POOL]]
+                if len(hits) > _BUBBLE_POOL:
+                    extra = hits[_BUBBLE_POOL]
+                    sentinel = (extra["id"], item_from_row(extra), extra.get("subject"))
+            for mid, item, subject in [*tag_rows, *ranked]:
+                if mid in seen_ids or normalize_content(item["text"]) in seen_content:
+                    continue
+                seen_ids.add(mid)
+                seen_content.add(normalize_content(item["text"]))
+                details.append((mid, item, subject))
+            incomplete = incomplete or tag_full
+
+        candidates = [*core, *details]
+        conflict_candidates = candidates
+        if sentinel is not None and sentinel[0] not in seen_ids:
+            conflict_candidates = [*candidates, sentinel]
+        unresolved = self._bubble_unresolved(conflict_candidates, denied)
+        return pack_bubble(
+            [(mid, item) for mid, item, _s in core],
+            [(mid, item) for mid, item, _s in details],
+            budget,
+            incomplete=incomplete,
+            has_candidates=bool(candidates),
+            unresolved_ids=unresolved,
+            project=project,
+            topic=topic,
+            denied=denied,
+            limited_by_denial=limited_by_denial,
+        )
+
+    def _bubble_tagged(
+        self, where: str, params: list[Any]
+    ) -> tuple[list[tuple[str, BubbleItem, str | None]], bool]:
+        """Project rows carrying a resumption tag, most urgent tag first."""
+        likes = " OR ".join("m.tags LIKE ? ESCAPE '\\'" for _tag in PRIORITY_TAGS)
+        tag_params = [f'%"{_escape_like(tag)}"%' for tag in PRIORITY_TAGS]
+        order = "CASE " + " ".join(
+            f"WHEN m.tags LIKE ? ESCAPE '\\' THEN {i}" for i, _tag in enumerate(PRIORITY_TAGS)
+        ) + f" ELSE {len(PRIORITY_TAGS)} END"
+        rows = self._conn.execute(
+            f"SELECT m.* FROM memories m WHERE {where} AND ({likes})"
+            f" ORDER BY {order}, m.created_at DESC, m.rowid ASC LIMIT ?",
+            (*params, *tag_params, *tag_params, _BUBBLE_TAG_LIMIT + 1),
+        ).fetchall()
+        return [(r["id"], item_from_row(r), r["subject"]) for r in rows[:_BUBBLE_TAG_LIMIT]], len(rows) > _BUBBLE_TAG_LIMIT
+
+    def _bubble_unresolved(
+        self, candidates: list[tuple[str, BubbleItem, str | None]], denied: frozenset[str]
+    ) -> set[str]:
+        """The candidate rows that eligible evidence leaves unresolved.
+
+        Computed over every candidate, not only the rows that fit, so a
+        row stays marked when the row it disagrees with was left out.
+        Two sources, both restricted to the candidate set: a pending
+        conflict flag whose named rows are all candidates (a flag that
+        names a row outside the gate changes nothing; skipped entirely
+        when review_cards is denied), and two candidate rows on one
+        subject whose values differ in the audit's sense
+        (`differing_types`). Pending flags are built from shared rows
+        only, so the second source is what catches a disagreement
+        between project rows.
+        """
+        unresolved: set[str] = set()
+        candidate_ids = {mid for mid, _item, _s in candidates}
+        if len(candidates) >= 2 and "review_cards" not in denied:
+            clauses = " OR ".join("memory_ids LIKE ?" for _mid in candidates)
+            rows = self._conn.execute(
+                "SELECT memory_ids, detail FROM pending_review"
+                f" WHERE status = 'pending' AND flag_type = 'conflict' AND ({clauses})",
+                tuple(f"%{mid}%" for mid in sorted(candidate_ids)),
+            ).fetchall()
+            for row in rows:
+                try:
+                    named = list(json.loads(row["memory_ids"]))
+                    detail = json.loads(row["detail"] or "{}")
+                except ValueError:
+                    continue
+                extra = detail.get("newest_id") if isinstance(detail, dict) else None
+                if isinstance(extra, str):
+                    named.append(extra)
+                named_set = {mid for mid in named if isinstance(mid, str)}
+                if len(named_set) >= 2 and named_set <= candidate_ids:
+                    unresolved |= named_set
+        by_subject: dict[str, list[tuple[str, BubbleItem]]] = {}
+        for mid, item, subject in candidates:
+            if subject:
+                by_subject.setdefault(str(subject).strip().lower(), []).append((mid, item))
+        for group in by_subject.values():
+            for i, (mid_a, item_a) in enumerate(group):
+                for mid_b, item_b in group[i + 1:]:
+                    if differing_types(item_a["text"], item_b["text"]):
+                        unresolved.update((mid_a, mid_b))
+        return unresolved
+
     def _unavailable(self, tool: str, exc: Exception) -> dict[str, Any]:
         """Log a failed ask or brief read and return ask's "unavailable" result.
 
@@ -2520,12 +2825,18 @@ class MemoryStore:
         qvec: Any,
         floor: RecallFloor,
         include_hidden: bool = False,
+        *,
+        eligibility_sql: str = "",
+        eligibility_params: Sequence[Any] = (),
     ) -> list[dict[str, Any]]:
         pool = max(50, 3 * limit)
         visible_sql, visible_params = self._visible_clause(viewer, client_id)
-        active = self._active_filter(include_superseded, include_hidden) + visible_sql
+        active = (
+            self._active_filter(include_superseded, include_hidden) + visible_sql + eligibility_sql
+        )
+        active_params = [*visible_params, *eligibility_params]
         extra_sql, extra_params = self._apply_filters(kind, tags, subject, entity)
-        vis_params = [*visible_params, *extra_params]
+        vis_params = [*active_params, *extra_params]
 
         if not query.strip():
             rows = self._conn.execute(
@@ -2541,11 +2852,12 @@ class MemoryStore:
 
         fts_ranks: dict[str, float] = {}
         phrases = self._fts_phrases(query)
-        if phrases and visible_sql:
-            # A viewer who may not see every row: bm25 with statistics over the rows it may
-            # see, so hidden rows change nothing (see _keyword_ranked).
+        if phrases and (visible_sql or eligibility_sql):
+            # Recall's BM25 population includes visible history. A bubble
+            # instead ranks over just its eligible, current project rows.
             ranked = self._keyword_ranked(
-                phrases, f"{active}{extra_sql}", vis_params, visible_sql, visible_params, pool
+                phrases, f"{active}{extra_sql}", vis_params,
+                f" AND ({active})" if eligibility_sql else visible_sql, active_params, pool,
             )
         elif phrases:
             ranked = [
@@ -2582,7 +2894,7 @@ class MemoryStore:
         cos_of: dict[str, float] = {}
         if index is not None:
             scores = index.scores(qvec)
-            population = self._population_positions(index, active, visible_params)
+            population = self._population_positions(index, active, active_params)
             stats = z_stats(scores[population], floor.min_rows)
             if extra_sql:
                 hits = self._filtered_candidates(
@@ -2618,7 +2930,7 @@ class MemoryStore:
                     pos = index.position(mid)
                     if pos is not None:
                         cos_of[mid] = float(scores[pos])
-            real_keyword = self._real_keyword_ids(query, list(fts_ranks), active, visible_params)
+            real_keyword = self._real_keyword_ids(query, list(fts_ranks), active, active_params)
             scored = [mid for mid in merged if mid in cos_of]
             cos_arr = np.array([cos_of[mid] for mid in scored], dtype=np.float64)
             z_arr = None if stats is None else (cos_arr - stats[0]) / stats[1]
