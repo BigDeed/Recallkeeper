@@ -193,18 +193,24 @@ def _upkeep_failed(res: dict) -> bool:
     return any(isinstance(v, dict) and "error" in v for v in res.values())
 
 
-def cmd_upkeep(_args: argparse.Namespace) -> int:
+def cmd_upkeep(args: argparse.Namespace) -> int:
     """Run the nightly upkeep now (summaries and other automatic changes, with receipts)."""
     from recallkeeper_mcp.upkeep import run_upkeep
 
+    preview = bool(getattr(args, "preview", False))
     settings = load_settings()
     _install_token_policies(settings)
+    emb = (
+        EmbeddingService(model_name="unused", enabled=False)
+        if preview
+        else EmbeddingService.create()
+    )
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, emb, recall_min_cosine=settings.recall_min_cosine,
         migrate=False,
     )
     try:
-        res = run_upkeep(store)
+        res = run_upkeep(store, dry_run=preview)
     finally:
         store.close()
     print(json.dumps(res))
@@ -709,6 +715,10 @@ def main() -> None:
 
     upk = sub.add_parser(
         "upkeep", help="Run the nightly upkeep now: summaries and other automatic changes, with receipts"
+    )
+    upk.add_argument(
+        "--preview", "--dry-run", dest="preview", action="store_true",
+        help="Report what every upkeep job would change without writing",
     )
     upk.set_defaults(func=cmd_upkeep)
 

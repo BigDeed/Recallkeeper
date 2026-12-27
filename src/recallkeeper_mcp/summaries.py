@@ -57,7 +57,7 @@ from datetime import date, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from recallkeeper_mcp.about import snippet
-from recallkeeper_mcp.scopes import shared_only_sql
+from recallkeeper_mcp.scopes import WriteScope, shared_only_sql
 from recallkeeper_mcp.site_profile import OWNER_ENTITY
 
 if TYPE_CHECKING:
@@ -76,6 +76,7 @@ SUMMARY_BOT = "system"
 # when a bot linked notes to it on purpose (R3-d1).
 SUMMARY_LINK_SOURCE = "system"
 GLOBAL_SCOPE = "__global__"
+_PROTECTED_PROJECT_TAGS = frozenset({"goal", "blocker", "failed-attempt", "rejected-path"})
 
 SUMMARY_ROW_SQL = "(m.source_bot = 'system' AND m.tags LIKE '%\"summary\"%')"
 
@@ -223,6 +224,38 @@ def _candidates(store: MemoryStore) -> list[dict[str, Any]]:
     return out
 
 
+def _project_candidates(store: MemoryStore) -> dict[str, list[dict[str, Any]]]:
+    """Eligible normal, non-expiring project facts/notes grouped strictly by project key."""
+    conn = store._conn
+    rows = conn.execute(
+        f"""
+        SELECT m.* FROM memories m
+        WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.sensitivity = 'normal'
+          AND m.scope = 'project' AND m.scope_key IS NOT NULL AND m.expires_at IS NULL
+          AND ((m.note = 0 AND m.kind = 'fact')
+               OR (m.note = 1 AND COALESCE(m.requested_kind, 'note') IN ('fact', 'note')))
+          AND NOT {SUMMARY_ROW_SQL}
+          AND (m.hidden_by IS NULL OR m.hidden_by IN (
+               SELECT s.id FROM memories s WHERE s.forgotten_at IS NULL AND s.superseded_by IS NULL))
+        """
+    ).fetchall()
+    ents: dict[str, list[str]] = defaultdict(list)
+    for mid, eid in conn.execute("SELECT memory_id, entity_id FROM memory_entities ORDER BY entity_id"):
+        ents[mid].append(eid)
+    by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        tags = json.loads(r["tags"]) if r["tags"] else []
+        low_tags = {str(t).strip().lower() for t in tags}
+        if low_tags & _PROTECTED_PROJECT_TAGS or any(t.startswith("applies-to-") for t in low_tags):
+            continue
+        d = dict(r)
+        d["kind"] = "note" if r["note"] else r["kind"]
+        d["entities"] = ents.get(r["id"], [])
+        d["tags"] = tags
+        by_project[str(r["scope_key"])].append(d)
+    return by_project
+
+
 def _flagged_ids(store: MemoryStore) -> set[str]:
     """Memories named by a pending review flag whose memories are all normal."""
     from recallkeeper_mcp.audit import flag_memory_ids
@@ -291,7 +324,9 @@ def _save_state(conn: Any, scope: str, signature: str, now: str, summary_id: str
     )
 
 
-def run_summaries(store: MemoryStore, today: date, now: str | None = None) -> dict[str, int]:
+def run_summaries(
+    store: MemoryStore, today: date, now: str | None = None, *, dry_run: bool = False
+) -> dict[str, Any]:
     """Fold old series members into summaries. Idempotent and safe to interrupt: each group is
     one write transaction, and the global watermark is written last. Counts only."""
     from recallkeeper_mcp.ask import common_entities, group_series, person_entities
@@ -304,13 +339,14 @@ def run_summaries(store: MemoryStore, today: date, now: str | None = None) -> di
     }
     conn = store._conn
     with store._write_lock:
-        # Before the quiet-night test: a summary made bad by any path is repaired every night.
-        counts["unfolded"] += repair(store, now)
-        sig = global_signature(conn)
-        st = _state(conn, GLOBAL_SCOPE)
-        if st is not None and st["signature"] == sig:
-            counts["quiet"] = 1
-            return counts
+        if not dry_run:
+            # Before the quiet-night test: a summary made bad by any path is repaired every night.
+            counts["unfolded"] += repair(store, now)
+            sig = global_signature(conn)
+            st = _state(conn, GLOBAL_SCOPE)
+            if st is not None and st["signature"] == sig:
+                counts["quiet"] = 1
+                return counts
         rows = _candidates(store)
         by_id = {r["id"]: r for r in rows}
         common = common_entities(store, None, "fleet")
@@ -332,7 +368,74 @@ def run_summaries(store: MemoryStore, today: date, now: str | None = None) -> di
                     continue
                 assigned.update(r["id"] for r in group)
                 counts["groups"] += 1
-                _consider(store, entity, names.get(entity, entity), group, by_id, flagged, used, cutoff, now, counts)
+                _consider(
+                    store, entity, names.get(entity, entity), group, by_id, flagged, used,
+                    cutoff, now, counts, dry_run=dry_run,
+                )
+        # Fold normal, non-expiring project series strictly within each project boundary.
+        proj_map = _project_candidates(store)
+        for proj in sorted(proj_map):
+            prows = proj_map[proj]
+            p_by_id = {r["id"]: r for r in prows}
+            p_assigned: set[str] = set()
+            p_scope = WriteScope("project", proj)
+            p_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for r in prows:
+                for e in set(r["entities"]) - common - {OWNER_ENTITY}:
+                    p_buckets[e].append(r)
+            for entity in sorted(p_buckets):
+                members = [r for r in p_buckets[entity] if r["id"] not in p_assigned]
+                members.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+                for group in group_series(members, common, persons):
+                    if len(group) < 2:
+                        continue
+                    p_assigned.update(r["id"] for r in group)
+                    counts["groups"] += 1
+                    _consider(
+                        store, entity, names.get(entity, entity), group, p_by_id, flagged, used,
+                        cutoff, now, counts, dry_run=dry_run, project=proj,
+                        scope_prefix=f"project:{proj}:series:{entity}",
+                        write_scope=p_scope, link_entity=entity,
+                    )
+            s_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for r in prows:
+                if r["id"] in p_assigned:
+                    continue
+                subj_norm = str(r.get("subject") or "").strip().lower()
+                if subj_norm:
+                    s_buckets[subj_norm].append(r)
+            for subj_norm in sorted(s_buckets):
+                synth = f"__subj__:{proj}:{subj_norm}"
+                members = sorted(
+                    ({**r, "entities": [*(r["entities"]), synth]} for r in s_buckets[subj_norm]),
+                    key=lambda r: (r["created_at"], r["id"]),
+                    reverse=True,
+                )
+                subj_hash = hashlib.sha256(subj_norm.encode()).hexdigest()[:12]
+                for group in group_series(members, common, persons):
+                    if len(group) < 2:
+                        continue
+                    orig_group = [p_by_id[r["id"]] for r in group]
+                    p_assigned.update(r["id"] for r in orig_group)
+                    counts["groups"] += 1
+                    newest_subj = str(
+                        max(orig_group, key=lambda r: (r["created_at"], r["id"])).get("subject") or subj_norm
+                    ).strip()
+                    _consider(
+                        store, synth, f"{proj} ({newest_subj})", orig_group, p_by_id, flagged, used,
+                        cutoff, now, counts, dry_run=dry_run, project=proj,
+                        scope_prefix=f"project:{proj}:subject:{subj_hash}",
+                        write_scope=p_scope, link_entity=None,
+                        summary_subject=newest_subj, subject_key=subj_norm,
+                    )
+        if dry_run:
+            return {
+                "dry_run": True,
+                "groups": counts["groups"],
+                "would_build": counts["built"],
+                "would_rebuild": counts["rebuilt"],
+                "would_fold": counts["folded"],
+            }
         with store._write_transaction():
             _save_state(conn, GLOBAL_SCOPE, global_signature(conn), now, None)
     return counts
@@ -349,28 +452,51 @@ def _consider(
     cutoff: date,
     now: str,
     counts: dict[str, int],
+    *,
+    dry_run: bool = False,
+    project: str | None = None,
+    scope_prefix: str | None = None,
+    write_scope: WriteScope | None = None,
+    link_entity: str | None = None,
+    summary_subject: str | None = None,
+    subject_key: str | None = None,
 ) -> None:
     conn = store._conn
+    if write_scope is None:
+        write_scope = WriteScope("shared")
+    if link_entity is None and project is None:
+        link_entity = entity
+    prefix = scope_prefix or f"series:{entity}"
     group = sorted(group, key=lambda r: (r["created_at"], r["id"]))
     newest = group[-1]
     ids = [r["id"] for r in group]
     summaries = {r["hidden_by"] for r in group if r["hidden_by"]}
     if len(summaries) == 1 and newest["hidden_by"]:
+        if dry_run:
+            return
         # The newest live member is hidden: its successor was forgotten or made private, so
         # the latest real value is under the summary. Take the summary apart. When no newer row
         # of the entity was retired but one is live and not normal, it was made private: the
         # receipt names it, so it is hidden wherever that row is (hard rule 1).
+        scope_sql = " AND m.scope = 'shared'" if project is None else " AND m.scope = 'project' AND m.scope_key = ?"
+        scope_params: tuple[Any, ...] = () if project is None else (project,)
+        if link_entity is not None:
+            match_from = "FROM memories m JOIN memory_entities me ON me.memory_id = m.id"
+            match_where = "me.entity_id = ?"
+            match_key = link_entity
+        else:
+            match_from = "FROM memories m"
+            match_where = "LOWER(TRIM(COALESCE(m.subject, ''))) = ?"
+            match_key = subject_key or ""
         retired = conn.execute(
-            "SELECT 1 FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
-            "WHERE me.entity_id = ? AND m.created_at > ? "
+            f"SELECT 1 {match_from} WHERE {match_where}{scope_sql} AND m.created_at > ? "
             "AND (m.forgotten_at IS NOT NULL OR m.superseded_by IS NOT NULL) LIMIT 1",
-            (entity, newest["created_at"]),
+            (match_key, *scope_params, newest["created_at"]),
         ).fetchone()
         private = [] if retired else [r[0] for r in conn.execute(
-            "SELECT m.id FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
-            "WHERE me.entity_id = ? AND m.created_at > ? AND m.forgotten_at IS NULL "
-            "AND m.superseded_by IS NULL AND m.sensitivity != 'normal' ORDER BY m.id",
-            (entity, newest["created_at"]),
+            f"SELECT m.id {match_from} WHERE {match_where}{scope_sql} AND m.created_at > ? "
+            "AND m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.sensitivity != 'normal' ORDER BY m.id",
+            (match_key, *scope_params, newest["created_at"]),
         )]
         with store._write_transaction():
             unfold(store, newest["hidden_by"], reason="newest_private" if private else "newest_gone",
@@ -388,15 +514,15 @@ def _consider(
             counts["left_alone"] += 1
             return
         row = conn.execute("SELECT scope FROM summary_state WHERE summary_id = ?", (old_summary,)).fetchone()
-        scope = row[0] if row else f"series:{entity}:{group[0]['id']}"
+        scope = row[0] if row else f"{prefix}:{group[0]['id']}"
     else:
-        scope = f"series:{entity}:{group[0]['id']}"
+        scope = f"{prefix}:{group[0]['id']}"
     state = _state(conn, scope)
     if state is not None and state["disabled"]:
         counts["disabled"] += 1
         return
     signature = _member_signature(ids)
-    if state is not None and state["signature"] == signature:
+    if not dry_run and state is not None and state["signature"] == signature:
         counts["unchanged"] += 1
         return
     # A contiguous oldest run: stop at the oldest row that must stay visible (too young, an open
@@ -413,8 +539,13 @@ def _consider(
             blocked = True
     if len(eligible) < FOLD_MIN_OLD or {r["id"] for r in eligible} == folded_now:
         counts["too_few" if len(eligible) < FOLD_MIN_OLD else "unchanged"] += 1
-        with store._write_transaction():
-            _save_state(conn, scope, signature, now, None)
+        if not dry_run:
+            with store._write_transaction():
+                _save_state(conn, scope, signature, now, None)
+        return
+    if dry_run:
+        counts["rebuilt" if old_summary else "built"] += 1
+        counts["folded"] += len(eligible) - len(folded_now)
         return
     text = summary_text(entity_name, eligible)
     vector = store._embed_foreground(text)  # before BEGIN IMMEDIATE
@@ -425,11 +556,14 @@ def _consider(
             # summary is never a recent note in brief; the receipt keeps the fold time. The
             # source_ref names no memory id.
             out = store.remember_detailed(
-                text, "note", SUMMARY_BOT, tags=[SUMMARY_TAG], entities=[entity],
+                text, "note", SUMMARY_BOT, tags=[SUMMARY_TAG],
+                entities=[link_entity] if link_entity is not None else None,
+                subject=summary_subject,
                 provenance="bot_inferred", source_ref=f"summary:{hashlib.sha256(scope.encode()).hexdigest()[:16]}",
                 created_at=newest_folded["created_at"],
                 event_date=_day(newest_folded).isoformat(), client_id="fleet", vector=vector,
                 written_by="system", entity_link_source=SUMMARY_LINK_SOURCE,
+                write_scope=write_scope,
             )
             if out["duplicate"] or out["sensitivity"] != "normal":
                 raise _Abort("the summary would not be a new normal memory")
