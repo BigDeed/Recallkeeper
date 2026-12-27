@@ -5,6 +5,44 @@ sees differently.
 
 ## Unreleased
 
+### Per-token toolsets, macOS portability, launchd installer, and CI matrix
+
+**What and why.**
+- **Per-token toolsets (`client_policy.py`, `policy_enforcement.py`, `server.py`,
+  `token_admin.py`, `cli.py`):** Token policies now accept an optional `toolsets` list
+  (and `recallkeeper token-issue --toolset GROUP`). On a shared server running
+  `RECALLKEEPER_TOOLSETS=all`, worker tokens only receive their narrowed tool schemas in
+  `tools/list`, narrowed `instructions` during `initialize`, and cannot call tools outside
+  their groups (nor see `review_cards` pointers from `brief`/`bubble`). A token can only
+  narrow what the server registers, never expand it.
+- **macOS ops portability (`scripts/backup.sh`, `scripts/fix-perms.sh`,
+  `scripts/ops_env.py`):** Added portable Python fallbacks for `flock` and `mountpoint`,
+  BSD `stat -f` fallbacks, POSIX `find -perm` syntax, and XDG defaults for Linux systemd
+  rendering so the full test suite passes unmodified on macOS.
+- **macOS launchd support (`scripts/install-launchd.sh`, `scripts/launchd/`):** Added
+  launchd user agent templates and an XML-escaping renderer/installer handling spaced paths.
+- **CI modernization (`.github/workflows/ci.yml`):** Upgraded to Node 24 actions
+  (`actions/checkout@v6`, `astral-sh/setup-uv@v7`) and added `macos-latest` (`py3.12`)
+  alongside Ubuntu Python 3.11 and 3.12.
+
+**Files.** `src/recallkeeper_mcp/client_policy.py`,
+`src/recallkeeper_mcp/policy_enforcement.py`, `src/recallkeeper_mcp/server.py`,
+`src/recallkeeper_mcp/token_admin.py`, `src/recallkeeper_mcp/cli.py`,
+`scripts/backup.sh`, `scripts/fix-perms.sh`, `scripts/ops_env.py`,
+`scripts/install-launchd.sh`, `scripts/launchd/*.plist`, `.github/workflows/ci.yml`,
+`tests/test_token_toolsets.py`, `tests/test_launchd.py`, `tests/test_backup_script.py`,
+`README.md`, `CHANGELOG.md`.
+
+**Tests and risks.** Added unit and real HTTP ASGI `/mcp` tests proving per-token
+`initialize` and `tools/list` filtering, `token-issue --toolset` validation, non-escalation
+on `core`-only servers, launchd plist rendering with spaced/escaped paths, and a
+cross-platform backup lock contention test. Full test suite passes locally on macOS without
+ignores.
+
+**Bot-visible behavior.** Unchanged for tokens without `toolsets`. Tokens with `toolsets`
+see fewer tool definitions and matching instructions on connect, reducing context overhead
+on shared servers. No schema migration and no frozen tool contract changes.
+
 ### Memory bubbles Phase 3: write guidance, legacy bridge, stale-step cap, review cards, project brief, LLM eval
 
 **What and why.**

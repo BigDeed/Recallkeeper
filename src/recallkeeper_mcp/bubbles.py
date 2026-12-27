@@ -241,6 +241,8 @@ def _follow_up(
             return f"Run recall{about} in project '{project}' for the evidence that did not fit."
         if card_allowed:
             return f"Run review_cards in project '{project}' to resolve the open conflict."
+        if unresolved and "recall" not in denied and "ask" not in denied:
+            return f"Run ask{about} in project '{project}' to review the unresolved evidence."
         return None
     if card_allowed:
         if "recall" not in denied and "ask" not in denied:

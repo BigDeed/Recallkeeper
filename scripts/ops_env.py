@@ -9,6 +9,7 @@ database name when that is the install on disk. Run as:
 """
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -19,11 +20,14 @@ if str(_SRC) not in sys.path:
 
 from recallkeeper_mcp.config import (  # noqa: E402
     BACKUP_MARKER,
+    DEFAULT_DATA_DIR,
     DEFAULT_HOST,
     DEFAULT_PORT,
     LEGACY_BACKUP_MARKER,
+    LEGACY_DEFAULT_DATA_DIR,
     LEGACY_UNIT_GLOB,
     UNIT_GLOB,
+    _looks_used,
     default_data_dir,
     default_site_env,
     env,
@@ -40,6 +44,17 @@ def emit(name: str, value: object) -> None:
 def data_dir() -> Path:
     chosen = env("DATA_DIR")
     return Path(chosen).expanduser() if chosen else default_data_dir()
+
+
+def systemd_data_dir() -> Path:
+    """Data dir for Linux systemd unit rendering (XDG default, never macOS Application Support)."""
+    chosen = env("DATA_DIR")
+    if chosen:
+        return Path(chosen).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    new = Path(xdg).expanduser() / "recallkeeper-mcp" if xdg else Path(DEFAULT_DATA_DIR).expanduser()
+    old = Path(LEGACY_DEFAULT_DATA_DIR).expanduser()
+    return new if (_looks_used(new) or not _looks_used(old)) else old
 
 
 def site_env() -> Path:
@@ -104,15 +119,14 @@ def install(data: Path) -> None:
 
 def main(argv: list[str]) -> int:
     profile = argv[1] if len(argv) > 1 else ""
-    data = data_dir()
     if profile == "backup":
-        backup(data)
+        backup(data_dir())
     elif profile == "notify":
-        notify(data)
+        notify(data_dir())
     elif profile == "perms":
-        perms(data)
+        perms(data_dir())
     elif profile == "install":
-        install(data)
+        install(systemd_data_dir())
     else:
         print("usage: ops_env.py backup|notify|perms|install", file=sys.stderr)
         return 2

@@ -49,12 +49,23 @@ if [[ ! -d "${DATA_DIR}" || -L "${DATA_DIR}" ]]; then
   exit 1
 fi
 
+# mode_octal <path>: octal permission bits on Linux (GNU stat) and macOS (BSD stat).
+mode_octal() {
+  local m
+  if m="$(stat -c %a -- "$1" 2>/dev/null)"; then
+    printf '%s\n' "${m}"
+  else
+    m="$(stat -f %Mp%Lp -- "$1")"
+    printf '%s\n' "${m#0}"
+  fi
+}
+
 # apply <new-octal> <path>: change one regular file or directory, never a symlink.
 # A numeric chmod keeps a directory's setgid bit (GNU chmod), so for directories only
 # the permission bits are compared.
 apply() {
   local want="$1" p="$2" have cur
-  have="$(stat -c %a -- "${p}")"
+  have="$(mode_octal "${p}")"
   cur=$(( 8#${have} ))
   if [[ -d "${p}" ]]; then
     cur=$(( cur & 8#777 ))
@@ -84,7 +95,7 @@ owner_only() {
   if [[ -L "$1" ]] || [[ ! -f "$1" && ! -d "$1" ]]; then
     return 0
   fi
-  have="$(stat -c %a -- "$1")"
+  have="$(mode_octal "$1")"
   apply "$(printf '%o' $(( 8#${have} & 8#700 )))" "$1"
 }
 
@@ -115,7 +126,7 @@ if [[ -d "${CACHE}" && ! -L "${CACHE}" ]]; then
   set_mode 700 "${CACHE}"
   while IFS= read -r -d '' p; do
     owner_only "${p}"
-  done < <(find "${CACHE}" -mindepth 1 \( -type d -o -type f \) -perm /077 -print0)
+  done < <(find "${CACHE}" -mindepth 1 \( -type d -o -type f \) \( -perm -001 -o -perm -002 -o -perm -004 -o -perm -010 -o -perm -020 -o -perm -040 \) -print0)
 fi
 
 if [[ -f "${SITE_ENV}" && ! -L "${SITE_ENV}" ]]; then

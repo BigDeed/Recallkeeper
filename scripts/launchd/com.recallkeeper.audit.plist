@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.recallkeeper.audit</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@REPO_ROOT@/.venv/bin/recallkeeper</string>
+    <string>audit</string>
+    <string>--trigger</string>
+    <string>timer</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@REPO_ROOT@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RECALLKEEPER_DATA_DIR</key>
+    <string>@DATA_DIR@</string>
+    <key>RECALLKEEPER_TOKEN_FILE</key>
+    <string>@TOKEN_FILE@</string>
+    <key>RECALLKEEPER_SITE_ENV</key>
+    <string>@SITE_ENV@</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key>
+    <integer>1</integer>
+    <key>Hour</key>
+    <integer>6</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>@LOG_DIR@/recallkeeper-audit.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_DIR@/recallkeeper-audit.err.log</string>
+</dict>
+</plist>

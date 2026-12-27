@@ -401,6 +401,7 @@ def cmd_token_issue(args: argparse.Namespace) -> int:
             projects=args.project,
             owner_quotes=args.owner_quotes,
             quotes_replace_rules=args.quotes_replace_rules,
+            toolsets=args.toolset,
         )
     except TokenError as exc:
         print(f"recallkeeper: {exc}", file=sys.stderr)
@@ -818,6 +819,9 @@ def main() -> None:
     issue.add_argument("--project", action="append", default=None, metavar="NAME",
                        help="Limit project memories to this project (repeatable; default any). "
                        "With one, the token works in it unless a call names another.")
+    issue.add_argument("--toolset", action="append", default=None, metavar="GROUP",
+                       help="Limit offered tools to core plus this toolset group (repeatable, "
+                       "or 'all'; default inherits server)")
     issue.set_defaults(func=cmd_token_issue)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")

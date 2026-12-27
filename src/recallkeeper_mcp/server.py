@@ -36,12 +36,14 @@ from recallkeeper_mcp.client_policy import (
 )
 from recallkeeper_mcp.policy_enforcement import (
     begin_tool,
+    effective_tools,
     enforce_allowed_bot,
     enforce_tool_denied,
     resolve_as_bot,
     resolve_project,
     set_local_client,
     strip_owner_words_if_needed,
+    try_current_policy,
 )
 from recallkeeper_mcp.config import Settings, env, load_settings, owner_name
 from recallkeeper_mcp.embeddings import EmbeddingService
@@ -299,9 +301,11 @@ def _register_tools(
 
         return decorate
 
-    # ask and brief point to review_cards (a dispute sentence, the open questions). Without
-    # that tool those parts are left out, exactly as for a token that may not call it.
-    hidden = frozenset({"review_cards"} - registered)
+    # ask, brief and bubble point to review_cards (disputes, open questions). Leaving out
+    # review_cards when the caller cannot see or call it avoids dangling tool pointers, while
+    # keeping core/bubbles able to read owner rules inside brief and bubble without browse.
+    def _effective_denied(policy: Any) -> frozenset[str]:
+        return policy.tools_denied | (frozenset({"review_cards"}) - effective_tools(registered, policy))
 
     # One store call at a time, on a worker thread, so a slow call (embedding, ingest, audit)
     # never blocks the event loop or /health. begin_tool and the policy checks stay on the loop.
@@ -463,7 +467,7 @@ def _register_tools(
                 limit=limit,
                 viewer=viewer,
                 client_id=policy.client_id,
-                denied=policy.tools_denied | hidden,
+                denied=_effective_denied(policy),
             )
         store.note_use(_ask_ids(out))  # memory only (R3-b use counts)
         return out
@@ -487,7 +491,7 @@ def _register_tools(
                 viewer=viewer,
                 client_id=policy.client_id,
                 topic=topic,
-                denied=policy.tools_denied | hidden,
+                denied=_effective_denied(policy),
             )
 
     @tool()
@@ -517,7 +521,7 @@ def _register_tools(
                 budget=budget,
                 viewer=viewer,
                 client_id=policy.client_id,
-                denied=policy.tools_denied | hidden,
+                denied=_effective_denied(policy),
                 since=since,
             )
 
@@ -862,6 +866,30 @@ def _register_tools(
         return data
 
     _drop_schema_titles(mcp)
+
+    orig_list_tools = mcp.list_tools
+
+    async def filtered_list_tools() -> list[Any]:
+        allowed = effective_tools(registered, try_current_policy())
+        return [t for t in await orig_list_tools() if t.name in allowed]
+
+    mcp.list_tools = filtered_list_tools
+    mcp._mcp_server.list_tools()(filtered_list_tools)
+
+    orig_init_opts = mcp._mcp_server.create_initialization_options
+
+    def filtered_init_opts(*args: Any, **kwargs: Any) -> Any:
+        opts = orig_init_opts(*args, **kwargs)
+        policy = try_current_policy()
+        if policy is not None:
+            allowed = effective_tools(registered, policy)
+            if allowed != registered:
+                return opts.model_copy(
+                    update={"instructions": server_instructions(tools=allowed)}
+                )
+        return opts
+
+    mcp._mcp_server.create_initialization_options = filtered_init_opts
     return mcp
 
 

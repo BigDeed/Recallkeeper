@@ -164,7 +164,9 @@ It works the same on a small home server, a VPS, or a spare desktop running Debi
 
 If you prefer your own scheduler (cron, Task Scheduler, launchd, a container platform's job
 runner), set `RECALLKEEPER_BACKGROUND_JOBS=0` and run `recallkeeper audit`,
-`recallkeeper ingest-inbox` and `scripts/backup.sh` on whatever schedule you like.
+`recallkeeper ingest-inbox` and `scripts/backup.sh` on whatever schedule you like. On macOS,
+`./scripts/install-launchd.sh` renders and installs launchd user agents under
+`~/Library/LaunchAgents` (pass `--render-only DIR` to inspect the generated `.plist` files).
 
 The server listens on loopback only. Reaching it from another machine is a separate, deliberate step (see [Exposure](#exposure)); the installer never opens it up.
 
@@ -312,7 +314,7 @@ recallkeeper token-issue cursor-ci --read-only --bot assistant
 Usage:
 
 ```
-recallkeeper token-issue NAME [--bot ID]... [--read-only] [--sensitivity-read medical|id]... [--owner-words] [--owner-quotes [--quotes-replace-rules]] [--project NAME]...
+recallkeeper token-issue NAME [--bot ID]... [--read-only] [--sensitivity-read medical|id]... [--owner-words] [--owner-quotes [--quotes-replace-rules]] [--project NAME]... [--toolset GROUP]...
 ```
 
 `NAME` must match `^[a-z0-9][a-z0-9-]{0,39}$`; `fleet` and `token` are reserved and an existing name is refused. Everything is validated before anything is written, so a bad request leaves the tokens directory untouched; the policy is then installed before the token, so the server never sees a token with no policy. Both files are mode `600` in a mode `700` dir (on Windows the profile ACL governs access). The command prints the paths and a URL hint but never the token itself. `--bot` defaults to `NAME` when `NAME` is a registered bot id. See `src/recallkeeper_mcp/bots.py` for the registered ids.
@@ -344,6 +346,7 @@ Policy fields (unknown keys are rejected):
 | `sensitivity_read` | Extra sensitivity levels visible (`medical`, `id`); default is normal + own writes only |
 | `write` | `false` blocks mutating tools (remember, supersede, forget, entities, ingest, audit, review) |
 | `tools_denied` | Named tools this client may never call |
+| `toolsets` | Toolset groups this token may see and call (for example `["core", "bubbles"]` or `["all"]`). Absent: inherit the server's `RECALLKEEPER_TOOLSETS`. A token can narrow what the server offers, never expand it. `list_tools`, `initialize` instructions, and `brief`/`bubble` review pointers follow the narrowed set |
 | `projects` | Projects whose memories this token may read and write (see [Memory scopes](#memory-scopes)). Absent: any project. With exactly one, the token works in it unless a call names another |
 
 Example `tokens/claude-code.policy.json`:
@@ -464,7 +467,10 @@ The other tools come in opt-in groups, chosen with `RECALLKEEPER_TOOLSETS`:
 `core,review` adds the review cards only. For a stdio client, put it in the `env` block of
 the client's MCP settings; for the HTTP server, in its environment or the site env file. An
 unknown name stops the server with one sentence. A toolset chooses what is offered, not what
-is allowed: a token's policy still applies to every tool. The server instructions and `brief`
+is allowed: a token's policy still applies to every tool. On a shared server running
+`RECALLKEEPER_TOOLSETS=all`, you can also narrow individual tokens with `"toolsets"` in
+`NAME.policy.json` (or `--toolset GROUP` on `recallkeeper token-issue`) so worker agents
+only load the tools they need. The server instructions and `brief`
 leave out what points to a tool that is not offered (for example the open review questions
 without `review`). To stop offering `bubble`, omit `bubbles` and do not use `all`.
 
