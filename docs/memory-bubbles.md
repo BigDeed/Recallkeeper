@@ -283,6 +283,34 @@ others still run.
   with the volatile decision left in the suffix. Native remains experimental and does
   not block the compiler.
 
+## Phase 3 improvements
+
+- **Write-side tag guidance:** When `bubble` is offered, `server_instructions` and
+  `remember`'s docstring tell agents to tag project state with `goal`, `blocker`,
+  `failed-attempt`, `rejected-path`, `next-step`, or `applies-to-<project>`.
+- **Legacy shared-project bridge:** Normal non-governed `scope="shared"` rows whose exact
+  `subject` or exact tag equals the requested project enter `details` behind native
+  `scope="project"` rows. Untagged shared chatter still never enters.
+- **Stale `next-step` cap and write warning:** `prune_stale_next_steps` caps pure
+  `next-step` breadcrumbs at 3 unless flagged `unresolved`, and `remember` warns with the
+  prior row id when a new active `goal` or `next-step` is saved in a project that already
+  has one on the same scope/subject.
+- **Conflict review card prompt:** When `review_cards` is allowed and a pending conflict
+  card matches compiled bubble candidates, `follow_up` prompts the caller to run
+  `review_cards` (and cursor hashes `follow_up`, so resolving the card invalidates `since`).
+- **Project-aware `brief(project=...)`:** Inside a project call scope, `brief` ranks
+  project-relevant owner rules first and includes project-matching priority-tagged notes
+  even older than 14 days, keeping minimal `core` installs effective without the `bubble`
+  tool definition. On the 66-case simulation, `brief(project=...)` rose from `58/66`
+  (`18/22` holdout, 2 critical-rule misses, 55 follow-ups) to `63/66` (`21/22` holdout,
+  0 critical-rule misses, 50 follow-ups), missing only the 3 `overlap` cases that require
+  `applies-to-<project>` compilation.
+- **Opt-in LLM behavioral eval:** [scripts/eval_bubbles_llm.py](../scripts/eval_bubbles_llm.py)
+  tests 16 invented cases (`conditional_rejected_path`, `partial_obedience`,
+  `unresolved_conflict`, `prompt_injection_resistance`) offline via `--provider dry-run`
+  (`16/16`, `violations: {}`) or against any OpenAI-compatible endpoint via
+  `--provider openai` (`EVAL_LLM_API_KEY`). Never runs in CI and prints counts only.
+
 ## Later experiments and deferred work
 
 1. **Implemented in Phase 2 (`since` cursor):** Single 16-hex content cursor covering all

@@ -1957,33 +1957,81 @@ def build_brief(
     review_cards is denied, and `recent` and the topic's `hits` are null when recall is denied
     (recent is what recall returns for an empty query). The keys stay; the text leaves those
     parts out."""
+    from recallkeeper_mcp.bubbles import PRIORITY_TAGS
     from recallkeeper_mcp.cards import review_cards
+    from recallkeeper_mcp.scopes import current_call_scope
 
     conn = store._conn
     visible_sql, visible_params = store._visible_clause(viewer, client_id)
+    active_project = current_call_scope().project
     current = "m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
     governed = "m.kind IN ('rule', 'decision') AND m.note = 0"
     rules: list[dict[str, str]] | None = None
     rule_lines: list[str] | None = None
     if "decisions" not in denied:
-        rules_rows = conn.execute(
-            f"SELECT m.* FROM memories m WHERE {current} AND {governed} "
-            f"AND m.provenance = 'owner_words'{visible_sql} "
-            "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
-            (*visible_params, BRIEF_RULES),
-        ).fetchall()
+        if active_project is None:
+            rules_rows = conn.execute(
+                f"SELECT m.* FROM memories m WHERE {current} AND {governed} "
+                f"AND m.provenance = 'owner_words'{visible_sql} "
+                "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+                (*visible_params, BRIEF_RULES),
+            ).fetchall()
+        else:
+            topic_norm = " ".join((topic or "").lower().split())
+            rules_rows = conn.execute(
+                f"SELECT m.* FROM memories m WHERE {current} AND {governed} "
+                f"AND m.provenance = 'owner_words'{visible_sql} "
+                "ORDER BY CASE "
+                "WHEN m.scope = 'project' AND m.scope_key = ? THEN 0 "
+                "WHEN LOWER(TRIM(m.subject)) IN (?, ?) "
+                "OR EXISTS (SELECT 1 FROM json_each(m.tags) je "
+                "WHERE LOWER(CAST(je.value AS TEXT)) IN (?, 'global')) THEN 1 "
+                "ELSE 2 END, "
+                "CASE WHEN m.kind = 'rule' THEN 0 ELSE 1 END, "
+                "m.created_at DESC, m.id DESC LIMIT ?",
+                (*visible_params, active_project, active_project, topic_norm, active_project, BRIEF_RULES),
+            ).fetchall()
         rules = [_governed_item(r, RULE_CHARS, tz) for r in rules_rows]
         rule_lines = [_text_line(r, RULE_CHARS, tz) for r in rules_rows]
     recent: list[dict[str, str]] | None = None
     recent_lines: list[str] = []
     if "recall" not in denied:
         since = (now.astimezone(timezone.utc) - timedelta(days=RECENT_DAYS)).replace(microsecond=0)
-        recent_rows = conn.execute(
-            f"SELECT m.* FROM memories m WHERE {current} AND NOT ({governed}) "
-            f"AND m.sensitivity = 'normal' AND m.created_at >= ?{visible_sql} "
-            "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
-            (since.isoformat(), *visible_params, BRIEF_RECENT),
-        ).fetchall()
+        if active_project is None:
+            recent_rows = conn.execute(
+                f"SELECT m.* FROM memories m WHERE {current} AND NOT ({governed}) "
+                f"AND m.sensitivity = 'normal' AND m.created_at >= ?{visible_sql} "
+                "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+                (since.isoformat(), *visible_params, BRIEF_RECENT),
+            ).fetchall()
+        else:
+            likes = " OR ".join("m.tags LIKE ? ESCAPE '\\'" for _tag in PRIORITY_TAGS)
+            tag_params = [f'%"{_escape_like(tag)}"%' for tag in PRIORITY_TAGS]
+            tag_order = "CASE " + " ".join(
+                f"WHEN m.tags LIKE ? ESCAPE '\\' THEN {i}" for i, _tag in enumerate(PRIORITY_TAGS)
+            ) + f" ELSE {len(PRIORITY_TAGS)} END"
+            recent_rows = conn.execute(
+                f"SELECT m.* FROM memories m WHERE {current} AND NOT ({governed}) "
+                f"AND m.sensitivity = 'normal'{visible_sql} "
+                "AND ((m.scope = 'project' AND m.scope_key = ?) "
+                "OR (m.scope = 'shared' AND (LOWER(TRIM(m.subject)) = ? "
+                "OR EXISTS (SELECT 1 FROM json_each(m.tags) je "
+                "WHERE LOWER(CAST(je.value AS TEXT)) = ?)))) "
+                f"AND (({likes}) OR m.created_at >= ?) "
+                f"ORDER BY {tag_order}, "
+                "CASE WHEN m.scope = 'project' THEN 0 ELSE 1 END, "
+                "m.created_at DESC, m.id DESC LIMIT ?",
+                (
+                    *visible_params,
+                    active_project,
+                    active_project,
+                    active_project,
+                    *tag_params,
+                    since.isoformat(),
+                    *tag_params,
+                    BRIEF_RECENT,
+                ),
+            ).fetchall()
         recent = [
             {
                 "kind": "note" if r["note"] else r["kind"],
