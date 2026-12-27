@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.recallkeeper.mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@REPO_ROOT@/.venv/bin/recallkeeper</string>
+    <string>serve</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@REPO_ROOT@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RECALLKEEPER_DATA_DIR</key>
+    <string>@DATA_DIR@</string>
+    <key>RECALLKEEPER_TOKEN_FILE</key>
+    <string>@TOKEN_FILE@</string>
+    <key>RECALLKEEPER_HOST</key>
+    <string>@HOST@</string>
+    <key>RECALLKEEPER_PORT</key>
+    <string>@PORT@</string>
+    <key>FASTEMBED_CACHE_PATH</key>
+    <string>@DATA_DIR@/fastembed_cache</string>
+    <key>RECALLKEEPER_SITE_ENV</key>
+    <string>@SITE_ENV@</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>@LOG_DIR@/recallkeeper-mcp.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_DIR@/recallkeeper-mcp.err.log</string>
+</dict>
+</plist>

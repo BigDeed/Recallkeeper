@@ -71,6 +71,7 @@ def issue_token(
     projects: list[str] | None = None,
     owner_quotes: bool = False,
     quotes_replace_rules: bool = False,
+    toolsets: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create NAME and NAME.policy.json under `tokens_dir`.
 
@@ -118,6 +119,16 @@ def issue_token(
             raise TokenError(str(exc)) from None
         if not policy["projects"]:
             raise TokenError("--project needs a project name.")
+    if toolsets is not None:
+        from recallkeeper_mcp.toolsets import ToolsetError, parse_toolsets, toolsets_of
+
+        if not toolsets or any(not t.strip() for t in toolsets):
+            raise TokenError("--toolset needs a toolset name.")
+        try:
+            resolved = parse_toolsets(",".join(toolsets))
+        except ToolsetError as exc:
+            raise TokenError(str(exc)) from None
+        policy["toolsets"] = toolsets_of(resolved)
 
     # Everything above validates without touching the filesystem, so a bad request leaves the
     # tokens directory exactly as it was.

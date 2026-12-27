@@ -49,6 +49,36 @@ def set_local_client(client_id: str | None) -> None:
     _local_client_id = client_id
 
 
+def try_current_policy() -> ClientPolicy | None:
+    """Return the active caller's policy, or None when no authenticated client is bound."""
+    override = _policy_override.get()
+    if override is not None:
+        return override
+    token = get_access_token()
+    if token is not None and token.client_id:
+        try:
+            return get_policy(token.client_id)
+        except RuntimeError:
+            return None
+    if _local_client_id is not None:
+        try:
+            return get_policy(_local_client_id)
+        except RuntimeError:
+            return None
+    return None
+
+
+def effective_tools(registered: frozenset[str], policy: ClientPolicy | None) -> frozenset[str]:
+    """The tools visible and callable for `policy` on a server offering `registered`."""
+    if policy is None:
+        return registered
+    tools = registered
+    allowed = policy.allowed_tools
+    if allowed is not None:
+        tools = tools & allowed
+    return tools - policy.tools_denied
+
+
 def get_current_policy() -> ClientPolicy:
     override = _policy_override.get()
     if override is not None:
@@ -82,7 +112,8 @@ def enforce_write(policy: ClientPolicy, tool_name: str) -> None:
 
 
 def enforce_tool_denied(policy: ClientPolicy, tool_name: str) -> None:
-    if tool_name in policy.tools_denied:
+    allowed = policy.allowed_tools
+    if tool_name in policy.tools_denied or (allowed is not None and tool_name not in allowed):
         raise ValueError(
             f"Token client {policy.client_id!r} may not call tool {tool_name!r}."
         )

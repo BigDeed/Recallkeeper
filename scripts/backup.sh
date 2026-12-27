@@ -123,9 +123,9 @@ prune_pre_copies() {
   local dir="$1" rc=0
   shopt -s nullglob
   local files=("${dir}"/pre-migration-*.db)
-  rotate "${PRUNE_LOG_KEEP}" "" "${files[@]}" || rc=1
+  rotate "${PRUNE_LOG_KEEP}" "" ${files[@]+"${files[@]}"} || rc=1
   files=("${dir}"/pre-restore-*.db)
-  rotate "${PRUNE_LOG_KEEP}" "" "${files[@]}" || rc=1
+  rotate "${PRUNE_LOG_KEEP}" "" ${files[@]+"${files[@]}"} || rc=1
   # A restore moves the live files into pre-restore-<stamp>/ directories. Keep the newest few.
   local dirs=("${dir}"/pre-restore-*/)
   if (( ${#dirs[@]} > PRUNE_LOG_KEEP )); then
@@ -171,14 +171,18 @@ PY
 # check_db <file> <integrity_check|quick_check> [setdelete]
 check_db() {
   python3 - "$1" "$2" "${3:-}" <<'PY'
-import sqlite3, sys, urllib.parse
+import os, sqlite3, sys, urllib.parse
 path, mode, setdelete = sys.argv[1], sys.argv[2], sys.argv[3]
 if setdelete:
     c = sqlite3.connect(path)
     try:
-        c.execute("PRAGMA journal_mode=DELETE").fetchall()
+        jm = c.execute("PRAGMA journal_mode=DELETE").fetchall()
     finally:
         c.close()
+    # SQLite on macOS can leave an empty -shm file behind after switching a backup copy
+    # from WAL to DELETE; unlink it only once DELETE mode is active and no -wal remains.
+    if jm == [("delete",)] and os.path.exists(path + "-shm") and not os.path.exists(path + "-wal"):
+        os.unlink(path + "-shm")
 con = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
 try:
     rows = con.execute("PRAGMA " + mode).fetchall()
@@ -188,10 +192,63 @@ sys.exit(0 if rows == [("ok",)] else 1)
 PY
 }
 
+# Portable helpers so the script works identically on Linux (GNU coreutils) and macOS (BSD).
+flock_fd() {
+  if command -v flock >/dev/null 2>&1; then
+    flock "$@"
+    return $?
+  fi
+  python3 - "$@" <<'PY'
+import fcntl, sys, time
+args = sys.argv[1:]
+mode = fcntl.LOCK_EX
+timeout = 0.0
+fd = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-s":
+        mode = fcntl.LOCK_SH
+    elif a == "-x":
+        mode = fcntl.LOCK_EX
+    elif a == "-w":
+        i += 1
+        timeout = float(args[i])
+    elif a == "-n":
+        timeout = 0.0
+    else:
+        fd = int(a)
+    i += 1
+if fd is None:
+    sys.exit(2)
+deadline = time.monotonic() + timeout
+while True:
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.05)
+PY
+}
+
+is_mountpoint() {
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q "$1"
+    return $?
+  fi
+  python3 -c 'import os, sys; sys.exit(0 if os.path.ismount(sys.argv[1]) else 1)' "$1"
+}
+
+dev_id() {
+  stat -c %d -- "$1" 2>/dev/null || stat -f %d -- "$1"
+}
+
 # Hold a shared lock on <db>.lock (the same lock every MemoryStore holds) for the
 # whole run, so `recallkeeper restore --yes` cannot swap the database while it is read.
 exec 9>>"${DB}.lock"
-if ! flock -s -w 60 9; then
+if ! flock_fd -s -w 60 9; then
   log "ERROR could not take the shared database lock within 60 s (restore in progress?)"
   exit 1
 fi
@@ -229,9 +286,9 @@ log "Backup written: ${DEST} (integrity ok)"
 LOCAL_RC=0
 shopt -s nullglob
 files=("${BACKUP_DIR}"/recallkeeper-*.db)
-rotate "${KEEP}" "${DEST}" "${files[@]}" || { log "ERROR local rotation failed"; LOCAL_RC=1; }
+rotate "${KEEP}" "${DEST}" ${files[@]+"${files[@]}"} || { log "ERROR local rotation failed"; LOCAL_RC=1; }
 files=("${BACKUP_DIR}"/recallkeeper-*.corrupt)
-rotate "${CORRUPT_KEEP}" "" "${files[@]}" || { log "ERROR local corrupt cleanup failed"; LOCAL_RC=1; }
+rotate "${CORRUPT_KEEP}" "" ${files[@]+"${files[@]}"} || { log "ERROR local corrupt cleanup failed"; LOCAL_RC=1; }
 shopt -u nullglob
 prune_pre_copies "${BACKUP_DIR}" || { log "ERROR pre-migration/pre-restore cleanup failed"; LOCAL_RC=1; }
 if [[ -n "${RETAIN_DAYS}" ]] && [[ "${RETAIN_DAYS}" =~ ^[1-9][0-9]*$ ]]; then
@@ -254,12 +311,12 @@ offsite_fail() {
 }
 
 [[ -n "${OFFSITE_MOUNT}" ]] || offsite_fail "RECALLKEEPER_OFFSITE_MOUNT is not set"
-mountpoint -q "${OFFSITE_MOUNT}" || offsite_fail "${OFFSITE_MOUNT} is not a mountpoint"
+is_mountpoint "${OFFSITE_MOUNT}" || offsite_fail "${OFFSITE_MOUNT} is not a mountpoint"
 [[ -d "${OFFSITE}" ]] || offsite_fail "${OFFSITE} does not exist"
-[[ "$(stat -c %d "${OFFSITE}")" == "$(stat -c %d "${OFFSITE_MOUNT}")" ]] \
+[[ "$(dev_id "${OFFSITE}")" == "$(dev_id "${OFFSITE_MOUNT}")" ]] \
   || offsite_fail "${OFFSITE} is not on the mount ${OFFSITE_MOUNT}"
 if [[ "${RECALLKEEPER_BACKUP_SKIP_DEVICE_CHECK:-}" != "1" ]]; then
-  [[ "$(stat -c %d "${OFFSITE}")" != "$(stat -c %d "${DATA_DIR}")" ]] \
+  [[ "$(dev_id "${OFFSITE}")" != "$(dev_id "${DATA_DIR}")" ]] \
     || offsite_fail "${OFFSITE} is on the same device as the data dir"
 fi
 [[ -f "${OFFSITE}/${RECALLKEEPER_BACKUP_MARKER}" || -f "${OFFSITE}/${RECALLKEEPER_LEGACY_BACKUP_MARKER}" ]] \
@@ -315,7 +372,7 @@ if copy_offsite_db; then
     log "Off-device copy written: ${OFF_DB} (checksum and integrity ok)"
     shopt -s nullglob
     files=("${OFFSITE}"/db/recallkeeper-*.db)
-    rotate "${OFFSITE_KEEP}" "${OFF_DB}" "${files[@]}" || fail "off-device DB rotation failed"
+    rotate "${OFFSITE_KEEP}" "${OFF_DB}" ${files[@]+"${files[@]}"} || fail "off-device DB rotation failed"
     shopt -u nullglob
   else
     mv -f -- "${OFF_DB}" "${OFF_DB%.db}.corrupt" || true
@@ -332,7 +389,7 @@ else
 fi
 shopt -s nullglob
 files=("${OFFSITE}"/db/recallkeeper-*.corrupt)
-rotate "${CORRUPT_KEEP}" "" "${files[@]}" || fail "corrupt cleanup failed"
+rotate "${CORRUPT_KEEP}" "" ${files[@]+"${files[@]}"} || fail "corrupt cleanup failed"
 shopt -u nullglob
 find "${OFFSITE}/db" "${OFFSITE}/repo" -maxdepth 1 -type f -name '.tmp-*' -mmin +1440 -delete 2>/dev/null \
   || fail "stale temp cleanup failed"
@@ -433,7 +490,7 @@ if git -C "${REPO}" rev-parse --git-dir >/dev/null 2>&1; then
     log "Git bundle written: ${BUNDLE}"
     shopt -s nullglob
     files=("${OFFSITE}"/repo/recallkeeper-mcp-*.bundle)
-    rotate "${BUNDLE_KEEP}" "${BUNDLE}" "${files[@]}" || fail "bundle rotation failed"
+    rotate "${BUNDLE_KEEP}" "${BUNDLE}" ${files[@]+"${files[@]}"} || fail "bundle rotation failed"
     shopt -u nullglob
   else
     rm -f -- "${TMP_BUNDLE}"

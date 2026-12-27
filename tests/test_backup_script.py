@@ -800,3 +800,25 @@ def test_notify_honours_legacy_alert_command(tmp_path):
     r = run(NOTIFY, env, args=["neuralink-mcp.service"], home=tmp_path)
     assert r.returncode == 0, r.stderr
     assert "neuralink-mcp.service" in got.read_text()
+
+
+def test_backup_waits_for_restore_lock_without_shm(site):
+    """Cross-platform check for backup.sh's shared lock (works on macOS and Linux alike)."""
+    from recallkeeper_mcp import dblock
+
+    tmp, data, home, env = site
+    db = data / "recallkeeper.db"
+    copied = BACKUP.read_text().replace("-w 60", "-w 1").replace(
+        '"${SCRIPT_DIR}/ops_env.py"', f'"{SCRIPTS / "ops_env.py"}"',
+    )
+    script = tmp / "backup-short-wait.sh"
+    script.write_text(copied)
+    lock = dblock.try_exclusive(db)
+    assert lock is not None
+    try:
+        held = run(script, env, home=home)
+    finally:
+        lock.release()
+    assert held.returncode == 1
+    assert "shared database lock" in held.stdout
+    assert not (data / "backups").exists() or not list((data / "backups").glob("recallkeeper-*.db"))

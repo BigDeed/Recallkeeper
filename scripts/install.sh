@@ -57,7 +57,7 @@ done
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 TEMPLATES="${REPO_ROOT}/scripts/systemd"
 VENV="${REPO_ROOT}/.venv"
-resolved="$(python3 "${REPO_ROOT}/scripts/ops_env.py" install)" || exit 1
+resolved="$(python3 -B "${REPO_ROOT}/scripts/ops_env.py" install)" || exit 1
 set -a
 eval "${resolved}"
 set +a

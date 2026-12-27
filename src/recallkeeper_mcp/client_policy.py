@@ -14,7 +14,7 @@ from recallkeeper_mcp.site_profile import PROFILE
 _POLICY_KEYS = frozenset(
     {
         "allowed_bots", "owner_words", "owner_quotes", "quotes_replace_rules",
-        "sensitivity_read", "write", "tools_denied", "projects",
+        "sensitivity_read", "write", "tools_denied", "projects", "toolsets",
     }
 )
 
@@ -55,6 +55,18 @@ class ClientPolicy:
     # page) could otherwise loosen one of the owner's rules with nothing to show for it but a
     # receipt. Only meaningful with owner_quotes.
     quotes_replace_rules: bool = False
+    # Toolset groups this token may see and call. None (key absent) inherits whatever the
+    # server registered. A token can only narrow the server's registered tools, never expand them.
+    toolsets: frozenset[str] | None = None
+
+    @property
+    def allowed_tools(self) -> frozenset[str] | None:
+        """The tool names allowed by `toolsets`, or None when unset (inherit server)."""
+        if self.toolsets is None:
+            return None
+        from recallkeeper_mcp.toolsets import parse_toolsets
+
+        return parse_toolsets(",".join(sorted(self.toolsets)))
 
     @property
     def default_project(self) -> str | None:
@@ -212,6 +224,19 @@ def _parse_policy_body(
         projects: frozenset[str] | None = parsed
     else:
         projects = base.projects if base is not None else None
+    if "toolsets" in data:
+        from recallkeeper_mcp.toolsets import ToolsetError, parse_toolsets, toolsets_of
+
+        entries = _str_list("toolsets", data["toolsets"])
+        if not entries or any(not e.strip() for e in entries):
+            raise ValueError("toolsets must be a non-empty list of toolset names")
+        try:
+            resolved = parse_toolsets(",".join(entries))
+        except ToolsetError as exc:
+            raise ValueError(str(exc)) from None
+        toolsets: frozenset[str] | None = frozenset(toolsets_of(resolved))
+    else:
+        toolsets = base.toolsets if base is not None else None
     return ClientPolicy(
         client_id=client_id,
         allowed_bots=allowed_bots,
@@ -222,6 +247,7 @@ def _parse_policy_body(
         projects=projects,
         owner_quotes=owner_quotes,
         quotes_replace_rules=quotes_replace_rules,
+        toolsets=toolsets,
     )
 
 
@@ -349,6 +375,7 @@ def policy_for_token_file(
                 projects=overlay.projects,
                 owner_quotes=overlay.owner_quotes,
                 quotes_replace_rules=overlay.quotes_replace_rules,
+                toolsets=overlay.toolsets,
             )
         return base
     if not sidecar.is_file():
