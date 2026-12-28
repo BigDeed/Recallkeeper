@@ -98,7 +98,7 @@ def _snapshot(root: Path) -> dict[str, str]:
     update the shared-memory index; it holds no data either)."""
     snap = {}
     for p in sorted(root.rglob("*")):
-        rel = str(p.relative_to(root))
+        rel = p.relative_to(root).as_posix()
         if p.is_dir():
             snap[rel] = "<dir>"
         elif not p.name.endswith((".lock", "-shm")):
@@ -557,8 +557,9 @@ def test_rollback_prints_manual_steps_when_it_cannot_finish(site, monkeypatch, c
     assert code == 1
     assert "AUTOMATIC ROLLBACK DID NOT FINISH" in out
     aside = next(site.glob("pre-restore-*"))
-    assert f"mv -- {db} {site}/restore-failed-" in out
-    assert f"mv -- {aside / 'recallkeeper.db'} {db}" in out
+    q = restore_mod._q
+    assert f"mv -- {q(db)} " in out and "restore-failed-" in out
+    assert f"mv -- {q(aside / 'recallkeeper.db')} {q(db)}" in out
     assert (aside / "recallkeeper.db").exists(), "originals stay aside, never deleted"
     assert _labels(aside / "recallkeeper.db") == LIVE
 
