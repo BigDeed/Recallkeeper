@@ -21,8 +21,11 @@ from typing import Any
 # Windows stdio/HTTP processes can share one database while restore takes an exclusive lock.
 IS_WINDOWS = sys.platform == "win32"
 
+fcntl: Any = None
 if not IS_WINDOWS:
-    import fcntl
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
 
 # Win32 constants for CreateFileW and LockFileEx.
 _WIN_GENERIC_RW = 0xC0000000
@@ -78,7 +81,8 @@ def _msvcrt() -> Any:
 
 def _win_kernel32() -> Any:
     """Load kernel32 with explicit argtypes/restype for 32- and 64-bit Windows ABI safety."""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    win_dll = getattr(ctypes, "WinDLL")
+    kernel32 = win_dll("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p,
         ctypes.c_uint32,
@@ -124,7 +128,7 @@ def _win_open(path: Path) -> int:
     )
     invalid = ctypes.c_void_p(-1).value
     if handle is None or handle == invalid:
-        err = ctypes.get_last_error()  # type: ignore[attr-defined]
+        err = int(getattr(ctypes, "get_last_error")())
         raise OSError(err, os.strerror(err) if err else "CreateFileW failed", str(path))
     try:
         return int(_msvcrt().open_osfhandle(handle, os.O_RDWR))

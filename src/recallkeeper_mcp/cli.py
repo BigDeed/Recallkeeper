@@ -260,7 +260,7 @@ def cmd_export(_args: argparse.Namespace) -> int:
         store.close()
     try:
         fd = sys.stdout.fileno()
-        if stat.S_ISREG(os.fstat(fd).st_mode):
+        if stat.S_ISREG(os.fstat(fd).st_mode) and hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
     except (AttributeError, OSError, ValueError):
         pass  # stdout is a pipe, a terminal or a capture object
