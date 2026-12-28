@@ -21,7 +21,9 @@ Keeping it current:
 The relevance floor is a pure function of a query's cosine array (`relevance_mask`), so it can
 be calibrated offline on real data.
 
-Not thread-safe by itself: the owning MemoryStore calls it only while holding its lock.
+Not thread-safe by itself: the owning MemoryStore guards mutations, `refresh()`, and
+`snapshot()` with its index lock. Queries against a returned `VectorSnapshot` are immutable
+and lock-free.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 import numpy as np
@@ -122,6 +125,83 @@ def relevance_mask(
     return floor_passes(cos, z, floor)
 
 
+@dataclass(frozen=True)
+class VectorSnapshot:
+    """Immutable, lock-free view of a VectorIndex matrix and id maps."""
+
+    dim: int | None
+    mat: np.ndarray
+    ids_tuple: tuple[str, ...]
+    pos_map: dict[str, int]
+    generation: int
+
+    def __len__(self) -> int:
+        return len(self.ids_tuple)
+
+    def __contains__(self, memory_id: object) -> bool:
+        return memory_id in self.pos_map
+
+    def ids(self) -> list[str]:
+        return list(self.ids_tuple)
+
+    def id_at(self, position: int) -> str:
+        """The memory id at a row position of `scores()` arrays."""
+        return self.ids_tuple[position]
+
+    def position(self, memory_id: str) -> int | None:
+        """The row position of an id in `scores()` arrays, or None when it is not indexed."""
+        return self.pos_map.get(memory_id)
+
+    def comparable(self, qvec: Any) -> bool:
+        """Whether a query vector can be scored against this snapshot."""
+        q = normalized(qvec)
+        return q is not None and (self.dim is None or q.shape[0] == self.dim)
+
+    def _query(self, qvec: Any) -> np.ndarray | None:
+        q = normalized(qvec)
+        if q is None or self.dim is None or q.shape[0] != self.dim:
+            return None
+        return q
+
+    def scores(self, qvec: Any) -> np.ndarray | None:
+        """Cosine of the query against every indexed row, aligned with `ids()`.
+
+        None when the query cannot be compared (unusable, or another dimension)."""
+        q = self._query(qvec)
+        if q is None:
+            return None if self.dim is not None else np.zeros(0, dtype=np.float32)
+        return self.mat @ q
+
+    def ranked(self, qvec: Any) -> tuple[list[str], np.ndarray, np.ndarray] | None:
+        """(ids, order, scores): `order` lists row positions best first; `scores[i]` is the
+        cosine of row i, whose id is `ids[i]`. None when the query cannot be compared."""
+        s = self.scores(qvec)
+        if s is None:
+            return None
+        order = np.argsort(-s, kind="stable")
+        return list(self.ids_tuple), order, s
+
+    def top_k(self, qvec: Any, k: int) -> list[tuple[str, float]]:
+        """The k best (memory_id, cosine) pairs over the whole snapshot, best first."""
+        s = self.scores(qvec)
+        n = 0 if s is None else int(s.shape[0])
+        if s is None or n == 0 or k <= 0:
+            return []
+        return [(self.ids_tuple[i], float(s[i])) for i in stable_top(s, k)]
+
+    def cosines(self, qvec: Any, memory_ids: Iterable[str]) -> dict[str, float]:
+        """Cosine for each given id that has a usable vector. Ids without one are left out."""
+        q = self._query(qvec)
+        if q is None:
+            return {}
+        positions = [(mid, self.pos_map[mid]) for mid in dict.fromkeys(memory_ids) if mid in self.pos_map]
+        if not positions:
+            return {}
+        rows = self.mat[[p for _, p in positions]]
+        values = rows @ q
+        return {mid: float(v) for (mid, _), v in zip(positions, values)}
+
+
 class VectorIndex:
     """L2-normalized float32 matrix of stored vectors plus id maps. See the module docstring."""
 
@@ -129,6 +209,7 @@ class VectorIndex:
         self._reset()
         self._loaded = False
         self._data_version: int | None = None
+        self._conn_versions: dict[int, int] = {}
         self._warned_dims: set[int] = set()
         self._preferred_dim: int | None = None
         self._force_sync = False
@@ -146,6 +227,9 @@ class VectorIndex:
         # (wrong dimension or unreadable), so the table fingerprint still matches.
         self._rowids: dict[str, int] = {}
         self._max_rowid = 0
+        self._cached_snapshot: VectorSnapshot | None = None
+        self._snapshot_shared = False
+        self._conn_versions = {}
         self.generation = getattr(self, "generation", 0) + 1
 
     # ---- state -------------------------------------------------------------------------
@@ -183,7 +267,29 @@ class VectorIndex:
     def mark_stale(self) -> None:
         """Make the next refresh re-read the id list (cheap; vectors of known ids are kept)."""
         self._data_version = None
+        self._conn_versions.clear()
         self._force_sync = True
+
+    def drop_connection(self, conn_id: int) -> None:
+        """Forget a closed connection's cached PRAGMA data_version."""
+        self._conn_versions.pop(conn_id, None)
+
+    def snapshot(self) -> VectorSnapshot:
+        """Return an immutable snapshot sharing the active matrix slice (copy-on-write)."""
+        if self._cached_snapshot is not None:
+            return self._cached_snapshot
+        self._snapshot_shared = True
+        view = self._mat[: len(self._ids)].view()
+        view.setflags(write=False)
+        snap = VectorSnapshot(
+            dim=self._dim,
+            mat=view,
+            ids_tuple=tuple(self._ids),
+            pos_map=dict(self._pos),
+            generation=self.generation,
+        )
+        self._cached_snapshot = snap
+        return snap
 
     def prefer_dim(self, dim: int | None) -> None:
         """Use the current model's dimension. A loaded index of another dimension is dropped."""
@@ -213,13 +319,18 @@ class VectorIndex:
     def refresh(self, conn: sqlite3.Connection) -> bool:
         """Bring the index up to date with what `conn` sees. True when it read the table."""
         # Read the version first: a commit that lands after this read is caught next time.
+        # PRAGMA data_version is per connection, so track it by id(conn) to prevent pooled
+        # read connections from ping-ponging a single scalar.
+        conn_id = id(conn)
+        prev_version = self._conn_versions.get(conn_id)
         version = int(conn.execute("PRAGMA data_version").fetchone()[0])
         if not self._loaded:
             self._full_load(conn)
             self._data_version = version
+            self._conn_versions[conn_id] = version
             return True
         changed = self._force_sync or self._db_fingerprint(conn) != self._fingerprint()
-        if not changed and version != self._data_version and self._rowids:
+        if not changed and version != prev_version and self._rowids:
             # Another connection committed. Count and highest rowid match, but a purge of the
             # highest row followed by an insert reuses its rowid; compare the id stored there.
             top_id = max(self._rowids, key=self._rowids.__getitem__)
@@ -231,9 +342,11 @@ class VectorIndex:
             self._force_sync = False
             self._sync(conn)
             self._data_version = version
+            self._conn_versions[conn_id] = version
             return True
         # Same rows as before (possibly after another process's unrelated commit).
         self._data_version = version
+        self._conn_versions[conn_id] = version
         return False
 
     def _full_load(self, conn: sqlite3.Connection) -> None:
@@ -284,6 +397,7 @@ class VectorIndex:
                 chunk,
             ).fetchall():
                 self._put(str(r[0]), _decode(r[1]))
+        self._cached_snapshot = None
         self.syncs += 1
         self.generation += 1
 
@@ -311,9 +425,11 @@ class VectorIndex:
         if vec is None:
             self._drop(memory_id)
             return False
+        self._cached_snapshot = None
         if self._dim is None:
             self._dim = self._preferred_dim or int(vec.shape[0])
             self._mat = np.zeros((64, self._dim), dtype=np.float32)
+            self._snapshot_shared = False
         if vec.shape[0] != self._dim:
             if vec.shape[0] not in self._warned_dims:
                 self._warned_dims.add(int(vec.shape[0]))
@@ -331,8 +447,13 @@ class VectorIndex:
                 grown = np.zeros((max(64, 2 * self._mat.shape[0]), self._dim), dtype=np.float32)
                 grown[:pos] = self._mat[:pos]
                 self._mat = grown
+                self._snapshot_shared = False
             self._ids.append(memory_id)
             self._pos[memory_id] = pos
+        elif self._snapshot_shared:
+            # Overwriting an existing active row must not mutate an outstanding snapshot view.
+            self._mat = self._mat.copy()
+            self._snapshot_shared = False
         self._mat[pos] = vec
         self.generation += 1
         return True
@@ -341,8 +462,13 @@ class VectorIndex:
         pos = self._pos.pop(memory_id, None)
         if pos is None:
             return
+        self._cached_snapshot = None
         last = len(self._ids) - 1
         if pos != last:
+            if self._snapshot_shared:
+                # Swapping into an active row must not mutate an outstanding snapshot view.
+                self._mat = self._mat.copy()
+                self._snapshot_shared = False
             moved = self._ids[last]
             self._mat[pos] = self._mat[last]
             self._ids[pos] = moved
