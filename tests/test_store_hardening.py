@@ -105,7 +105,11 @@ def test_recall_tag_percent_literal(store: MemoryStore) -> None:
 
 
 def test_backup_to_sets_mode_600(store: MemoryStore, tmp_path) -> None:
+    import os
+
     store.remember("backup probe", "fact", "recallkeeper")
     dest = tmp_path / "backup.db"
     store.backup_to(dest)
-    assert dest.stat().st_mode & 0o777 == 0o600
+    assert dest.exists()
+    if os.name != "nt":
+        assert dest.stat().st_mode & 0o777 == 0o600

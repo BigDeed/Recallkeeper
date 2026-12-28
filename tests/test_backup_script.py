@@ -6,11 +6,14 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 BACKUP = SCRIPTS / "backup.sh"

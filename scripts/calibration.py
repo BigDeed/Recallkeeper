@@ -13,7 +13,6 @@ import argparse
 import json
 import sqlite3
 import sys
-import urllib.parse
 from pathlib import Path
 
 LEVELS = ("sure", "fairly sure", "not sure", "don't know", "unavailable", None)
@@ -21,7 +20,7 @@ RATINGS = ("right", "wrong", "unclear")
 
 
 def counts(db: Path, about: str | None = None) -> list[dict[str, object]]:
-    uri = "file:" + urllib.parse.quote(str(db.resolve())) + "?mode=ro"
+    uri = db.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         sql = "SELECT confidence, rating, COUNT(*) FROM feedback"

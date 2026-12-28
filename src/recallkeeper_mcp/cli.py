@@ -765,7 +765,10 @@ def main() -> None:
     tok = sub.add_parser("init", help="First-run setup: create the data dir, database and token, then print client config")
     tok.add_argument(
         "--client", default=None,
-        help="Print config for this client: generic (default), claude, codex, cursor, grok-bot",
+        help=(
+            "Print config for this client: generic (default), claude, codex, cursor, "
+            "antigravity, windsurf, zed, grok-bot"
+        ),
     )
     tok.add_argument(
         "--transport", default=None, choices=["stdio", "http"],

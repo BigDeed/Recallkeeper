@@ -524,7 +524,13 @@ def test_cards_ask_and_brief_show_one_local_day(store: MemoryStore) -> None:
 
     original = os.environ.get("TZ")
     os.environ["TZ"] = "America/New_York"
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
+    else:
+        from datetime import datetime, timedelta, timezone
+
+        if datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc).astimezone().utcoffset() != timedelta(hours=-5):
+            pytest.skip("requires America/New_York system time zone")
     try:
         # 02:00 UTC on Nov 18 is 9 pm on Nov 17 in New York.
         a = store.remember("Tessa Marlow phone is 555-111-2222", "fact", "juno",
@@ -541,7 +547,8 @@ def test_cards_ask_and_brief_show_one_local_day(store: MemoryStore) -> None:
             os.environ.pop("TZ", None)
         else:
             os.environ["TZ"] = original
-        time.tzset()
+        if hasattr(time, "tzset"):
+            time.tzset()
 
 
 

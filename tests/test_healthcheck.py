@@ -49,12 +49,23 @@ def env(tmp_path, stub):
     (data / "backups").mkdir(parents=True)
     (data / "backups" / "recallkeeper-20260101T000000Z.db").write_bytes(HDR)
     (data / "token").write_text(TOKEN + "\n")
-    return {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "RECALLKEEPER_DATA_DIR": str(data),
-            "RECALLKEEPER_HEALTH_URL": stub["url"], "RECALLKEEPER_MIN_FREE_MB": "1"}
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "PYTHONUTF8": "1",
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_HEALTH_URL": stub["url"],
+        "RECALLKEEPER_MIN_FREE_MB": "1",
+    }
+    for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
 
 
 def check(env):
-    r = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert TOKEN not in r.stdout + r.stderr
     return r.returncode, json.loads(r.stdout)
 

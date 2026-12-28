@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -638,7 +637,7 @@ def schema_status(db_path: Path) -> SchemaStatus:
     db_path = Path(db_path)
     if not db_path.exists() or db_path.stat().st_size == 0:
         return SchemaStatus(False, [], list(known), [])
-    uri = "file:" + urllib.parse.quote(str(db_path.resolve())) + "?mode=ro"
+    uri = db_path.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
         has = conn.execute(

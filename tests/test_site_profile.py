@@ -59,13 +59,19 @@ def _run(code: str, tmp_path: Path, profile: Path | None, *extra_env: tuple[str,
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "LOCALAPPDATA": str(tmp_path / "localappdata"),
+        "PYTHONUTF8": "1",
         "HF_HUB_OFFLINE": "1",
         "RECALLKEEPER_DATA_DIR": str(tmp_path / "data"),
         "RECALLKEEPER_PROFILE": str(profile if profile is not None else tmp_path / "absent.toml"),
-        **dict(extra_env),
     }
+    for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env.update(dict(extra_env))
     return subprocess.run(
-        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, encoding="utf-8", timeout=120
     )
 
 

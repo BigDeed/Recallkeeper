@@ -36,7 +36,6 @@ import socket
 import sqlite3
 import sys
 import tempfile
-import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,7 +119,7 @@ def _say_err(msg: str, out: TextIO, err: TextIO) -> None:
 
 def _open_ro(path: Path, *, immutable: bool) -> sqlite3.Connection:
     """Open read-only. `immutable` reads only the main file and creates no -wal or -shm."""
-    uri = "file:" + urllib.parse.quote(str(Path(path).absolute())) + "?mode=ro"
+    uri = Path(path).absolute().as_uri() + "?mode=ro"
     if immutable:
         uri += "&immutable=1"
     return sqlite3.connect(uri, uri=True)
@@ -249,7 +248,8 @@ def run_list(settings: Settings, directory: Path | None, out: TextIO, err: TextI
 
 
 def _fsync_file(path: Path) -> None:
-    fd = os.open(str(path), os.O_RDONLY)
+    flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+    fd = os.open(str(path), flags)
     try:
         os.fsync(fd)
     finally:
@@ -257,7 +257,9 @@ def _fsync_file(path: Path) -> None:
 
 
 def _fsync_dir(path: Path) -> None:
-    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    if os.name == "nt":
+        return
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(fd)
     finally:

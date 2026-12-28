@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -224,6 +225,7 @@ def test_explicit_provenance_unchanged() -> None:
     assert strip_owner_words_if_needed(_policy_obj(True), "owner_words", "robin") == "owner_words"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
 def test_issue_token_refuses_fleet(tmp_path: Path) -> None:
     script = Path(__file__).resolve().parent.parent / "scripts" / "issue-token.sh"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "RECALLKEEPER_DATA_DIR": str(tmp_path / "d")}

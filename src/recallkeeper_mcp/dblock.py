@@ -7,6 +7,7 @@ lock only when no store has the database open.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import time
@@ -15,13 +16,31 @@ from pathlib import Path
 from collections.abc import Iterator
 from typing import Any
 
-# Windows has no fcntl. Its advisory locking is msvcrt.locking, which locks a byte range
-# instead of the whole file, so this module keeps the same API over two backends. Everything
-# in the codebase uses acquire_shared/release/try_exclusive and never touches a backend.
+# Windows has no fcntl, and msvcrt.locking only supports exclusive byte-range locks.
+# This module uses Win32 CreateFileW (with FILE_SHARE_DELETE) + LockFileEx so multiple
+# Windows stdio/HTTP processes can share one database while restore takes an exclusive lock.
 IS_WINDOWS = sys.platform == "win32"
 
 if not IS_WINDOWS:
     import fcntl
+
+# Win32 constants for CreateFileW and LockFileEx.
+_WIN_GENERIC_RW = 0xC0000000
+_WIN_FILE_SHARE_ALL = 0x00000007  # READ | WRITE | DELETE
+_WIN_OPEN_ALWAYS = 4
+_WIN_FILE_ATTRIBUTE_NORMAL = 0x80
+_WIN_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+_WIN_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", ctypes.c_uint32),
+        ("OffsetHigh", ctypes.c_uint32),
+        ("hEvent", ctypes.c_void_p),
+    ]
 
 # Lock modes as opaque tokens; only the backend helpers below interpret them.
 _SHARED = "shared"
@@ -50,31 +69,101 @@ def _same_file(fd: int, path: Path) -> bool:
     return (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino)
 
 
-def _open(path: Path) -> int:
-    return os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
-
-
 def _msvcrt() -> Any:
-    """The Windows locking module, looked up at call time.
-
-    Importing it at module scope would make the Windows branch impossible to exercise on a
-    POSIX host; looking it up here also keeps the import off the POSIX path entirely.
-    """
+    """The Windows CRT module, looked up at call time."""
     import importlib
 
     return importlib.import_module("msvcrt")
 
 
+def _win_kernel32() -> Any:
+    """Load kernel32 with explicit argtypes/restype for 32- and 64-bit Windows ABI safety."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.LockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    kernel32.LockFileEx.restype = ctypes.c_int
+    kernel32.UnlockFileEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    kernel32.UnlockFileEx.restype = ctypes.c_int
+    return kernel32
+
+
+def _win_open(path: Path) -> int:
+    kernel32 = _win_kernel32()
+    handle = kernel32.CreateFileW(
+        str(path),
+        _WIN_GENERIC_RW,
+        _WIN_FILE_SHARE_ALL,
+        None,
+        _WIN_OPEN_ALWAYS,
+        _WIN_FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    invalid = ctypes.c_void_p(-1).value
+    if handle is None or handle == invalid:
+        err = ctypes.get_last_error()  # type: ignore[attr-defined]
+        raise OSError(err, os.strerror(err) if err else "CreateFileW failed", str(path))
+    try:
+        return int(_msvcrt().open_osfhandle(handle, os.O_RDWR))
+    except BaseException:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise
+
+
+def _win_lock(fd: int, *, exclusive: bool) -> bool:
+    handle = _msvcrt().get_osfhandle(fd)
+    flags = _WIN_LOCKFILE_FAIL_IMMEDIATELY | (_WIN_LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0)
+    overlapped = _OVERLAPPED()
+    ok = _win_kernel32().LockFileEx(
+        ctypes.c_void_p(handle), flags, 0, 1, 0, ctypes.byref(overlapped)
+    )
+    return bool(ok)
+
+
+def _win_unlock(fd: int) -> None:
+    try:
+        handle = _msvcrt().get_osfhandle(fd)
+        overlapped = _OVERLAPPED()
+        _win_kernel32().UnlockFileEx(
+            ctypes.c_void_p(handle), 0, 1, 0, ctypes.byref(overlapped)
+        )
+    except OSError:
+        pass
+
+
+def _open(path: Path) -> int:
+    if IS_WINDOWS:
+        return _win_open(path)
+    return os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+
+
 def _try_lock(fd: int, op: str) -> bool:
     """Attempt a non-blocking lock. True when taken, False when another holder has it."""
-    if IS_WINDOWS:  # pragma: no cover - exercised by the Windows simulation test
-        lock_mod = _msvcrt()
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            lock_mod.locking(fd, lock_mod.LK_NBLCK, 1)
-            return True
-        except OSError:
-            return False
+    if IS_WINDOWS:
+        return _win_lock(fd, exclusive=(op == _EXCLUSIVE))
     flag = fcntl.LOCK_SH if op == _SHARED else fcntl.LOCK_EX
     try:
         fcntl.flock(fd, flag | fcntl.LOCK_NB)
@@ -87,12 +176,7 @@ def _unlock(fd: int) -> None:
     """Release a lock held by this descriptor (Windows only; close releases it on POSIX)."""
     if not IS_WINDOWS:  # pragma: no cover - POSIX path returns here
         return
-    lock_mod = _msvcrt()
-    try:  # pragma: no cover - Windows-only
-        os.lseek(fd, 0, os.SEEK_SET)
-        lock_mod.locking(fd, lock_mod.LK_UNLCK, 1)
-    except OSError:  # pragma: no cover
-        pass
+    _win_unlock(fd)
 
 
 def _lock(path: Path, op: str, timeout_s: float, poll_s: float = 0.1) -> int | None:

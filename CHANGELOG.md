@@ -5,6 +5,47 @@ sees differently.
 
 ## Unreleased
 
+## 0.4.1
+
+### Windows Tier-1 parity, `windows-latest` CI, and `antigravity`/`windsurf`/`zed` presets
+
+**What and why.**
+- **Cross-platform SQLite `?mode=ro` URIs (`store.py`, `migrations.py`, `restore.py`,
+  `scripts/calibration.py`):** Switched from manual `"file:" + urllib.parse.quote(...)`
+  URI construction (which percent-encoded Windows drive colons and backslashes) to
+  `Path.as_uri() + "?mode=ro"`.
+- **Win32 shared and exclusive file locking (`dblock.py`):** Replaced exclusive-only
+  `msvcrt.locking` with Win32 `CreateFileW` (`FILE_SHARE_DELETE`) + `LockFileEx` /
+  `UnlockFileEx` via `ctypes` so multiple Windows `stdio` and HTTP processes can share one
+  database while `restore` takes a true exclusive lock.
+- **Windows `restore.py` `fsync` and Python helper stubs (`restore.py`,
+  `experiments/bubbles/native_bubble.py`):** Skipped directory `fsync` on `nt`, opened
+  files with `O_RDWR` before `os.fsync` on `nt`, and ran `.py` bubble helper stubs via
+  `sys.executable`.
+- **`windows-latest` CI (`.github/workflows/ci.yml`):** Added a Windows Python 3.12 test
+  job (Eastern Standard Time configured) and guarded POSIX-only bash, `os.fork`, signal,
+  `mkfifo`, and `0o600`/`0o700` mode tests cleanly on `win32`/`nt`.
+- **New agent presets (`setup_wizard.py`, `cli.py`, `README.md`):** Added `antigravity`,
+  `windsurf`, and `zed` (emitting Zed's `context_servers` block) to
+  `recallkeeper init --client`.
+
+**Files.** `src/recallkeeper_mcp/store.py`, `src/recallkeeper_mcp/migrations.py`,
+`src/recallkeeper_mcp/restore.py`, `src/recallkeeper_mcp/dblock.py`,
+`src/recallkeeper_mcp/setup_wizard.py`, `src/recallkeeper_mcp/cli.py`,
+`scripts/calibration.py`, `experiments/bubbles/native_bubble.py`,
+`.github/workflows/ci.yml`, `pyproject.toml`, `src/recallkeeper_mcp/__init__.py`, `uv.lock`,
+`README.md`, `CHANGELOG.md`, and cross-platform test guards.
+
+**Tests and risks.** Added a `spawn` multiprocessing test proving two processes share the
+DB lock simultaneously while blocking `try_exclusive`, updated the simulated Win32 lock
+test for `LockFileEx` shared/exclusive semantics, added unit tests for the new client
+presets, and verified natively on `windows-latest`, `ubuntu-latest`, and `macos-latest`.
+No schema migration and no `core` tool schema changes.
+
+**Bot-visible behavior.** Tool schemas and payloads are unchanged. Multiple Windows
+`stdio` clients can now share one database concurrently, and `recallkeeper init --client`
+supports `antigravity`, `windsurf`, and `zed`.
+
 ## 0.4.0
 
 ### `store.py` decomposition and concurrent WAL read pool

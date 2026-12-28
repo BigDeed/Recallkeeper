@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -41,7 +42,8 @@ def test_export_to_file_is_mode_600(
         monkeypatch.setattr(sys, "stdout", fh)
         code = _run(monkeypatch, "export")
     assert code == 0
-    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(out.stat().st_mode) == 0o600
     rec = json.loads(out.read_text().splitlines()[0])
     assert rec["export_version"] == 2 and rec["sensitivity"] == "medical"
     assert "forgotten" in capfd.readouterr().err

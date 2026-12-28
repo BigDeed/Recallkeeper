@@ -4,6 +4,7 @@ migration. One section per item of the R3-a brief."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -492,7 +493,8 @@ def test_marker_is_written_once_with_mode_600(tmp_path: Path) -> None:
     marker = dbguard.marker_path(db)
     body = json.loads(marker.read_text(encoding="utf-8"))
     assert body["database"] == "recallkeeper.db" and body["schema_version"] >= 1 and body["first_seen"]
-    assert marker.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert marker.stat().st_mode & 0o777 == 0o600
     before = (marker.read_bytes(), marker.stat().st_mtime_ns)
     MemoryStore(db, disabled()).close()
     MemoryStore(db, disabled(), migrate=False).close()

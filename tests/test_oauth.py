@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 from collections.abc import Iterator
@@ -410,8 +411,9 @@ def test_dynamic_registration_allowlist(tmp_path: Path) -> None:
         assert secret.status_code == 400
         state = (box.data / "oauth" / "state.json").read_text(encoding="utf-8")
         assert "client_secret" not in state
-        assert (box.data / "oauth").stat().st_mode & 0o777 == 0o700
-        assert (box.data / "oauth" / "state.json").stat().st_mode & 0o777 == 0o600
+        if os.name != "nt":
+            assert (box.data / "oauth").stat().st_mode & 0o777 == 0o700
+            assert (box.data / "oauth" / "state.json").stat().st_mode & 0o777 == 0o600
 
 
 def test_pkce_resource_redirect_and_reuse(tmp_path: Path) -> None:

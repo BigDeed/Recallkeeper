@@ -167,6 +167,7 @@ _RUNNER = textwrap.dedent(
 )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM handling")
 def test_subprocess_sigterm_checkpoints(tmp_path: Path) -> None:
     data, tf, token = _make_data(tmp_path)
     port = _free_port()

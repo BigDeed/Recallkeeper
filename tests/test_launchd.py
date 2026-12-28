@@ -7,7 +7,12 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
 
 REPO = Path(__file__).resolve().parent.parent
 INSTALL_LAUNCHD = REPO / "scripts" / "install-launchd.sh"

@@ -6,9 +6,12 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
 
 from recallkeeper_mcp.auth import FileTokenVerifier
 

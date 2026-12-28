@@ -191,7 +191,8 @@ def test_pre_migration_backup_is_private(tmp_path: Path) -> None:
     files = list((tmp_path / "backups").glob("pre-migration-*.db"))
     assert files
     for f in files:
-        assert stat.S_IMODE(f.stat().st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(f.stat().st_mode) == 0o600
 
 
 def test_shared_lock_blocks_exclusive_until_close(tmp_path: Path) -> None:
@@ -201,7 +202,8 @@ def test_shared_lock_blocks_exclusive_until_close(tmp_path: Path) -> None:
     s.close()
     handle = dblock.try_exclusive(db)
     assert handle is not None
-    assert stat.S_IMODE(dblock.lock_path(db).stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(dblock.lock_path(db).stat().st_mode) == 0o600
     handle.release()
 
 
@@ -279,6 +281,45 @@ def test_try_exclusive_returns_none_when_path_keeps_changing(tmp_path: Path, mon
     assert dblock.try_exclusive(tmp_path / "n.db") is None
 
 
+def _hold_shared(db: str, ready, release_evt, q) -> None:
+    try:
+        s = MemoryStore(Path(db), _emb())
+        ready.set()
+        release_evt.wait(30)
+        s.close()
+        q.put("ok")
+    except BaseException as exc:  # report to parent
+        q.put(f"{type(exc).__name__}: {exc}")
+
+
+def test_two_processes_share_lock_and_block_exclusive(tmp_path: Path) -> None:
+    ctx = mp.get_context("spawn")
+    db = tmp_path / "shared.db"
+    MemoryStore(db, _emb()).close()
+    ready1, ready2 = ctx.Event(), ctx.Event()
+    rel = ctx.Event()
+    q = ctx.Queue()
+    p1 = ctx.Process(target=_hold_shared, args=(str(db), ready1, rel, q))
+    p2 = ctx.Process(target=_hold_shared, args=(str(db), ready2, rel, q))
+    p1.start()
+    p2.start()
+    try:
+        assert ready1.wait(30), "process 1 failed to open store"
+        assert ready2.wait(30), "process 2 failed to open store"
+        assert dblock.try_exclusive(db) is None
+    finally:
+        rel.set()
+        results = [q.get(timeout=30), q.get(timeout=30)]
+        p1.join(timeout=30)
+        p2.join(timeout=30)
+    assert p1.exitcode == 0 and p2.exitcode == 0
+    assert results == ["ok", "ok"], results
+    lock = dblock.try_exclusive(db)
+    assert lock is not None
+    lock.release()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is unavailable on this platform")
 def test_forked_child_close_keeps_parent_lock(tmp_path: Path) -> None:
     db = tmp_path / "n.db"
     s = MemoryStore(db, _emb())
@@ -304,7 +345,8 @@ def test_backup_to_inside_transaction_raises_not_hangs(store, tmp_path: Path) ->
             store.backup_to(tmp_path / "b" / "x.db")
     store.remember("one row", "fact", "claude-code")
     store.backup_to(tmp_path / "b" / "x.db")
-    assert stat.S_IMODE((tmp_path / "b" / "x.db").stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE((tmp_path / "b" / "x.db").stat().st_mode) == 0o600
 
 
 def test_backup_to_waits_for_other_thread_write(store, tmp_path: Path) -> None:
@@ -375,13 +417,14 @@ def test_concurrent_migration_makes_one_clean_backup_per_version(tmp_path: Path)
         assert labels == [6, 7, 8, 9, 10], [b.name for b in backups]
         for b in backups:
             label = int(b.stem.rsplit("-v", 1)[1])
-            con = sqlite3.connect(f"file:{b}?mode=ro", uri=True)
+            con = sqlite3.connect(b.resolve().as_uri() + "?mode=ro", uri=True)
             try:
                 vs = [r[0] for r in con.execute("SELECT version FROM schema_migrations")]
             finally:
                 con.close()
             assert max(vs) < label, (b.name, vs)
-            assert stat.S_IMODE(b.stat().st_mode) == 0o600
+            if os.name != "nt":
+                assert stat.S_IMODE(b.stat().st_mode) == 0o600
 
 
 def test_up_to_date_db_opens_without_migrate_lock(tmp_path: Path) -> None:

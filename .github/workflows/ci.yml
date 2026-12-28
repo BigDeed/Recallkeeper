@@ -24,6 +24,8 @@ jobs:
             python: "3.12"
           - os: macos-latest
             python: "3.12"
+          - os: windows-latest
+            python: "3.12"
     steps:
       - uses: actions/checkout@v6
       - uses: astral-sh/setup-uv@v7
@@ -35,6 +37,9 @@ jobs:
         run: uv run ruff check src tests
       - name: Type check
         run: uv run mypy
+      - name: Set time zone (Windows)
+        if: runner.os == 'Windows'
+        run: tzutil /s "Eastern Standard Time"
       - name: Test
         # The default suite never touches the network: model-marked tests are deselected by
         # addopts and a guard fixture fails any test that tries to build the real model.
