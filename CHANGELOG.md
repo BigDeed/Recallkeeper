@@ -5,6 +5,8 @@ sees differently.
 
 ## Unreleased
 
+## 0.4.0
+
 ### `store.py` decomposition and concurrent WAL read pool
 
 **What and why.**
@@ -39,6 +41,10 @@ copy-on-write invariants, parallel WAL reader overlap across distinct pooled con
 non-blocking reads during slow write embeddings, concurrent `hard_purge` + `recall` safety,
 and legacy re-exports. Updated `tests/test_server_async.py` to assert serialized writes and
 concurrent reads. No schema migration and no `core` tool schema changes.
+
+**Bot-visible behavior.** Tool schemas and payloads are unchanged. Concurrent read calls
+(`recall`, `ask`, `brief`, `bubble`, `stats`, `/health`, and related read tools) no longer
+queue behind slow write embeddings or each other.
 
 ### Second-pass `ask`, project summaries, singleton `goal` compaction, `upkeep --preview`, and hard LLM eval tier
 

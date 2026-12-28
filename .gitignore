@@ -19,3 +19,8 @@ token
 
 # A personal site profile belongs in the data directory, never here.
 /profile.toml
+
+# Build outputs
+dist/
+build/
+*.egg-info/
