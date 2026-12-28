@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 0.4.0.
+Version 0.4.1.
 
 ## Quick start (any OS, about a minute)
 
@@ -65,11 +65,14 @@ to the block (see [MCP tools](#mcp-tools)).
 Choose the client and, if you want the other transport, say so:
 
 ```bash
-uv run recallkeeper init --client generic    # default: the mcpServers block most clients read
-uv run recallkeeper init --client claude     # Claude Desktop or Claude Code
-uv run recallkeeper init --client codex      # ~/.codex/config.toml shape
-uv run recallkeeper init --client cursor     # .cursor/mcp.json shape
-uv run recallkeeper init --client grok-bot   # a remote bot: URL and bearer token (HTTP)
+uv run recallkeeper init --client generic      # default: the mcpServers block most clients read
+uv run recallkeeper init --client claude       # Claude Desktop or Claude Code
+uv run recallkeeper init --client codex        # ~/.codex/config.toml shape
+uv run recallkeeper init --client cursor       # .cursor/mcp.json shape
+uv run recallkeeper init --client antigravity  # ~/.gemini/antigravity/mcp_config.json shape
+uv run recallkeeper init --client windsurf     # ~/.codeium/windsurf/mcp_config.json shape
+uv run recallkeeper init --client zed          # Zed settings.json context_servers shape
+uv run recallkeeper init --client grok-bot     # a remote bot: URL and bearer token (HTTP)
 uv run recallkeeper init --client claude --transport http   # any client over HTTP instead
 ```
 
@@ -82,7 +85,7 @@ If you have [uv](https://docs.astral.sh/uv/) and only need a desktop `stdio` cli
 run Recallkeeper straight from the tagged release without cloning the repository:
 
 ```bash
-uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.0" recallkeeper init --client claude --owner-name "Your Name"
+uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.1" recallkeeper init --client claude --owner-name "Your Name"
 ```
 
 ```json
@@ -92,7 +95,7 @@ uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.0" recallkeeper ini
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/bigdeed/recallkeeper@v0.4.0",
+        "git+https://github.com/bigdeed/recallkeeper@v0.4.1",
         "recallkeeper-mcp"
       ]
     }

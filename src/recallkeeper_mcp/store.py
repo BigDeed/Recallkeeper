@@ -6,7 +6,6 @@ import logging
 import sqlite3
 import threading
 import time
-import urllib.parse
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -281,7 +280,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             return self._conn_caches.setdefault(conn_id, {})
 
     def _open_read_conn(self) -> sqlite3.Connection:
-        uri = "file:" + urllib.parse.quote(str(self.db_path.resolve())) + "?mode=ro"
+        uri = self.db_path.resolve().as_uri() + "?mode=ro"
         rconn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         rconn.row_factory = sqlite3.Row
         rconn.execute(f"PRAGMA busy_timeout={int(self._busy_timeout_ms)}")

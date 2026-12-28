@@ -4,6 +4,7 @@ migration. One section per item of the R3-a brief."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -69,9 +70,13 @@ def test_brief_items_and_text_lines_carry_date_and_author(any_store: MemoryStore
 
 
 def test_text_day_is_the_local_day_of_when(store: MemoryStore) -> None:
-    from zoneinfo import ZoneInfo
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-    ny = ZoneInfo("America/New_York")
+    try:
+        ny = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        ny = timezone(timedelta(hours=-5))
     # 02:00 UTC on Nov 12 is 9 pm on Nov 11 in New York.
     store.remember("Amos tried the new ramen place", "fact", "amos",
                    created_at="2026-11-12T02:00:00+00:00")
@@ -492,7 +497,8 @@ def test_marker_is_written_once_with_mode_600(tmp_path: Path) -> None:
     marker = dbguard.marker_path(db)
     body = json.loads(marker.read_text(encoding="utf-8"))
     assert body["database"] == "recallkeeper.db" and body["schema_version"] >= 1 and body["first_seen"]
-    assert marker.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert marker.stat().st_mode & 0o777 == 0o600
     before = (marker.read_bytes(), marker.stat().st_mtime_ns)
     MemoryStore(db, disabled()).close()
     MemoryStore(db, disabled(), migrate=False).close()
@@ -656,6 +662,7 @@ def test_serve_exits_2_with_one_sentence(tmp_path: Path) -> None:
     assert not db.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows prevents renaming an open database file")
 def test_health_reports_database_present(tmp_data: Path) -> None:
     from starlette.testclient import TestClient
 

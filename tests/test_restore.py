@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import time
-import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -69,7 +68,7 @@ def _crash_write(db: Path, label: str) -> None:
 def _ro(path: Path, *, immutable: bool | None = None) -> sqlite3.Connection:
     if immutable is None:
         immutable = not Path(str(path) + "-wal").exists()
-    uri = "file:" + urllib.parse.quote(str(path)) + "?mode=ro" + ("&immutable=1" if immutable else "")
+    uri = path.resolve().as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
     return sqlite3.connect(uri, uri=True)
 
 
@@ -99,7 +98,7 @@ def _snapshot(root: Path) -> dict[str, str]:
     update the shared-memory index; it holds no data either)."""
     snap = {}
     for p in sorted(root.rglob("*")):
-        rel = str(p.relative_to(root))
+        rel = p.relative_to(root).as_posix()
         if p.is_dir():
             snap[rel] = "<dir>"
         elif not p.name.endswith((".lock", "-shm")):
@@ -135,12 +134,38 @@ def run_cli(monkeypatch, capsys, *args) -> tuple[int, str]:
 # ---------------------------------------------------------------- fixtures
 
 
+def _write_clean_backup(src: Path, dest: Path) -> None:
+    src_con = sqlite3.connect(str(src))
+    dst_con = sqlite3.connect(str(dest))
+    try:
+        src_con.backup(dst_con)
+        dst_con.execute("PRAGMA journal_mode=DELETE")
+        dst_con.commit()
+    finally:
+        dst_con.close()
+        src_con.close()
+
+
 @pytest.fixture(scope="module")
 def template(tmp_path_factory) -> Path:
-    """A data dir built once: rows, three backup.sh runs with KEEP=2, rows in between."""
+    """A data dir built once: rows, three backup runs with KEEP=2, rows in between."""
     root = tmp_path_factory.mktemp("restore-template")
     data = root / "data"
     data.mkdir(mode=0o700)
+    db = data / "recallkeeper.db"
+    if os.name == "nt":
+        # scripts/backup.sh is POSIX-only; build the same DELETE-mode backups via SQLite.
+        backups = data / "backups"
+        backups.mkdir()
+        _add_rows(db, ["a1", "a2"])
+        _write_clean_backup(db, backups / "recallkeeper-20260101T000000Z.db")
+        _add_rows(db, ["b1"])
+        _write_clean_backup(db, backups / "recallkeeper-20260101T000001Z.db")
+        _add_rows(db, ["c1", "c2"])
+        _write_clean_backup(db, backups / "recallkeeper-20260101T000002Z.db")
+        (backups / "recallkeeper-20260101T000000Z.db").unlink()
+        _add_rows(db, ["d1"])
+        return data
     home = root / "home"
     home.mkdir()
     env = {
@@ -152,7 +177,6 @@ def template(tmp_path_factory) -> Path:
         "RECALLKEEPER_SITE_ENV": str(home / "env"),
         "RECALLKEEPER_UNIT_DIR": str(home / "units"),
     }
-    db = data / "recallkeeper.db"
     _add_rows(db, ["a1", "a2"])
     for i, batch in enumerate((["b1"], ["c1", "c2"], ["d1"])):
         if i:
@@ -181,7 +205,8 @@ def test_backup_runs_rotate_to_two_private_clean_files(site):
     files = _backups(site)
     assert len(files) == 2
     for f in files:
-        assert _mode(f) == 0o600
+        if os.name != "nt":
+            assert _mode(f) == 0o600
         assert f.read_bytes()[18] == 1, "backup.sh writes journal_mode=DELETE files"
         assert not Path(str(f) + "-wal").exists()
     assert _labels(files[0]) == OLDER
@@ -308,12 +333,14 @@ def test_restore_newest_backup(site, monkeypatch, capsys):
     assert not wal.exists() and not shm.exists()
     assert _labels(db) == NEWER
     assert _integrity(db) == [("ok",)]
-    assert _mode(db) == 0o600
+    if os.name != "nt":
+        assert _mode(db) == 0o600
 
     asides = list(site.glob("pre-restore-*"))
     assert len(asides) == 1 and asides[0].is_dir()
     aside = asides[0]
-    assert _mode(aside) == 0o700
+    if os.name != "nt":
+        assert _mode(aside) == 0o700
     assert sorted(p.name for p in aside.iterdir()) == ["recallkeeper.db", "recallkeeper.db-shm", "recallkeeper.db-wal"]
     assert _sha(aside / "recallkeeper.db") == db_hash
     assert _sha(aside / "recallkeeper.db-wal") == wal_hash
@@ -321,7 +348,8 @@ def test_restore_newest_backup(site, monkeypatch, capsys):
     copies = list((site / "backups").glob("pre-restore-*.db"))
     assert len(copies) == 1
     assert copies[0].name == aside.name + ".db"
-    assert _mode(copies[0]) == 0o600
+    if os.name != "nt":
+        assert _mode(copies[0]) == 0o600
     assert copies[0].read_bytes()[18] == 1, "pre-restore copy is a clean DELETE-mode file"
     assert _labels(copies[0]) == LIVE | {"wal-only"}, "the copy includes writes that were in the -wal"
     assert not list(site.glob("restore-staging-*"))
@@ -408,7 +436,10 @@ def test_refused_unclean_copy(site, tmp_path, monkeypatch, capsys, suffix):
 def test_refused_when_file_is_live_db(site, tmp_path, monkeypatch, capsys):
     db = site / "recallkeeper.db"
     link = tmp_path / "link.db"
-    link.symlink_to(db)
+    try:
+        link.symlink_to(db)
+    except OSError:
+        pytest.skip("symlinks unavailable on this system")
     before = _snapshot(site)
     for args in ((db, "--yes"), (link, "--yes"), (db,)):
         code, out = run_cli(monkeypatch, capsys, *args)
@@ -526,8 +557,9 @@ def test_rollback_prints_manual_steps_when_it_cannot_finish(site, monkeypatch, c
     assert code == 1
     assert "AUTOMATIC ROLLBACK DID NOT FINISH" in out
     aside = next(site.glob("pre-restore-*"))
-    assert f"mv -- {db} {site}/restore-failed-" in out
-    assert f"mv -- {aside / 'recallkeeper.db'} {db}" in out
+    q = restore_mod._q
+    assert f"mv -- {q(db)} " in out and "restore-failed-" in out
+    assert f"mv -- {q(aside / 'recallkeeper.db')} {q(db)}" in out
     assert (aside / "recallkeeper.db").exists(), "originals stay aside, never deleted"
     assert _labels(aside / "recallkeeper.db") == LIVE
 

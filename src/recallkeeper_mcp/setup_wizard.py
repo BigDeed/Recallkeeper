@@ -25,7 +25,7 @@ from recallkeeper_mcp.auth import generate_token
 from recallkeeper_mcp.config import Settings, env, load_settings
 
 TRANSPORTS = ("stdio", "http")
-CLIENTS = ("generic", "claude", "codex", "cursor", "grok-bot")
+CLIENTS = ("generic", "claude", "codex", "cursor", "antigravity", "windsurf", "zed", "grok-bot")
 DEFAULT_CLIENT = "generic"
 
 
@@ -59,6 +59,21 @@ CLIENT_SPECS: dict[str, ClientSpec] = {
         "cursor", "Cursor",
         "Add this to .cursor/mcp.json in a project, or the global mcp.json in Cursor settings.",
         bot=("cursor", "Cursor", ()),
+    ),
+    "antigravity": ClientSpec(
+        "antigravity", "Antigravity",
+        "Add this to ~/.gemini/antigravity/mcp_config.json (or your MCP servers config).",
+        bot=("antigravity", "Antigravity", ()),
+    ),
+    "windsurf": ClientSpec(
+        "windsurf", "Windsurf",
+        "Add this to ~/.codeium/windsurf/mcp_config.json.",
+        bot=("windsurf", "Windsurf", ()),
+    ),
+    "zed": ClientSpec(
+        "zed", "Zed",
+        "Add this to your Zed settings.json.",
+        bot=("zed", "Zed", ()),
     ),
     "grok-bot": ClientSpec(
         "grok-bot", "Grok Bot",
@@ -123,14 +138,17 @@ def client_config(client: str, settings: Settings, token: str, transport: str | 
     entry: dict[str, object] = {"command": command, "args": args}
     if extra_env:
         entry["env"] = extra_env
-    return json.dumps({"mcpServers": {"recallkeeper": entry}}, indent=2)
+    top_key = "context_servers" if client == "zed" else "mcpServers"
+    return json.dumps({top_key: {"recallkeeper": entry}}, indent=2)
 
 
 def _http_config(client: str, settings: Settings, token: str) -> str:
     url = _mcp_url(settings)
     auth = {"Authorization": f"Bearer {token}"}
-    if client in ("claude", "cursor"):
+    if client in ("claude", "cursor", "antigravity", "windsurf"):
         return json.dumps({"mcpServers": {"recallkeeper": {"url": url, "headers": auth}}}, indent=2)
+    if client == "zed":
+        return json.dumps({"context_servers": {"recallkeeper": {"url": url, "headers": auth}}}, indent=2)
     if client == "codex":
         return (
             "[mcp_servers.recallkeeper]\n"

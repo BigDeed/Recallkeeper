@@ -100,10 +100,12 @@ def _server_time_zone():
 
     original = os.environ.get("TZ")
     os.environ["TZ"] = "America/New_York"
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
     yield
     if original is None:
         os.environ.pop("TZ", None)
     else:
         os.environ["TZ"] = original
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()

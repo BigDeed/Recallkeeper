@@ -9,6 +9,7 @@ import json
 import math
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -238,7 +239,12 @@ def call_helper(helper, model, mode, prefix_file, suffix_file, state_file,
     helper, model = _pinned(helper) if not isinstance(helper, PinnedFile) else helper, \
         _pinned(model) if not isinstance(model, PinnedFile) else model
     helper.verify(); model.verify()
-    argv = [str(helper.path), "--model", str(model.path), "--mode", mode, "--prefix", str(prefix_file),
+    cmd = (
+        [sys.executable, str(helper.path)]
+        if helper.path.suffix.lower() == ".py"
+        else [str(helper.path)]
+    )
+    argv = [*cmd, "--model", str(model.path), "--mode", mode, "--prefix", str(prefix_file),
             "--suffix", str(suffix_file), "--state", str(state_file), "--max-new", str(max_new),
             "--n-ctx", str(N_CTX), "--prefix-tokens", str(prefix_tokens), "--score-words", SCORE_WORDS,
             "--kv-type", kv_type]

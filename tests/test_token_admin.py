@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -25,8 +26,9 @@ def test_issue_writes_token_and_policy_privately(tmp_path: Path) -> None:
     token = out["token_file"]
     policy = out["policy_file"]
     assert token.exists() and policy.exists()
-    assert _mode(token) == 0o600 and _mode(policy) == 0o600
-    assert _mode(tmp_path / "tokens") == 0o700
+    if os.name != "nt":
+        assert _mode(token) == 0o600 and _mode(policy) == 0o600
+        assert _mode(tmp_path / "tokens") == 0o700
     body = json.loads(policy.read_text())
     assert body["allowed_bots"] == ["claude-code"]
     assert body["write"] is True
@@ -98,7 +100,8 @@ def test_revoke_moves_and_keeps_both_files(tmp_path: Path) -> None:
     assert not out["token_file"].exists() and not out["policy_file"].exists()
     kept = sorted(p.name for p in result["moved_to"].iterdir())
     assert kept == ["juno", "juno.policy.json"]
-    assert _mode(result["moved_to"]) == 0o700
+    if os.name != "nt":
+        assert _mode(result["moved_to"]) == 0o700
 
 
 def test_revoke_refuses_reserved_and_missing(tmp_path: Path) -> None:

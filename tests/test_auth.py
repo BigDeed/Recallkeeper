@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ def _write_token(path: Path, value: str, mode: int = 0o600) -> None:
     path.chmod(mode)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 def test_read_token_file_rejects_group_readable(tmp_path: Path) -> None:
     path = tmp_path / "token"
     _write_token(path, "abc", mode=0o640)
@@ -46,6 +48,7 @@ async def test_verifier_accepts_primary_and_extra(tmp_path: Path) -> None:
     assert rejected is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 def test_tokens_dir_must_be_mode_700(tmp_path: Path) -> None:
     primary = tmp_path / "token"
     tokens_dir = tmp_path / "tokens"
@@ -57,6 +60,7 @@ def test_tokens_dir_must_be_mode_700(tmp_path: Path) -> None:
         read_tokens(primary, tokens_dir)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 def test_extra_token_file_must_be_mode_600(tmp_path: Path) -> None:
     primary = tmp_path / "token"
     tokens_dir = tmp_path / "tokens"
@@ -68,6 +72,7 @@ def test_extra_token_file_must_be_mode_600(tmp_path: Path) -> None:
         read_tokens(primary, tokens_dir)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 def test_verifier_construction_never_raises_on_bad_files(tmp_path: Path) -> None:
     primary = tmp_path / "token"
     tokens_dir = tmp_path / "tokens"

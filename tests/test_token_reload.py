@@ -127,6 +127,7 @@ async def test_unchanged_files_are_not_reloaded(layout, clock, monkeypatch) -> N
     assert calls == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 @pytest.mark.asyncio
 async def test_tokens_dir_755_ignores_extras_not_fleet(layout, clock, caplog) -> None:
     primary, tdir = layout
@@ -143,6 +144,7 @@ async def test_tokens_dir_755_ignores_extras_not_fleet(layout, clock, caplog) ->
     assert await _client(v, CLAUDE) == "claude-code"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 @pytest.mark.asyncio
 async def test_tokens_dir_made_open_after_start_ignores_extras(layout, clock) -> None:
     primary, tdir = layout
@@ -154,6 +156,7 @@ async def test_tokens_dir_made_open_after_start_ignores_extras(layout, clock) ->
     assert await _client(v, FLEET) == "fleet"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 @pytest.mark.asyncio
 async def test_fleet_token_file_640_is_denied_and_unhealthy(layout, clock, caplog) -> None:
     """Choice: a primary token file wider than 600 is DENIED (fail closed, same rule as every
@@ -210,6 +213,7 @@ async def test_g1_rules_survive_reload(layout, clock) -> None:
     assert "pike" not in v.policies
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGHUP signal unavailable on Windows")
 @pytest.mark.asyncio
 async def test_sighup_forces_reload(layout, clock) -> None:
     primary, tdir = layout
@@ -294,6 +298,7 @@ def test_health_valid_token_respects_stats_denied(clock, health_env) -> None:
     assert set(body) == LIVENESS
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 def test_health_ok_false_when_primary_unhealthy(clock, health_env) -> None:
     http, primary, _tdir, _v = health_env
     assert http.get("/health").json()["ok"] is True
@@ -393,6 +398,7 @@ async def test_primary_rewritten_empty_then_fixed(layout, clock) -> None:
     assert v.healthy is True
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file mode enforcement disabled on Windows")
 @pytest.mark.asyncio
 async def test_mode_only_change_with_same_mtime_is_detected(layout, clock) -> None:
     primary, tdir = layout
@@ -423,6 +429,7 @@ async def test_tokens_dir_deleted_and_recreated(layout, clock) -> None:
     assert await _client(v, CLAUDE) == "claude-code"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="os.mkfifo is unavailable on Windows")
 def test_read_token_file_refuses_non_regular(tmp_path: Path) -> None:
     fifo = tmp_path / "pipe"
     os.mkfifo(fifo, 0o600)

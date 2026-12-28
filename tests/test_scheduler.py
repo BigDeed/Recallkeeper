@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
-import types
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -147,42 +146,70 @@ WIN = pytest.mark.skipif(sys.platform == "win32", reason="simulates the non-Wind
 
 @WIN
 def test_windows_lock_backend_works_without_fcntl(tmp_path: Path, monkeypatch) -> None:
-    """On Windows there is no fcntl; the module must import and lock with msvcrt instead."""
-    fake = types.ModuleType("msvcrt")
-    fake.LK_NBLCK, fake.LK_UNLCK = 2, 0
-    # Real msvcrt locks a file region, not a descriptor: a different descriptor on the same
-    # file is refused too. Key the fake on the file identity to model that.
-    held: set[tuple[int, int]] = set()
+    """On Windows there is no fcntl; LockFileEx supports concurrent shared and exclusive locks."""
+    # Model per-file shared reader counts and exclusive owner (keyed by file identity), plus
+    # tracking which descriptors hold which mode.
+    files: dict[tuple[int, int], dict[str, object]] = {}
+    fd_locks: dict[int, tuple[tuple[int, int], bool]] = {}
 
-    def _key(fd: int) -> tuple[int, int]:
+    def _state(key: tuple[int, int]) -> dict[str, object]:
+        return files.setdefault(key, {"readers": 0, "writer": False})
+
+    def _win_open(path: Path) -> int:
+        return os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+
+    def _win_lock(fd: int, *, exclusive: bool) -> bool:
         st = os.fstat(fd)
-        return (st.st_dev, st.st_ino)
-
-    def locking(fd: int, mode: int, _n: int) -> None:
-        key = _key(fd)
-        if mode == fake.LK_NBLCK:
-            if key in held:
-                raise OSError(13, "locked")
-            held.add(key)
+        key = (st.st_dev, st.st_ino)
+        state = _state(key)
+        readers = int(state["readers"])  # type: ignore[arg-type]
+        writer = bool(state["writer"])
+        if exclusive:
+            if writer or readers > 0:
+                return False
+            state["writer"] = True
         else:
-            held.discard(key)
+            if writer:
+                return False
+            state["readers"] = readers + 1
+        fd_locks[fd] = (key, exclusive)
+        return True
 
-    fake.locking = locking  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    def _win_unlock(fd: int) -> None:
+        info = fd_locks.pop(fd, None)
+        if info is None:
+            return
+        key, exclusive = info
+        state = _state(key)
+        if exclusive:
+            state["writer"] = False
+        else:
+            state["readers"] = max(0, int(state["readers"]) - 1)  # type: ignore[arg-type]
+
     monkeypatch.setattr(dblock, "IS_WINDOWS", True)
+    monkeypatch.setattr(dblock, "_win_open", _win_open)
+    monkeypatch.setattr(dblock, "_win_lock", _win_lock)
+    monkeypatch.setattr(dblock, "_win_unlock", _win_unlock)
 
     db = tmp_path / "x.db"
-    fd = dblock.acquire_shared(db)
-    dblock.release(fd)
-    assert held == set()
+    # Two concurrent shared locks succeed together while blocking exclusive.
+    fd1 = dblock.acquire_shared(db)
+    fd2 = dblock.acquire_shared(db)
+    assert dblock.try_exclusive(db) is None
+    dblock.release(fd1)
+    assert dblock.try_exclusive(db) is None
+    dblock.release(fd2)
+    assert fd_locks == {}
 
+    # Exclusive lock blocks both shared and a second exclusive until released.
     lock = dblock.try_exclusive(db)
     assert lock is not None
-    # A second exclusive attempt is refused while the first is held.
     assert dblock.try_exclusive(db) is None
+    with pytest.raises(dblock.RestoreInProgressError):
+        dblock.acquire_shared(db, timeout_s=0.1, poll_s=0.02)
     lock.release()
-    assert held == set()
-    # And it can be taken again once released.
+    assert fd_locks == {}
+
     again = dblock.try_exclusive(db)
     assert again is not None
     again.release()

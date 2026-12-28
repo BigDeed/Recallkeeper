@@ -260,7 +260,7 @@ def cmd_export(_args: argparse.Namespace) -> int:
         store.close()
     try:
         fd = sys.stdout.fileno()
-        if stat.S_ISREG(os.fstat(fd).st_mode):
+        if stat.S_ISREG(os.fstat(fd).st_mode) and hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
     except (AttributeError, OSError, ValueError):
         pass  # stdout is a pipe, a terminal or a capture object
@@ -765,7 +765,10 @@ def main() -> None:
     tok = sub.add_parser("init", help="First-run setup: create the data dir, database and token, then print client config")
     tok.add_argument(
         "--client", default=None,
-        help="Print config for this client: generic (default), claude, codex, cursor, grok-bot",
+        help=(
+            "Print config for this client: generic (default), claude, codex, cursor, "
+            "antigravity, windsurf, zed, grok-bot"
+        ),
     )
     tok.add_argument(
         "--transport", default=None, choices=["stdio", "http"],

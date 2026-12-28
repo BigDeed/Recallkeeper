@@ -70,10 +70,13 @@ def test_grok_bot_config_has_url_auth_and_transport(clean_env: Path) -> None:
 
 def test_claude_and_cursor_configs_use_mcp_servers_shape(clean_env: Path) -> None:
     settings = _settings(clean_env)
-    for client in ("claude", "cursor"):
+    for client in ("claude", "cursor", "antigravity", "windsurf"):
         body = json.loads(setup_wizard.client_config(client, settings, "tok", "http"))
         assert "recallkeeper" in body["mcpServers"]
         assert body["mcpServers"]["recallkeeper"]["url"].endswith("/mcp")
+    zed_http = json.loads(setup_wizard.client_config("zed", settings, "tok", "http"))
+    assert "recallkeeper" in zed_http["context_servers"]
+    assert zed_http["context_servers"]["recallkeeper"]["url"].endswith("/mcp")
 
 
 def test_desktop_clients_get_a_stdio_command_by_default(clean_env: Path) -> None:
@@ -81,9 +84,10 @@ def test_desktop_clients_get_a_stdio_command_by_default(clean_env: Path) -> None
     import sys
 
     settings = _settings(clean_env)
-    for client in ("generic", "claude", "cursor"):
+    for client in ("generic", "claude", "cursor", "antigravity", "windsurf", "zed"):
         text = setup_wizard.client_config(client, settings, "tok-secret")
-        entry = json.loads(text)["mcpServers"]["recallkeeper"]
+        top_key = "context_servers" if client == "zed" else "mcpServers"
+        entry = json.loads(text)[top_key]["recallkeeper"]
         assert entry["command"] == sys.executable, client
         assert entry["args"][-2:] == ["serve", "--stdio"], client
         assert "url" not in entry and "headers" not in entry
@@ -116,12 +120,12 @@ def test_codex_config_is_toml_with_data_dir(clean_env: Path) -> None:
     text = setup_wizard.client_config("codex", settings, "tok")
     assert "[mcp_servers.recallkeeper]" in text
     assert "RECALLKEEPER_DATA_DIR" in text
-    assert str(settings.data_dir) in text
     # The command really is a stdio server: it used to print the HTTP `serve` command here.
     assert '"--stdio"' in text
     import tomllib
 
     parsed = tomllib.loads(text)["mcp_servers"]["recallkeeper"]
+    assert parsed["env"]["RECALLKEEPER_DATA_DIR"] == str(settings.data_dir)
     assert parsed["args"][-1] == "--stdio"
     http = tomllib.loads(setup_wizard.client_config("codex", settings, "tok", "http"))
     assert http["mcp_servers"]["recallkeeper"]["url"].endswith("/mcp")
@@ -195,3 +199,29 @@ def test_init_survives_a_filesystem_without_posix_modes(clean_env: Path, monkeyp
     code = setup_wizard.run_init("generic", quiet=True)
     assert code == 0
     assert (clean_env / "token").read_text(encoding="utf-8").strip()
+
+
+def test_new_agent_presets_register_bot_id_on_init(clean_env: Path, capsys) -> None:
+    for idx, client in enumerate(("antigravity", "windsurf", "zed")):
+        data = clean_env / f"c{idx}"
+        profile = data / "profile.toml"
+        import os
+
+        old_d = os.environ.get("RECALLKEEPER_DATA_DIR")
+        old_p = os.environ.get("RECALLKEEPER_PROFILE")
+        os.environ["RECALLKEEPER_DATA_DIR"] = str(data)
+        os.environ["RECALLKEEPER_PROFILE"] = str(profile)
+        try:
+            assert setup_wizard.run_init(client, quiet=False) == 0
+            out = capsys.readouterr().out
+            assert f'source_bot "{client}"' in out
+            assert f"[bots.{client}]" in profile.read_text(encoding="utf-8")
+        finally:
+            if old_d is None:
+                os.environ.pop("RECALLKEEPER_DATA_DIR", None)
+            else:
+                os.environ["RECALLKEEPER_DATA_DIR"] = old_d
+            if old_p is None:
+                os.environ.pop("RECALLKEEPER_PROFILE", None)
+            else:
+                os.environ["RECALLKEEPER_PROFILE"] = old_p

@@ -28,17 +28,23 @@ SERVER = [sys.executable, "-m", "recallkeeper_mcp.entry", "serve", "--stdio"]
 
 
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
-    return {
+    env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path / "home"),
+        "USERPROFILE": str(tmp_path / "home"),
+        "PYTHONUTF8": "1",
         "HF_HUB_OFFLINE": "1",
         "RECALLKEEPER_DATA_DIR": str(tmp_path / "fresh"),
         "RECALLKEEPER_PROFILE": os.environ["RECALLKEEPER_PROFILE"],
         "RECALLKEEPER_BACKGROUND_JOBS": "0",
         # Every tool, so these tests can call stats; the core default has its own test below.
         "RECALLKEEPER_TOOLSETS": "all",
-        **extra,
     }
+    for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    env.update(extra)
+    return env
 
 
 async def _session(env: dict[str, str], calls: list[tuple[str, dict]]) -> tuple[str, list[tuple[bool, str]]]:

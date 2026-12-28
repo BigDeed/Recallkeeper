@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 
@@ -127,6 +128,7 @@ def test_rollback_writes_private_pre_rollback_backup(
     assert len(backups) == 4
     assert any(n.endswith("-v8.db") for n in names) and any(n.endswith("-v7.db") for n in names)
     for b in backups:
-        assert stat.S_IMODE(b.stat().st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(b.stat().st_mode) == 0o600
         assert b.stat().st_size > 0
     store.close()

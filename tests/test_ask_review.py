@@ -5,9 +5,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import random
-from datetime import date, timezone
+from datetime import date, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
@@ -22,7 +22,14 @@ from recallkeeper_mcp.store import MemoryStore
 from .test_ask_brief import NOW, TODAY, bow, day, disabled, item
 from .test_cards import add_conflict
 
-NY = ZoneInfo("America/New_York")
+def _tz(key: str, fallback_hours: int) -> timezone | ZoneInfo:
+    try:
+        return ZoneInfo(key)
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=fallback_hours))
+
+
+NY = _tz("America/New_York", -5)
 PERSONS = frozenset({"iris", "remy", "tessa", "robin"})
 
 
@@ -196,7 +203,7 @@ def test_a_note_written_at_9_pm_counts_as_that_local_day(store: MemoryStore) -> 
 def test_a_date_in_the_text_is_kept_as_written(store: MemoryStore) -> None:
     store.remember("Iris school play was on 2026-11-17", "fact", "juno",
                    created_at="2026-11-18T23:30:00+00:00")
-    out = store.ask("Iris school play yesterday", today=TODAY, tz=ZoneInfo("Asia/Tokyo"))
+    out = store.ask("Iris school play yesterday", today=TODAY, tz=_tz("Asia/Tokyo", 9))
     assert out["answer"] and "school play" in out["answer"]
 
 
@@ -524,7 +531,13 @@ def test_cards_ask_and_brief_show_one_local_day(store: MemoryStore) -> None:
 
     original = os.environ.get("TZ")
     os.environ["TZ"] = "America/New_York"
-    time.tzset()
+    if hasattr(time, "tzset"):
+        time.tzset()
+    else:
+        from datetime import datetime, timedelta, timezone
+
+        if datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc).astimezone().utcoffset() != timedelta(hours=-5):
+            pytest.skip("requires America/New_York system time zone")
     try:
         # 02:00 UTC on Nov 18 is 9 pm on Nov 17 in New York.
         a = store.remember("Tessa Marlow phone is 555-111-2222", "fact", "juno",
@@ -541,7 +554,8 @@ def test_cards_ask_and_brief_show_one_local_day(store: MemoryStore) -> None:
             os.environ.pop("TZ", None)
         else:
             os.environ["TZ"] = original
-        time.tzset()
+        if hasattr(time, "tzset"):
+            time.tzset()
 
 
 
