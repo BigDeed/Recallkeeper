@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 0.3.0.
+Version 0.4.0.
 
 ## Quick start (any OS, about a minute)
 
@@ -75,6 +75,34 @@ uv run recallkeeper init --client claude --transport http   # any client over HT
 
 An installed copy also provides `recallkeeper-mcp`, the stdio server as a single command with no
 arguments, for clients that take just a command name.
+
+### Zero-clone setup with `uvx`
+
+If you have [uv](https://docs.astral.sh/uv/) and only need a desktop `stdio` client, you can
+run Recallkeeper straight from the tagged release without cloning the repository:
+
+```bash
+uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.0" recallkeeper init --client claude --owner-name "Your Name"
+```
+
+```json
+{
+  "mcpServers": {
+    "recallkeeper": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/bigdeed/recallkeeper@v0.4.0",
+        "recallkeeper-mcp"
+      ]
+    }
+  }
+}
+```
+
+Use `"--from", "recallkeeper-mcp"` the same way when installing from a Python package index;
+cloning and running `uv sync` remains recommended for a shared HTTP server or OS background
+timers.
 
 ### Shared server over HTTP
 
