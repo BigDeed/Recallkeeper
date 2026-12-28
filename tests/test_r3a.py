@@ -70,9 +70,13 @@ def test_brief_items_and_text_lines_carry_date_and_author(any_store: MemoryStore
 
 
 def test_text_day_is_the_local_day_of_when(store: MemoryStore) -> None:
-    from zoneinfo import ZoneInfo
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-    ny = ZoneInfo("America/New_York")
+    try:
+        ny = ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError:
+        ny = timezone(timedelta(hours=-5))
     # 02:00 UTC on Nov 12 is 9 pm on Nov 11 in New York.
     store.remember("Amos tried the new ramen place", "fact", "amos",
                    created_at="2026-11-12T02:00:00+00:00")
