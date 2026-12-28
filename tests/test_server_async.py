@@ -1,4 +1,4 @@
-"""Tools run store work on a worker thread, one call at a time, off the event loop."""
+"""Tools run store work off the event loop: writes serialized, reads concurrent over WAL."""
 
 from __future__ import annotations
 
@@ -87,37 +87,59 @@ async def test_slow_store_call_does_not_stall_event_loop(mcp, bow_store, monkeyp
     assert ticks >= 15  # a blocked loop would tick about once
 
 
-async def test_store_calls_never_overlap(mcp, bow_store, monkeypatch) -> None:
-    state = {"inside": 0, "max": 0}
+async def test_writes_never_overlap_and_reads_run_concurrently(mcp, bow_store, monkeypatch) -> None:
+    write_state = {"inside": 0, "max": 0}
+    read_state = {"inside": 0, "max": 0}
     guard = threading.Lock()
+    read_ids: list[str] = []
 
-    def wrap(name: str) -> None:
+    def wrap_write(name: str) -> None:
         real = getattr(bow_store, name)
 
         def inner(*a, **kw):
             with guard:
-                state["inside"] += 1
-                state["max"] = max(state["max"], state["inside"])
-                assert state["inside"] == 1, "store re-entered by two threads"
+                write_state["inside"] += 1
+                write_state["max"] = max(write_state["max"], write_state["inside"])
+                assert write_state["inside"] == 1, "write re-entered by two threads"
             try:
                 time.sleep(0.03)
                 return real(*a, **kw)
             finally:
                 with guard:
-                    state["inside"] -= 1
+                    write_state["inside"] -= 1
 
         monkeypatch.setattr(bow_store, name, inner)
 
-    wrap("remember_detailed")
-    wrap("recall")
-    calls = []
-    for i in range(6):
-        calls.append(
-            _call(mcp, "remember", {"content": f"note number {i}", "kind": "fact", "source_bot": "juno"})
-        )
-        calls.append(_call(mcp, "recall", {"query": "note"}))
-    await asyncio.gather(*calls)
-    assert state["max"] == 1
+    real_recall = bow_store._recall_locked
+
+    def wrapped_recall(*a, **kw):
+        with guard:
+            read_state["inside"] += 1
+            read_state["max"] = max(read_state["max"], read_state["inside"])
+        try:
+            time.sleep(0.06)
+            return real_recall(*a, **kw)
+        finally:
+            with guard:
+                read_state["inside"] -= 1
+
+    wrap_write("remember_detailed")
+    wrap_write("forget")
+    monkeypatch.setattr(bow_store, "_recall_locked", wrapped_recall)
+
+    seed = await _call(mcp, "remember", {"content": "seed note alpha", "kind": "fact", "source_bot": "juno"})
+    read_ids.append(seed["id"])
+    write_calls = [
+        _call(mcp, "remember", {"content": f"note number {i}", "kind": "fact", "source_bot": "juno"})
+        for i in range(5)
+    ]
+    write_calls.append(_call(mcp, "forget", {"id": read_ids[0], "reason": "cleanup", "source_bot": "juno"}))
+    read_calls = [_call(mcp, "recall", {"query": "note"}) for _ in range(5)]
+    results = await asyncio.gather(*write_calls, *read_calls)
+    assert write_state["max"] == 1
+    assert read_state["max"] >= 2
+    for res in results[-5:]:
+        assert isinstance(res["results"], list)
 
 
 async def test_recall_items_have_score_cosine_matched_by(mcp) -> None:

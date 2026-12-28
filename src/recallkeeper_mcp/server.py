@@ -307,16 +307,23 @@ def _register_tools(
     def _effective_denied(policy: Any) -> frozenset[str]:
         return policy.tools_denied | (frozenset({"review_cards"}) - effective_tools(registered, policy))
 
-    # One store call at a time, on a worker thread, so a slow call (embedding, ingest, audit)
-    # never blocks the event loop or /health. begin_tool and the policy checks stay on the loop.
-    db_limiter = anyio.CapacityLimiter(1)
+    # Read calls run concurrently over pooled read-only WAL connections while writes stay
+    # serialized on one worker thread. Neither holds store.exclusive(), so reads proceed
+    # even while a writer computes an embedding or commits a transaction.
+    read_limiter = anyio.CapacityLimiter(8)
+    write_limiter = anyio.CapacityLimiter(1)
 
-    async def _db(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    async def _db_read(fn: Any, *args: Any, **kwargs: Any) -> Any:
         def work() -> Any:
-            with store.exclusive():
-                return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
 
-        return await anyio.to_thread.run_sync(work, limiter=db_limiter)
+        return await anyio.to_thread.run_sync(work, limiter=read_limiter)
+
+    async def _db_write(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        def work() -> Any:
+            return fn(*args, **kwargs)
+
+        return await anyio.to_thread.run_sync(work, limiter=write_limiter)
 
     async def health(request: Request) -> JSONResponse:
         assert verifier is not None  # registered for HTTP only, see below
@@ -344,8 +351,8 @@ def _register_tools(
             return JSONResponse(body)
         if "stats" in policy.tools_denied:
             return JSONResponse(body)
-        # Same data and scope as the stats tool, through _db (worker thread, store lock).
-        data = await _db(
+        # Same data and scope as the stats tool, through _db_read (worker thread, WAL reader).
+        data = await _db_read(
             store.stats, viewer=resolve_as_bot(policy, None), client_id=policy.client_id
         )
         data["ok"] = body["ok"]
@@ -390,7 +397,7 @@ def _register_tools(
             session_ttl_hours=settings.session_ttl_hours,
         )
         with call_scope(project, session):
-            out = await _db(
+            out = await _db_write(
                 store.remember_detailed,
                 content=content,
                 kind=kind,
@@ -428,7 +435,7 @@ def _register_tools(
         enforce_allowed_bot(policy, viewer, "as_bot")
         _validate_bounded_text(query, settings, allow_empty=True)
         with call_scope(resolve_project(policy, project), parse_session(session)):
-            results = await _db(
+            results = await _db_read(
                 store.recall,
                 query=query,
                 limit=limit,
@@ -460,7 +467,7 @@ def _register_tools(
         enforce_allowed_bot(policy, viewer, "as_bot")
         _validate_bounded_text(question, settings, allow_empty=True)
         with call_scope(resolve_project(policy, project), parse_session(session)):
-            out = await _db(
+            out = await _db_read(
                 store.ask,
                 question,
                 entity=entity,
@@ -486,7 +493,7 @@ def _register_tools(
         if topic is not None:
             _validate_bounded_text(topic, settings, allow_empty=True)
         with call_scope(resolve_project(policy, project), parse_session(session)):
-            return await _db(
+            return await _db_read(
                 store.brief,
                 viewer=viewer,
                 client_id=policy.client_id,
@@ -514,7 +521,7 @@ def _register_tools(
             raise ScopeError("bubble needs a project.")
         name = resolve_project(policy, project)
         with call_scope(name, None):
-            return await _db(
+            return await _db_read(
                 store.bubble,
                 project=name,
                 topic=topic,
@@ -538,7 +545,7 @@ def _register_tools(
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
         return {
-            "decisions": await _db(
+            "decisions": await _db_read(
                 store.decisions,
                 subject=subject,
                 since=since,
@@ -565,7 +572,7 @@ def _register_tools(
         enforce_allowed_bot(policy, source_bot, "source_bot")
         provenance = strip_owner_words_if_needed(policy, provenance, source_bot, source_ref)
         _validate_content(new_content, settings)
-        out = await _db(
+        out = await _db_write(
             store.supersede_detailed,
             old_id=old_id,
             new_content=new_content,
@@ -585,7 +592,7 @@ def _register_tools(
         policy = begin_tool("forget", write=True)
         enforce_allowed_bot(policy, source_bot, "source_bot")
         _validate_content(reason, settings)
-        out = await _db(
+        out = await _db_write(
             store.forget, memory_id=id, reason=reason, source_bot=source_bot,
             client_id=policy.client_id, rejected=bool(rejected),
         )
@@ -598,7 +605,7 @@ def _register_tools(
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
         return {
-            "chain": await _db(store.history, id, viewer=viewer, client_id=policy.client_id),
+            "chain": await _db_read(store.history, id, viewer=viewer, client_id=policy.client_id),
         }
 
     @tool()
@@ -607,7 +614,7 @@ def _register_tools(
         policy = begin_tool("about")
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(
+        return await _db_read(
             store.about, entity, viewer=viewer, limit=limit, client_id=policy.client_id
         )
 
@@ -616,7 +623,7 @@ def _register_tools(
         """List known entities (people and things) with aliases and active memory counts. Counts only include memories your token may see."""
         policy = begin_tool("entities")
         viewer = resolve_as_bot(policy, None)
-        return {"entities": await _db(store.list_entities, viewer=viewer, client_id=policy.client_id)}
+        return {"entities": await _db_read(store.list_entities, viewer=viewer, client_id=policy.client_id)}
 
     @tool()
     async def add_entity(
@@ -628,7 +635,7 @@ def _register_tools(
         """Create an entity (type person, thing or org) and link existing memories that mention its name or aliases."""
         policy = begin_tool("add_entity", write=True)
         viewer = resolve_as_bot(policy, None)
-        return await _db(
+        return await _db_write(
             store.add_entity,
             name, type, aliases, description, viewer=viewer, client_id=policy.client_id
         )
@@ -646,7 +653,7 @@ def _register_tools(
         Resyncs memory links for affected memories. dry_run returns a preview without writing to the database. It needs a token that may write, because the preview shows which memories would be linked."""
         policy = begin_tool("update_entity", write=True)
         viewer = resolve_as_bot(policy, None)
-        return await _db(
+        return await _db_write(
             store.update_entity,
             entity,
             name=name,
@@ -671,7 +678,7 @@ def _register_tools(
         policy = begin_tool("timeline")
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(
+        return await _db_read(
             store.timeline,
             subject,
             from_date,
@@ -702,7 +709,7 @@ def _register_tools(
                 policy, row.get("provenance"), item_bot or None, row.get("source_ref")
             )
             cleaned.append(row)
-        return await _db(
+        return await _db_write(
             store.ingest,
             cleaned, default_bot=source_bot, dry_run=dry_run, client_id=policy.client_id
         )
@@ -712,7 +719,7 @@ def _register_tools(
         """Run the contradiction and stale-memory audit now. It only writes flags to the review queue and never changes a memory."""
         policy = begin_tool("run_audit", write=True)
         viewer = resolve_as_bot(policy, None)
-        return await _db(store.run_audit, trigger="tool", viewer=viewer, client_id=policy.client_id)
+        return await _db_write(store.run_audit, trigger="tool", viewer=viewer, client_id=policy.client_id)
 
     @tool()
     async def review_queue(
@@ -726,7 +733,7 @@ def _register_tools(
         policy = begin_tool("review_queue")
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(
+        return await _db_read(
             store.review_queue,
             status=status,
             flag_type=flag_type,
@@ -746,7 +753,7 @@ def _register_tools(
         """Mark a review item dismissed, resolved or reopen. This only updates the review queue. To change a memory, call supersede or forget afterwards, and only with the owner's OK."""
         policy = begin_tool("resolve_review", write=True)
         enforce_allowed_bot(policy, resolved_by, "resolved_by")
-        return await _db(
+        return await _db_write(
             store.resolve_review,
             id, resolution, note, resolved_by, client_id=policy.client_id
         )
@@ -761,7 +768,7 @@ def _register_tools(
         policy = begin_tool("review_cards")
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(
+        return await _db_read(
             store.review_cards,
             limit=limit,
             include_info=include_info,
@@ -785,7 +792,7 @@ def _register_tools(
             _validate_content(new_text, settings)
         if note:
             _validate_bounded_text(note, settings, allow_empty=True)
-        return await _db(
+        return await _db_write(
             store.answer_card,
             card_id,
             choice,
@@ -807,7 +814,7 @@ def _register_tools(
         policy = begin_tool("set_sensitivity", write=True)
         enforce_allowed_bot(policy, as_bot, "as_bot")
         _validate_content(reason or "-", settings)
-        return await _db(
+        return await _db_write(
             store.set_sensitivity,
             id, sensitivity, as_bot, reason, client_id=policy.client_id
         )
@@ -825,7 +832,7 @@ def _register_tools(
         policy = begin_tool("feedback", write=True)
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(
+        return await _db_write(
             store.feedback, rating, about, confidence=confidence, memory_id=memory_id, note=note,
             viewer=viewer, client_id=policy.client_id,
         )
@@ -840,7 +847,7 @@ def _register_tools(
         policy = begin_tool("receipts")
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(store.receipts, limit=limit, kind=kind, viewer=viewer, client_id=policy.client_id)
+        return await _db_read(store.receipts, limit=limit, kind=kind, viewer=viewer, client_id=policy.client_id)
 
     @tool()
     async def undo(receipt_id: str, as_bot: str | None = None) -> dict[str, Any]:
@@ -848,7 +855,7 @@ def _register_tools(
         policy = begin_tool("undo", write=True)
         viewer = resolve_as_bot(policy, as_bot)
         enforce_allowed_bot(policy, viewer, "as_bot")
-        return await _db(store.undo, receipt_id, client_id=policy.client_id, viewer=viewer)
+        return await _db_write(store.undo, receipt_id, client_id=policy.client_id, viewer=viewer)
 
     @tool()
     def bots() -> dict[str, list[dict]]:
@@ -861,7 +868,7 @@ def _register_tools(
         """Counts by kind and bot, database size, embedding model, version. Counts only include memories your token may see. db_size_bytes is null for any token but the fleet token."""
         policy = begin_tool("stats")
         viewer = resolve_as_bot(policy, None)
-        data = await _db(store.stats, viewer=viewer, client_id=policy.client_id)
+        data = await _db_read(store.stats, viewer=viewer, client_id=policy.client_id)
         data["version"] = __version__
         return data
 

@@ -5,6 +5,41 @@ sees differently.
 
 ## Unreleased
 
+### `store.py` decomposition and concurrent WAL read pool
+
+**What and why.**
+- **Concurrent WAL read pool (`store.py`, `server.py`):** Added a pooled read-only WAL
+  connection path (`?mode=ro`, `PRAGMA query_only=ON`, up to 8 pooled connections) behind
+  `_read_scope()` and a fair readers-vs-`exclusive()` gate, plus per-connection read cache
+  buckets. Replaced the server's single `CapacityLimiter(1)` + `store.exclusive()` wrapper
+  with `read_limiter = CapacityLimiter(8)` (`_db_read`) and `write_limiter =
+  CapacityLimiter(1)` (`_db_write`) so read tools (`recall`, `ask`, `brief`, `bubble`,
+  `decisions`, `history`, `about`, `entities`, `timeline`, `review_queue`, `review_cards`,
+  `receipts`, `stats`, `/health`) run concurrently and never wait behind slow write
+  embeddings or write transactions.
+- **Copy-on-write `VectorSnapshot` (`vector_index.py`):** Added immutable, lock-free
+  `VectorSnapshot` views sharing the active matrix slice with zero copy on appends and
+  copy-on-write on active-row overwrites/drops. Keyed `PRAGMA data_version` tracking by
+  `id(conn)` so alternating pooled read connections never ping-pong or trigger unnecessary
+  resyncs.
+- **Modular `store.py` (`store_locks.py`, `store_fts.py`, `store_search.py`,
+  `store_bubbles.py`, `store_maintenance.py`, `store.py`):** Split the 4,414-line
+  `store.py` into focused internal mixins while preserving `store.py` below 2,000 lines,
+  keeping the `"recallkeeper_mcp.store"` logger name, and re-exporting every historically
+  imported symbol.
+
+**Files.** `src/recallkeeper_mcp/vector_index.py`, `src/recallkeeper_mcp/store_locks.py`,
+`src/recallkeeper_mcp/store_fts.py`, `src/recallkeeper_mcp/store_search.py`,
+`src/recallkeeper_mcp/store_bubbles.py`, `src/recallkeeper_mcp/store_maintenance.py`,
+`src/recallkeeper_mcp/store.py`, `src/recallkeeper_mcp/server.py`,
+`tests/test_server_async.py`, `tests/test_concurrent_wal_reads.py`, `CHANGELOG.md`.
+
+**Tests and risks.** Added `tests/test_concurrent_wal_reads.py` covering `VectorSnapshot`
+copy-on-write invariants, parallel WAL reader overlap across distinct pooled connections,
+non-blocking reads during slow write embeddings, concurrent `hard_purge` + `recall` safety,
+and legacy re-exports. Updated `tests/test_server_async.py` to assert serialized writes and
+concurrent reads. No schema migration and no `core` tool schema changes.
+
 ### Second-pass `ask`, project summaries, singleton `goal` compaction, `upkeep --preview`, and hard LLM eval tier
 
 **What and why.**
