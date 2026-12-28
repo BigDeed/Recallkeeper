@@ -43,25 +43,35 @@ def stub():
     srv.server_close()
 
 
+def _base_env(home: Path) -> dict[str, str]:
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+        "PYTHONUTF8": "1",
+    }
+    for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
 @pytest.fixture
 def env(tmp_path, stub):
     data = tmp_path / "data"
     (data / "backups").mkdir(parents=True)
     (data / "backups" / "recallkeeper-20260101T000000Z.db").write_bytes(HDR)
     (data / "token").write_text(TOKEN + "\n")
-    env = {
-        "PATH": os.environ["PATH"],
-        "HOME": str(tmp_path),
-        "USERPROFILE": str(tmp_path),
-        "PYTHONUTF8": "1",
-        "RECALLKEEPER_DATA_DIR": str(data),
-        "RECALLKEEPER_HEALTH_URL": stub["url"],
-        "RECALLKEEPER_MIN_FREE_MB": "1",
-    }
-    for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
-        if key in os.environ:
-            env[key] = os.environ[key]
-    return env
+    out = _base_env(tmp_path)
+    out.update(
+        {
+            "RECALLKEEPER_DATA_DIR": str(data),
+            "RECALLKEEPER_HEALTH_URL": stub["url"],
+            "RECALLKEEPER_MIN_FREE_MB": "1",
+        }
+    )
+    return out
 
 
 def check(env):
@@ -246,15 +256,16 @@ def test_legacy_env_is_enough_for_a_healthy_check(tmp_path, stub):
     (data / "backups").mkdir(parents=True)
     (data / "backups" / "neuralink-20260101T000000Z.db").write_bytes(HDR)
     (data / "token").write_text(TOKEN + "\n")
-    env = {
-        "PATH": os.environ["PATH"],
-        "HOME": str(tmp_path / "home"),
-        "NEURALINK_DATA_DIR": str(data),
-        "NEURALINK_HEALTH_URL": stub["url"],
-        "NEURALINK_TOKEN_FILE": str(data / "token"),
-        "NEURALINK_MIN_FREE_MB": "1",
-        "NEURALINK_PORT": "1",
-    }
+    env = _base_env(tmp_path / "home")
+    env.update(
+        {
+            "NEURALINK_DATA_DIR": str(data),
+            "NEURALINK_HEALTH_URL": stub["url"],
+            "NEURALINK_TOKEN_FILE": str(data / "token"),
+            "NEURALINK_MIN_FREE_MB": "1",
+            "NEURALINK_PORT": "1",
+        }
+    )
     rc, out = check(env)
     assert rc == 0 and out["problems"] == [], out
     assert stub["auth"] == "Bearer " + TOKEN
@@ -267,12 +278,13 @@ def test_healthcheck_uses_legacy_default_data_dir(tmp_path, stub):
     (data / "neuralink.db").write_bytes(HDR)
     (data / "backups").mkdir()
     (data / "backups" / "neuralink-20260101T000000Z.db").write_bytes(HDR)
-    env = {
-        "PATH": os.environ["PATH"],
-        "HOME": str(home),
-        "RECALLKEEPER_HEALTH_URL": stub["url"],
-        "RECALLKEEPER_MIN_FREE_MB": "1",
-    }
+    env = _base_env(home)
+    env.update(
+        {
+            "RECALLKEEPER_HEALTH_URL": stub["url"],
+            "RECALLKEEPER_MIN_FREE_MB": "1",
+        }
+    )
     rc, out = check(env)
     assert rc == 0 and out["problems"] == [], out
 

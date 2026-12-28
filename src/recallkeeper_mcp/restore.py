@@ -362,8 +362,9 @@ def _file_problem(source: Path, db: Path) -> str | None:
     return None
 
 
-def _port_problem(host: str, port: int, timeout_s: float = 2.0) -> str | None:
+def _port_problem(host: str, port: int, timeout_s: float = 5.0) -> str | None:
     """None when a TCP connect to host:port is refused (nothing listens). Port only in messages."""
+    # Windows loopback RST can take slightly over 2 seconds before raising ConnectionRefusedError.
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}.get(host, host)
     try:
         with socket.create_connection((target, port), timeout=timeout_s):

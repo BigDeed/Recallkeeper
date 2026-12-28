@@ -662,6 +662,7 @@ def test_serve_exits_2_with_one_sentence(tmp_path: Path) -> None:
     assert not db.exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows prevents renaming an open database file")
 def test_health_reports_database_present(tmp_data: Path) -> None:
     from starlette.testclient import TestClient
 

@@ -120,12 +120,12 @@ def test_codex_config_is_toml_with_data_dir(clean_env: Path) -> None:
     text = setup_wizard.client_config("codex", settings, "tok")
     assert "[mcp_servers.recallkeeper]" in text
     assert "RECALLKEEPER_DATA_DIR" in text
-    assert str(settings.data_dir) in text
     # The command really is a stdio server: it used to print the HTTP `serve` command here.
     assert '"--stdio"' in text
     import tomllib
 
     parsed = tomllib.loads(text)["mcp_servers"]["recallkeeper"]
+    assert parsed["env"]["RECALLKEEPER_DATA_DIR"] == str(settings.data_dir)
     assert parsed["args"][-1] == "--stdio"
     http = tomllib.loads(setup_wizard.client_config("codex", settings, "tok", "http"))
     assert http["mcp_servers"]["recallkeeper"]["url"].endswith("/mcp")
