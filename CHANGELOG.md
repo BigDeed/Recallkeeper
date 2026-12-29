@@ -5,6 +5,35 @@ sees differently.
 
 ## Unreleased
 
+### Bubble handoffs keep room for project details
+
+**What and why.** A bubble's core used to include every shared owner rule that had no
+subject, so general rules filled the budget before any project details. Core was also
+packed before details with no share reserved, and a `current-state` note was not treated
+as resumption evidence. Now a shared rule with no subject joins a bubble only when its
+subject equals the project or topic, or it is tagged `global` or with the project name.
+Details are reserved about half the budget, and either side may use space the other leaves
+empty. `current-state` is a bubble priority tag, ordered after `goal` and before `blocker`.
+
+**Files.** `src/recallkeeper_mcp/bubbles.py`, `src/recallkeeper_mcp/store_bubbles.py`,
+`docs/memory-bubbles.md`, `tests/test_bubbles.py`,
+`tests/test_scopes.py`, `tests/test_bubble_handoff_space.py`.
+
+**Tests.** New tests cover the subjectless rule, the `global`, project-tag and subject
+matches, the half share when core is large, both sides using leftover space, the minimum
+budget, and the `current-state` order. Existing fixtures that relied on a subjectless rule
+now tag that rule `global`.
+
+**Risks.** A shared rule that was meant for every bubble but has no subject and no `global`
+tag no longer appears in bubbles; tag it `global` to keep it. A long core can now lose items
+that used to fit when details need their share. The response shape is unchanged. The cursor
+hashes the rendered items, so a bubble whose content changes returns a full result instead
+of `unchanged` for an older `since` cursor.
+
+**Bot-visible behavior.** Bubbles can show project goal, current state, blockers, failed
+attempts and next steps at the default budget. Recall, ask and brief are unchanged; project
+brief still uses its own priority tags.
+
 ## 0.4.2
 
 ### Comprehensive `v0.4.1` security, concurrency, data-integrity, and cross-platform bug audit (72 fixes)

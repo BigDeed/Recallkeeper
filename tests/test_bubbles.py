@@ -100,7 +100,7 @@ def test_bubble_is_read_only_and_deterministic(store: MemoryStore) -> None:
 def test_core_keeps_old_owner_rules_and_decisions(store: MemoryStore) -> None:
     """Stable governed material is not a recency contest: a rule from
     long before every project row still leads, rules before decisions."""
-    _owner_rule(store, "Never water the seedlings at night", "rule", days_ago=90)
+    _owner_rule(store, "Never water the seedlings at night", "rule", days_ago=90, tags=["global"])
     _owner_rule(store, "Seedlings go out in May not April", "decision", days_ago=80, subject="tomato seedlings")
     for n in range(6):
         _project(store, f"Tomato seedlings note number {n} about watering cans", created_at=_ago(n))
@@ -113,7 +113,7 @@ def test_core_keeps_old_owner_rules_and_decisions(store: MemoryStore) -> None:
 
 
 def test_shared_owner_rules_apply_but_shared_notes_do_not(store: MemoryStore) -> None:
-    _owner_rule(store, "Always label the seed trays")
+    _owner_rule(store, "Always label the seed trays", tags=["global"])
     store.remember("A shared tomato fact that is not governed", "fact", "pike")
     store.remember("A shared note about tomato seedlings", "fact", "pike", tags=["blocker"])
     out = _bubble(store)
@@ -133,9 +133,9 @@ def test_project_owner_decision_is_core(store: MemoryStore) -> None:
 
 
 def test_budget_packs_whole_items_and_reports_partial(store: MemoryStore) -> None:
-    _owner_rule(store, "Rule one: " + "keep the gate shut " * 10)
-    _owner_rule(store, "Rule two: " + "label every tray " * 10, days_ago=20)
-    _owner_rule(store, "Rule three: " + "water before noon " * 10, days_ago=10)
+    _owner_rule(store, "Rule one: " + "keep the gate shut " * 10, tags=["global"])
+    _owner_rule(store, "Rule two: " + "label every tray " * 10, days_ago=20, tags=["global"])
+    _owner_rule(store, "Rule three: " + "water before noon " * 10, days_ago=10, tags=["global"])
     out = _bubble(store, budget=512)
     assert compact_size(out) <= 512
     assert out["status"] == "partial" and out["follow_up"]
@@ -304,8 +304,9 @@ def test_pending_flag_marks_only_wholly_eligible_conflicts(store: MemoryStore) -
 
 def test_shared_rules_must_apply_to_the_project(store: MemoryStore) -> None:
     """Shared is a visibility class, not a relevance claim: an unrelated
-    shared decision stays out, while a general rule, a rule on the
-    topic's subject and a project-tagged rule join, after project rows."""
+    shared decision and a shared rule with no subject stay out, while a
+    rule on the topic's subject and a project-tagged rule join, after
+    project rows."""
     _owner_rule(store, "The car gets serviced every spring", "decision", subject="car care")
     _owner_rule(store, "Always wash hands before handling seeds", "rule")
     _owner_rule(store, "Tomato seedlings need light all day", "rule", subject="tomato seedlings")
@@ -317,7 +318,6 @@ def test_shared_rules_must_apply_to_the_project(store: MemoryStore) -> None:
     out = _bubble(store)
     assert _texts(out["core"]) == [
         "Beds are numbered from the gate",
-        "Always wash hands before handling seeds",
         "Tomato seedlings need light all day",
         "Compost goes on the north bed",
     ]
@@ -377,7 +377,7 @@ def test_blank_subject_shared_decision_needs_a_tag(store: MemoryStore) -> None:
     _owner_rule(store, "Buy the blue trays not the red ones", "decision")
     _owner_rule(store, "Buy the green trays", "decision", tags=["garden"])
     out = _bubble(store)
-    assert _texts(out["core"]) == ["Always label the seed trays", "Buy the green trays"]
+    assert _texts(out["core"]) == ["Buy the green trays"]
 
 
 def test_ranked_overflow_is_partial(store: MemoryStore) -> None:
@@ -402,8 +402,8 @@ def test_sentinel_row_marks_a_conflict_without_being_shown(store: MemoryStore) -
 
 
 def test_a_fitting_core_rule_survives_its_follow_up(store: MemoryStore) -> None:
-    _owner_rule(store, "Critical rule: " + "keep the gate shut and label every tray. " * 5)
-    _owner_rule(store, "Second rule: " + "a much longer rule that cannot also fit here. " * 12, days_ago=20)
+    _owner_rule(store, "Critical rule: " + "keep the gate shut and label every tray. " * 5, tags=["global"])
+    _owner_rule(store, "Second rule: " + "a much longer rule that cannot also fit here. " * 12, days_ago=20, tags=["global"])
     out = _bubble(store, budget=512)
     assert compact_size(out) <= 512
     assert len(out["core"]) == 1 and out["core"][0]["text"].startswith("Critical rule:")
@@ -448,7 +448,7 @@ def test_review_cards_denial_skips_pending_flags(store: MemoryStore) -> None:
 
 
 def test_denied_parts_are_left_out(store: MemoryStore) -> None:
-    _owner_rule(store, "Never water the seedlings at night")
+    _owner_rule(store, "Never water the seedlings at night", tags=["global"])
     _project(store, "Water the tomato seedlings twice a week")
     out = _bubble(store, denied=frozenset({"decisions"}))
     assert out["core"] == [] and out["details"]
@@ -504,7 +504,7 @@ def test_bad_or_mismatched_since_rebuilds_full(bow_store: MemoryStore) -> None:
         out = _bubble(bow_store, since=bad)
         assert out["mode"] == "full"
         assert out["details"]
-    _owner_rule(bow_store, "Never water the seedlings at night")
+    _owner_rule(bow_store, "Never water the seedlings at night", tags=["global"])
     changed = _bubble(bow_store, since=first["cursor"])
     assert changed["mode"] == "full"
     assert changed["cursor"] != first["cursor"]
