@@ -19,10 +19,12 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from recallkeeper_mcp.auth import generate_token
+from recallkeeper_mcp.client_policy import get_policy, install_policies, pin_policy
 from recallkeeper_mcp.config import Settings, load_settings
 from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.oauth_config import OAuthConfigError, normalize_public_url, redirect_allowed
 from recallkeeper_mcp.oauth_flow import AttemptLimiter
-from recallkeeper_mcp.oauth_store import MAX_GRANTS, OAuthStore
+from recallkeeper_mcp.oauth_store import MAX_GRANTS, MAX_TRANSACTIONS, OAuthLimit, OAuthStore
 from recallkeeper_mcp.ingest import ingest_inbox
 from recallkeeper_mcp.secrets_guard import find_secret
 from recallkeeper_mcp.rate_limit import (
@@ -30,9 +32,9 @@ from recallkeeper_mcp.rate_limit import (
     RateLimitMiddleware,
     _trusted_client_ip,
 )
-from recallkeeper_mcp.server import build_http_app, create_mcp_server
+from recallkeeper_mcp.server import _open_store, build_http_app, create_mcp_server, stdio_policies
 from recallkeeper_mcp.store import MemoryStore
-from recallkeeper_mcp.token_admin import issue_token
+from recallkeeper_mcp.token_admin import issue_token, revoke_token
 
 
 def _disabled_embeddings() -> EmbeddingService:
@@ -675,3 +677,170 @@ def test_ss8_source_ref_cards_and_ingest_redaction(tmp_path: Path) -> None:
         assert rec["item"] == {"redacted": True}
     finally:
         store.close()
+
+
+def test_ss9_register_rejects_unhashable_grant_and_response_types(tmp_path: Path) -> None:
+    tok_file = tmp_path / "token"
+    _write_token(tok_file, generate_token())
+    store = MemoryStore(tmp_path / "recallkeeper.db", _disabled_embeddings(), allow_create=True)
+    try:
+        cfg = Settings(
+            data_dir=tmp_path,
+            token_file=tok_file,
+            tokens_dir=tmp_path / "tokens",
+            host="127.0.0.1",
+            port=47997,
+            max_content_bytes=65536,
+            rate_limit_per_minute=100,
+            oauth_enabled=True,
+            oauth_issuer="http://127.0.0.1:47997",
+            oauth_resource="http://127.0.0.1:47997",
+        )
+        app = build_http_app(create_mcp_server(cfg, store), cfg, store)
+        with TestClient(app, base_url="http://127.0.0.1:47997") as client:
+            r1 = client.post(
+                "/register",
+                json={"redirect_uris": ["http://localhost:8080/cb"], "grant_types": [{}]},
+            )
+            assert r1.status_code == 400
+            r2 = client.post(
+                "/register",
+                json={"redirect_uris": ["http://localhost:8080/cb"], "response_types": [{}]},
+            )
+            assert r2.status_code == 400
+    finally:
+        store.close()
+
+
+def test_ss10_create_transaction_refuses_to_evict_live_pending(tmp_path: Path) -> None:
+    store = OAuthStore(tmp_path, access_ttl=3600, code_ttl=60, refresh_ttl=3600)
+    cl = store.register_client(
+        {"redirect_uris": ["http://localhost:8080/cb"], "grant_types": ["authorization_code", "refresh_token"]}
+    )
+    _, challenge = _pkce()
+    record = {
+        "client_id": cl["client_id"],
+        "redirect_uri": "http://localhost:8080/cb",
+        "code_challenge": challenge,
+        "state": "victim",
+        "resource": "https://example.com",
+    }
+    victim = store.create_transaction(record)
+    for _ in range(MAX_TRANSACTIONS - 1):
+        store.create_transaction(record)
+    with pytest.raises(OAuthLimit, match="transactions"):
+        store.create_transaction(record)
+    assert store.get_transaction(victim["id"]) is not None
+
+
+def test_ss11_oauth_config_port_and_control_char_validation() -> None:
+    with pytest.raises(OAuthConfigError):
+        normalize_public_url("https://example.com:99999", what="ISSUER")
+    with pytest.raises(OAuthConfigError):
+        normalize_public_url("https://example.com:abc", what="ISSUER")
+    patterns = ("http://localhost:*",)
+    assert redirect_allowed("http://localhost:abc/cb", patterns) is False
+    assert redirect_allowed("http://localhost:99999/cb", patterns) is False
+    assert redirect_allowed("http://localhost:8080/cb\x7f", patterns) is False
+    assert redirect_allowed("http://localhost:8080/cb\x0b", patterns) is False
+    assert redirect_allowed("http://localhost:8080/cb", patterns) is True
+
+
+def test_ss12_revoke_same_second_and_issue_private_staging(tmp_path: Path) -> None:
+    tokens = tmp_path / "tokens"
+    issue_token("juno", tokens_dir=tokens, bots=["juno"])
+    first = revoke_token("juno", tokens_dir=tokens)["moved_to"]
+    issue_token("juno", tokens_dir=tokens, bots=["juno"])
+    second = revoke_token("juno", tokens_dir=tokens)["moved_to"]
+    assert first != second
+    assert first.is_dir() and second.is_dir()
+
+    modes: list[int] = []
+    real_open = os.open
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        if ".tmp." in str(path):
+            modes.append(mode & 0o777)
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    with patch("recallkeeper_mcp.token_admin.os.open", side_effect=spy_open):
+        issue_token("juno", tokens_dir=tokens, bots=["juno"])
+    assert modes and all(m == 0o600 for m in modes)
+
+
+def test_ss13_pin_policy_survives_registry_removal(tmp_path: Path) -> None:
+    from recallkeeper_mcp.auth import FileTokenVerifier
+
+    tok_file = tmp_path / "token"
+    _write_token(tok_file, generate_token())
+    tokens_dir = tmp_path / "tokens"
+    issue_token("juno", tokens_dir=tokens_dir, bots=["juno"])
+    verifier = FileTokenVerifier(tok_file, tokens_dir)
+    install_policies(verifier.policies)
+    pinned = get_policy("juno")
+
+    store = MemoryStore(tmp_path / "recallkeeper.db", _disabled_embeddings(), allow_create=True)
+    try:
+        (tokens_dir / "juno").unlink()
+        verifier.refresh(force=True)
+        with pytest.raises(RuntimeError, match="No policy installed"):
+            get_policy("juno")
+        with pin_policy(pinned):
+            assert get_policy("juno") is pinned
+            assert store.recall("hi", viewer="juno", client_id="juno") == []
+            assert store.ask("hi", viewer="juno", client_id="juno")["status"] == "ok"
+        with pytest.raises(RuntimeError, match="No policy installed"):
+            get_policy("juno")
+    finally:
+        store.close()
+
+
+def test_vs1_open_store_preserves_full_recall_floor(tmp_path: Path) -> None:
+    tok_file = tmp_path / "token"
+    _write_token(tok_file, generate_token())
+    cfg = Settings(
+        data_dir=tmp_path,
+        token_file=tok_file,
+        tokens_dir=tmp_path / "tokens",
+        host="127.0.0.1",
+        port=47998,
+        max_content_bytes=65536,
+        rate_limit_per_minute=100,
+        recall_min_cosine=0.77,
+        recall_soft_cosine=0.71,
+        recall_min_z=4.2,
+        recall_hub_z=3.7,
+    )
+    store = MemoryStore(cfg.db_path, _disabled_embeddings(), allow_create=True)
+    store.close()
+    with patch("recallkeeper_mcp.server.EmbeddingService.create", return_value=_disabled_embeddings()):
+        opened = _open_store(cfg)
+    try:
+        assert (
+            opened.recall_floor.hard,
+            opened.recall_floor.soft,
+            opened.recall_floor.min_z,
+            opened.recall_floor.hub_z,
+        ) == (0.77, 0.71, 4.2, 3.7)
+    finally:
+        opened.close()
+
+
+def test_vs2_stdio_policies_rejects_traversal_and_symlink_escape(tmp_path: Path) -> None:
+    tok_file = tmp_path / "token"
+    _write_token(tok_file, generate_token())
+    tokens_dir = tmp_path / "tokens"
+    tokens_dir.mkdir(mode=0o700)
+    (tokens_dir / "escape").symlink_to(tok_file)
+    cfg = Settings(
+        data_dir=tmp_path,
+        token_file=tok_file,
+        tokens_dir=tokens_dir,
+        host="127.0.0.1",
+        port=47999,
+        max_content_bytes=65536,
+        rate_limit_per_minute=100,
+    )
+    for bad in ("../token", "..\\token", "sub/bot", "..", ".", "escape", "/etc/passwd"):
+        with pytest.raises(ValueError):
+            stdio_policies(cfg, client_id=bad)

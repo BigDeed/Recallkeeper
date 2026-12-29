@@ -76,7 +76,7 @@ def _marker_names(db_path: Path) -> bool:
 
 def check_database(db_path: Path, *, allow_create: bool = False) -> None:
     """Raise MissingDatabaseError when the store must not create this database file."""
-    if allow_create or not database_missing(db_path):
+    if allow_create or str(db_path) == ":memory:" or not database_missing(db_path):
         return
     if (env("ALLOW_NEW_DB") or "") == "1":
         return
@@ -87,6 +87,8 @@ def check_database(db_path: Path, *, allow_create: bool = False) -> None:
 def write_marker(db_path: Path, schema_version: int) -> None:
     """Write the marker once (temp file, then rename). An existing marker is left alone. A
     failure is logged and does not stop the store: the marker only adds protection."""
+    if str(db_path) == ":memory:":
+        return
     path = marker_path(db_path)
     if path.exists():
         return

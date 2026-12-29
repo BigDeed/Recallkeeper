@@ -6,6 +6,10 @@
   <string>com.recallkeeper.mcp</string>
   <key>ProgramArguments</key>
   <array>
+    <string>/bin/bash</string>
+    <string>@REPO_ROOT@/scripts/launchd-run.sh</string>
+    <string>--map-exit2-zero</string>
+    <string>--</string>
     <string>@REPO_ROOT@/.venv/bin/recallkeeper</string>
     <string>serve</string>
   </array>

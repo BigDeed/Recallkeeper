@@ -171,8 +171,9 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
     ) -> None:
         # Before anything is created: a missing database in a used folder is an error, not
         # a new empty store (dbguard). restore and migrate pass allow_create=True.
-        dbguard.check_database(db_path, allow_create=allow_create)
-        if str(db_path) != ":memory:":
+        is_memory = str(db_path) == ":memory:"
+        if not is_memory:
+            dbguard.check_database(db_path, allow_create=allow_create)
             # Read-only check before anything is opened or written. Never open a newer
             # schema read-write (R3-d1), even when migrate=True.
             status = schema_status(db_path)
@@ -242,8 +243,11 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         self._use_last: dict[str, str] = {}
         self._use_thread: threading.Thread | None = None
         self._use_stop = threading.Event()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock_fd: int | None = dblock.acquire_shared(db_path)
+        if is_memory:
+            self._lock_fd: int | None = None
+        else:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._lock_fd = dblock.acquire_shared(db_path)
         try:
             conn = sqlite3.connect(str(db_path), check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -256,7 +260,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         except BaseException:
             self.close()
             raise
-        dbguard.write_marker(db_path, schema_status(db_path).db_version)
+        if not is_memory:
+            dbguard.write_marker(db_path, schema_status(db_path).db_version)
 
     @property
     def _conn(self) -> Any:
@@ -390,6 +395,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         """Stop the embedding maintenance and use count threads, write the pending use counts,
         drain pooled readers, roll back anything open, close connections and drop the file lock.
         Idempotent."""
+        if getattr(self._read_tls, "conn", None) is not None:
+            raise RuntimeError("Cannot call close() while holding a read connection")
         self.stop_embedding_maintenance()
         self._use_stop.set()
         if not self._closed:
@@ -399,10 +406,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 return
             with self._gate_cond:
                 self._closing = True
-                while (
-                    self._active_readers > 0
-                    and getattr(self._read_tls, "conn", None) is None
-                ):
+                while self._active_readers > 0:
                     self._gate_cond.wait()
             self._closed = True
             with self._index_lock:
@@ -701,7 +705,12 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         if self._conn.in_transaction:
             self._conn.commit()
         self._ensure_fts_triggers()
-        apply_migrations(self._conn, self.db_path)
+        if str(self.db_path) == ":memory:":
+            from recallkeeper_mcp.migrations import _apply_locked
+
+            _apply_locked(self._conn, self.db_path)
+        else:
+            apply_migrations(self._conn, self.db_path)
 
 
 

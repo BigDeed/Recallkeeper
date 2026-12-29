@@ -215,6 +215,8 @@ def _ensure_token(settings: Settings) -> tuple[str, bool]:
     path = settings.token_file
     if path.exists():
         token = path.read_text(encoding="utf-8").strip()
+        if not token:
+            raise ValueError(f"Token file is empty: {path}")
         return token, False
     token = generate_token()
     write_private_atomic(path, token + "\n")
@@ -264,7 +266,11 @@ def run_init(
     settings.data_dir.mkdir(parents=True, exist_ok=True)
 
     created_db = _ensure_database(settings)
-    token, created_token = _ensure_token(settings)
+    try:
+        token, created_token = _ensure_token(settings)
+    except ValueError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
     try:
         profile_state, bot_id = _ensure_profile(client, owner_name)
     except ProfileError as exc:

@@ -74,6 +74,15 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _clean_utf8(text: str) -> str:
+    """Replace unpaired UTF-16 surrogates so SQLite UTF-8 binding never raises."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace").decode("utf-8")
+    return text
+
+
 _CACHE_MISSING = object()
 
 
@@ -187,7 +196,7 @@ class StoreFtsMixin(_StoreMixinHost):
         """Rows whose content contains the whole query (LIKE, ASCII case-insensitive)."""
         # SQLite refuses very long LIKE patterns ("pattern too complex"); the first
         # TEXT_MATCH_CHARS characters are plenty for a partial-word match.
-        like = f"%{_escape_like(query.strip()[:TEXT_MATCH_CHARS])}%"
+        like = f"%{_escape_like(_clean_utf8(query).strip()[:TEXT_MATCH_CHARS])}%"
         rows = self._conn.execute(
             f"""
             SELECT m.* FROM memories m
@@ -311,7 +320,7 @@ class StoreFtsMixin(_StoreMixinHost):
     @staticmethod
     def _fts_phrases(query: str) -> list[str]:
         """The query's words, in order and with repeats: each is one FTS phrase."""
-        return re.findall(r"\w+", query.lower())
+        return re.findall(r"\w+", _clean_utf8(query).lower())
 
     @staticmethod
     def _fts_query(query: str) -> str | None:

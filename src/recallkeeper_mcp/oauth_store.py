@@ -289,9 +289,8 @@ class OAuthStore:
     def create_transaction(self, record: dict[str, Any]) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> dict[str, Any]:
             pending = data["transactions"]
-            while len(pending) >= MAX_TRANSACTIONS:
-                oldest_key = min(pending, key=lambda key: float(pending[key].get("expires_at", 0)))
-                pending.pop(oldest_key, None)
+            if len(pending) >= MAX_TRANSACTIONS:
+                raise OAuthLimit("too many pending transactions")
             txn_id = secrets.token_urlsafe(32)
             csrf = secrets.token_urlsafe(32)
             stored = {

@@ -32,7 +32,7 @@ NOW="$(date +%s)"
 if [[ -f "${STATE}" ]]; then
   LAST="$(cat -- "${STATE}" 2>/dev/null || echo 0)"
   [[ "${LAST}" =~ ^[0-9]+$ ]] || LAST=0
-  if (( LAST <= NOW && NOW - LAST < WINDOW )); then
+  if (( 10#${LAST} <= 10#${NOW} && 10#${NOW} - 10#${LAST} < WINDOW )); then
     exit 0
   fi
 fi
@@ -49,7 +49,7 @@ fi
 echo "${NOW}" > "${STATE}"
 
 if [[ -n "${RECALLKEEPER_ALERT_CMD:-}" ]]; then
-  JOURNAL="$(journalctl --user -u "${UNIT}" -n 20 --no-pager 2>&1 || true)"
+  JOURNAL="$(journalctl --user -u "${UNIT}" -n 20 --no-pager 2>&1 | head -c 32768 || true)"
   if ! "${RECALLKEEPER_ALERT_CMD}" "${MSG}" "${JOURNAL}"; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) alert command failed for ${UNIT}" >> "${DATA_DIR}/alerts.log"
   fi

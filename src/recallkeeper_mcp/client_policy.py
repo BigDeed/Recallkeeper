@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,6 +34,9 @@ KNOWN_TOOLS = frozenset(
 )
 
 _REGISTRY: dict[str, ClientPolicy] = {}
+_pinned_policy: contextvars.ContextVar[ClientPolicy | None] = contextvars.ContextVar(
+    "pinned_policy", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -93,7 +99,24 @@ def install_policies(policies: dict[str, ClientPolicy]) -> None:
     _REGISTRY = dict(policies)
 
 
+@contextmanager
+def pin_policy(policy: ClientPolicy) -> Iterator[None]:
+    """Pin a resolved policy snapshot for the current task and worker threads spawned inside."""
+    token = _pinned_policy.set(policy)
+    try:
+        yield
+    finally:
+        _pinned_policy.reset(token)
+
+
+def current_pinned_policy() -> ClientPolicy | None:
+    return _pinned_policy.get()
+
+
 def get_policy(client_id: str) -> ClientPolicy:
+    pinned = _pinned_policy.get()
+    if pinned is not None and pinned.client_id == client_id:
+        return pinned
     try:
         return _REGISTRY[client_id]
     except KeyError as exc:

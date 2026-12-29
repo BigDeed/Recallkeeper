@@ -466,7 +466,10 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             if fleet or _row_visible(self, r, viewer, client_id):
                 answered += 1
         pending = review_cards(self, limit=1, viewer=viewer, client_id=client_id, with_last_run=False)["pending_cards"]
-        auto_kinds = ("summary_built", "card_auto_closed", "entity_added", "alias_added", "owner_update")
+        auto_kinds = (
+            "summary_built", "card_auto_closed", "entity_added", "alias_added",
+            "owner_update", "goal_superseded",
+        )
         auto = {k: 0 for k in auto_kinds}
 
         for r in self._conn.execute(

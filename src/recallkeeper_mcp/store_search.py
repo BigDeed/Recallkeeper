@@ -14,9 +14,16 @@ from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
 
 from recallkeeper_mcp.config import RecallFloor, parse_min_cosine
+from recallkeeper_mcp.dates import normalize_created_at
 from recallkeeper_mcp.entities import EntityMatcher, resolve_entity
 from recallkeeper_mcp.kinds import parse_kind
-from recallkeeper_mcp.store_fts import _CACHE_MISSING, _escape_like, _lru_get, _lru_set
+from recallkeeper_mcp.store_fts import (
+    _CACHE_MISSING,
+    _clean_utf8,
+    _escape_like,
+    _lru_get,
+    _lru_set,
+)
 from recallkeeper_mcp.sensitivity import PRIVILEGED_VIEWERS, resolve_viewer
 from recallkeeper_mcp.store_locks import _StoreMixinHost, _read_locked, normalize_content, parse_tags
 from recallkeeper_mcp.vector_index import VectorSnapshot, floor_passes, stable_top, z_stats
@@ -99,7 +106,7 @@ class StoreSearchMixin(_StoreMixinHost):
                 )
                 if span is not None and entity is None:
                     candidates = self._with_entity_range(question, candidates, span, viewer, client_id, tz)
-            from recallkeeper_mcp.ask import CONFIDENCE_LEVELS
+            from recallkeeper_mcp.ask import CONFIDENCE_LEVELS, row_day
             from recallkeeper_mcp.summaries import is_summary
 
             def _eval_candidates(cands: list[dict[str, Any]]) -> dict[str, Any]:
@@ -107,13 +114,19 @@ class StoreSearchMixin(_StoreMixinHost):
                 # note that shares one of its entities (or its subject for subject-keyed project
                 # summaries) is also a candidate, the summary is left out, so it can neither
                 # outrank nor lower the confidence of the newest value. Otherwise it may answer,
-                # but it never joins a series.
+                # but it never joins a series. When a date span is active, only in-span plain
+                # notes may suppress an in-span summary.
+                in_span = (
+                    [c for c in cands if (d := row_day(c, tz)) is not None and span.contains(d)]
+                    if span is not None
+                    else cands
+                )
                 plain_ents = {
-                    e for c in cands if not is_summary(c) for e in (c.get("entities") or [])
+                    e for c in in_span if not is_summary(c) for e in (c.get("entities") or [])
                 }
                 plain_subjs = {
                     (c.get("subject") or "").strip().lower()
-                    for c in cands
+                    for c in in_span
                     if not is_summary(c)
                 } - {""}
                 filtered = [
@@ -418,6 +431,8 @@ class StoreSearchMixin(_StoreMixinHost):
         extra_sql, extra_params = self._apply_filters(
             None, None, None, entity, viewer=viewer, client_id=client_id
         )
+        wide_start = date.min if start == date.min else start - timedelta(days=1)
+        wide_end = date.max if end == date.max else end + timedelta(days=1)
         cursor = self._conn.execute(
             f"""
             SELECT m.* FROM memories m
@@ -428,8 +443,8 @@ class StoreSearchMixin(_StoreMixinHost):
             (
                 *visible_params,
                 *extra_params,
-                (start - timedelta(days=1)).isoformat(),
-                (end + timedelta(days=1)).isoformat(),
+                wide_start.isoformat(),
+                wide_end.isoformat(),
             ),
         )
         out: list[dict[str, Any]] = []
@@ -547,6 +562,7 @@ class StoreSearchMixin(_StoreMixinHost):
 
         Notes folded into a summary (hidden_by, R3-b) are left out unless `include_hidden`.
         """
+        query = _clean_utf8(query)
         limit = max(1, min(limit, 100))
         use = floor or self.recall_floor
         if min_cosine is not None:
@@ -578,6 +594,7 @@ class StoreSearchMixin(_StoreMixinHost):
         eligibility_params: Sequence[Any] = (),
         vec_snap: VectorSnapshot | None = None,
     ) -> list[dict[str, Any]]:
+        query = _clean_utf8(query)
         pool = max(50, 3 * limit)
         visible_sql, visible_params = self._visible_clause(viewer, client_id)
         active = (
@@ -924,7 +941,7 @@ class StoreSearchMixin(_StoreMixinHost):
             params.append(subject)
         if since:
             clauses.append("created_at >= ?")
-            params.append(since)
+            params.append(normalize_created_at(since))
         where = " AND ".join(clauses)
         rows = self._conn.execute(
             f"""

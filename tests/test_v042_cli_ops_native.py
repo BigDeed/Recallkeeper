@@ -112,7 +112,15 @@ def test_backup_redact_py_redacts_quotes_escapes_and_continuations(tmp_path: Pat
 
 
 def test_scripts_contain_no_em_or_en_dashes() -> None:
-    for name in ("backup.sh", "eval_ask.py", "smoke_scratch.py", "fix-perms.sh"):
+    for name in (
+        "backup.sh",
+        "eval_ask.py",
+        "smoke_scratch.py",
+        "fix-perms.sh",
+        "install-launchd.sh",
+        "launchd-run.sh",
+        "notify.sh",
+    ):
         path = SCRIPTS / name
         text = path.read_text(encoding="utf-8")
         assert "\u2014" not in text and "\u2013" not in text, f"em/en dash in {path}"
@@ -518,3 +526,391 @@ def test_fix_perms_skips_chmod_700_on_shared_site_env_dirs(tmp_path: Path) -> No
     assert r3.returncode == 0, r3.stderr
     assert stat.S_IMODE(se3.stat().st_mode) == 0o600
     assert stat.S_IMODE(dedicated.stat().st_mode) == 0o700
+
+
+# ---------------------------------------------------------------- CO-12 & VS-1 (cli.py)
+
+
+def test_cmd_profile_handles_relative_data_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rel = tmp_path / "reldir"
+    rel.mkdir()
+    MemoryStore(rel / "recallkeeper.db", EmbeddingService(model_name="unused", enabled=False)).close()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", "reldir")
+    assert cli.cmd_profile(None) == 0
+    assert "owner id:" in capsys.readouterr().out
+
+
+def test_cli_passes_full_recall_floor_to_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    custom = config.Settings(
+        data_dir=tmp_path,
+        token_file=tmp_path / "token",
+        host="127.0.0.1",
+        port=47840,
+        max_content_bytes=65536,
+        rate_limit_per_minute=120,
+        recall_min_cosine=0.77,
+        recall_soft_cosine=0.71,
+        recall_min_z=4.2,
+        recall_hub_z=3.7,
+    )
+    seen_floors: list[object] = []
+
+    class DummyStore:
+        def __init__(self, *args, **kwargs):
+            seen_floors.append(kwargs.get("recall_floor"))
+
+        def import_markdown_bullets(self, text, defaults):
+            return []
+
+        def backfill_embeddings(self, limit=None):
+            return {}
+
+        def hard_purge_detailed(self, memory_id):
+            return {"purged": True, "revived": [], "relinked": []}
+
+        def close(self):
+            pass
+
+    emb_on = EmbeddingService(model_name="on", enabled=True, _model=object())
+    monkeypatch.setattr(cli, "load_settings", lambda: custom)
+    monkeypatch.setattr(cli, "MemoryStore", DummyStore)
+    monkeypatch.setattr(EmbeddingService, "create", classmethod(lambda cls, **kw: emb_on))
+    md = tmp_path / "notes.md"
+    md.write_text("- note\n", encoding="utf-8")
+
+    cli.cmd_import(type("A", (), {"file": str(md), "kind": "fact", "source_bot": "robin"})())
+    cli.cmd_backfill_embeddings(type("A", (), {"limit": 1})())
+    cli.cmd_purge(type("A", (), {"id": "abc"})())
+
+    import recallkeeper_mcp.ingest as ingest_mod
+    import recallkeeper_mcp.upkeep as upkeep_mod
+
+    monkeypatch.setattr(ingest_mod, "ingest_file", lambda *a, **kw: {"error": 0})
+    monkeypatch.setattr(ingest_mod, "ingest_inbox", lambda *a, **kw: {"errors": 0})
+    monkeypatch.setattr(upkeep_mod, "run_upkeep", lambda *a, **kw: {})
+    cli.cmd_ingest(type("A", (), {"file": str(md), "source_bot": None, "dry_run": True, "all_bullets": False})())
+    cli.cmd_ingest_inbox(type("A", (), {"dir": None, "dry_run": True, "no_upkeep": True})())
+    cli.cmd_upkeep(type("A", (), {"preview": True})())
+
+    assert len(seen_floors) == 6
+    assert all(f == custom.recall_floor for f in seen_floors)
+
+
+# ---------------------------------------------------------------- CO-13
+
+
+def test_service_answers_normalizes_ipv6_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    seen: list[str] = []
+
+    def fake_urlopen(url: str, timeout: float = 2.0):
+        seen.append(url)
+        raise OSError("refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    for host in ("", "0.0.0.0", "::", "[::]", "[::1]", "::1"):
+        assert cli._service_answers(host, 47840) is False
+    assert seen == [
+        "http://127.0.0.1:47840/health",
+        "http://127.0.0.1:47840/health",
+        "http://[::1]:47840/health",
+        "http://[::1]:47840/health",
+        "http://[::1]:47840/health",
+        "http://[::1]:47840/health",
+    ]
+
+
+# ---------------------------------------------------------------- CO-14
+
+
+def test_setup_wizard_rejects_empty_token_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = tmp_path / "empty_tok_data"
+    data.mkdir()
+    tok = data / "token"
+    tok.write_text("   \n", encoding="utf-8")
+    if os.name != "nt":
+        tok.chmod(0o600)
+    settings = config.Settings(
+        data_dir=data,
+        token_file=tok,
+        host="127.0.0.1",
+        port=47840,
+        max_content_bytes=65536,
+        rate_limit_per_minute=120,
+    )
+    with pytest.raises(ValueError, match="empty"):
+        setup_wizard._ensure_token(settings)
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(data))
+    monkeypatch.setenv("RECALLKEEPER_TOKEN_FILE", str(tok))
+    assert setup_wizard.run_init("claude", quiet=True) == 2
+    assert "empty" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- CO-15
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
+def test_systemd_audit_and_ingest_bind_custom_token_file(tmp_path: Path) -> None:
+    out_dir = tmp_path / "systemd_out"
+    data = tmp_path / "rkdata"
+    tok = tmp_path / "custom_tok" / "token"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path / "home"),
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_TOKEN_FILE": str(tok),
+        "RECALLKEEPER_SITE_ENV": str(tmp_path / "site.env"),
+    }
+    r = subprocess.run(
+        ["bash", str(SCRIPTS / "install.sh"), "--render-only", str(out_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r.returncode == 0, r.stderr
+    for unit in ("recallkeeper-mcp.service", "recallkeeper-audit.service", "recallkeeper-ingest.service"):
+        txt = (out_dir / unit).read_text(encoding="utf-8")
+        assert f"Environment=RECALLKEEPER_TOKEN_FILE={tok}" in txt, unit
+        assert f"BindReadOnlyPaths=-{tok.parent}" in txt, unit
+
+
+# ---------------------------------------------------------------- CO-16
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
+def test_launchd_wrapper_and_ingest_cache(tmp_path: Path) -> None:
+    import plistlib
+
+    out_dir = tmp_path / "launchd_out"
+    home = tmp_path / "home"
+    home.mkdir()
+    data = home / "Library" / "Application Support" / "Recallkeeper"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_HOST": "[::1]",
+        "RECALLKEEPER_PORT": "47840",
+    }
+    r = subprocess.run(
+        ["bash", str(SCRIPTS / "install-launchd.sh"), "--render-only", str(out_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert r.returncode == 0, r.stderr
+    ingest = plistlib.loads((out_dir / "com.recallkeeper.ingest.plist").read_bytes())
+    assert ingest["EnvironmentVariables"]["FASTEMBED_CACHE_PATH"] == str(data / "fastembed_cache")
+    mcp = plistlib.loads((out_dir / "com.recallkeeper.mcp.plist").read_bytes())
+    assert "--map-exit2-zero" in mcp["ProgramArguments"]
+
+    wrapper = SCRIPTS / "launchd-run.sh"
+    marker = tmp_path / "pwned"
+    site_env = tmp_path / "site.env"
+    site_env.write_text(
+        "RECALLKEEPER_ALLOWED_HOSTS=\"mem.example.com\"\n"
+        f"RECALLKEEPER_OFFSITE_DIR=\"$(touch {marker})\"\n"
+        "RECALLKEEPER_DATA_DIR=/should/not/override\n"
+        "PATH=/should/not/override\n"
+        "RECALLKEEPER_BACKGROUND_JOBS=0\n",
+        encoding="utf-8",
+    )
+    run_env = {
+        "PATH": os.environ["PATH"],
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_SITE_ENV": str(site_env),
+    }
+    probe = subprocess.run(
+        [
+            "bash",
+            str(wrapper),
+            "--",
+            sys.executable,
+            "-c",
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
+            "['RECALLKEEPER_ALLOWED_HOSTS','RECALLKEEPER_OFFSITE_DIR','RECALLKEEPER_DATA_DIR','RECALLKEEPER_BACKGROUND_JOBS']}))",
+        ],
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert not marker.exists(), "launchd-run.sh must never execute shell substitutions"
+    import json
+
+    got = json.loads(probe.stdout)
+    assert got["RECALLKEEPER_ALLOWED_HOSTS"] == "mem.example.com"
+    assert got["RECALLKEEPER_OFFSITE_DIR"] == f"$(touch {marker})"
+    assert got["RECALLKEEPER_DATA_DIR"] == str(data)
+    assert got["RECALLKEEPER_BACKGROUND_JOBS"] == "0"
+
+    exit2 = subprocess.run(
+        ["bash", str(wrapper), "--map-exit2-zero", "--", sys.executable, "-c", "raise SystemExit(2)"],
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    assert exit2.returncode == 0
+    exit3 = subprocess.run(
+        ["bash", str(wrapper), "--map-exit2-zero", "--", sys.executable, "-c", "raise SystemExit(3)"],
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+    assert exit3.returncode == 3
+
+
+# ---------------------------------------------------------------- CO-17
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
+def test_notify_base10_state_and_journal_cap(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    capture = tmp_path / "journal_len.txt"
+    (bin_dir / "logger").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (bin_dir / "logger").chmod(0o755)
+    (bin_dir / "journalctl").write_text(
+        f'#!/bin/sh\n{sys.executable} -c "import sys; sys.stdout.write(\'X\' * 200000)"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "journalctl").chmod(0o755)
+    alert = bin_dir / "alert.py"
+    alert.write_text(
+        f'#!{sys.executable}\nimport pathlib, sys\npathlib.Path({str(capture)!r}).write_text(str(len(sys.argv[2])))\n',
+        encoding="utf-8",
+    )
+    alert.chmod(0o755)
+    data = tmp_path / "rkdata"
+    state = data / ".notify-state"
+    state.mkdir(parents=True)
+    (state / "recallkeeper-mcp.service").write_text("09\n", encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_ALERT_CMD": str(alert),
+    }
+    r = subprocess.run(
+        ["bash", str(SCRIPTS / "notify.sh"), "recallkeeper-mcp.service"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0
+    assert "value too great for base" not in r.stderr
+    assert int(capture.read_text(encoding="utf-8")) == 32768
+
+
+# ---------------------------------------------------------------- CO-18
+
+
+def test_native_bubble_rejects_bools_and_negative_counters(tmp_path: Path) -> None:
+    from experiments.bubbles import native_bubble
+
+    assert native_bubble.focused_choice([True, False, False]) == {
+        "present": False,
+        "absent": False,
+        "switched": False,
+    }
+    base = {
+        "status": "ok",
+        "kv_type": "f16",
+        "prefix_tokens": 10,
+        "suffix_tokens": 5,
+        "prefix_evaluated_tokens": 10,
+        "suffix_evaluated_tokens": 5,
+        "generated_tokens": 1,
+        "state_bytes": 100,
+        "pos_min": 0,
+        "pos_max": 9,
+        "startup_ns": 1,
+        "prefix_eval_ns": 1,
+        "suffix_eval_ns": 1,
+        "save_ns": 1,
+        "load_ns": 1,
+        "ttft_ns": 1,
+        "total_ns": 1,
+        "output_tokens": [7],
+        "perf_n_p_eval": 15,
+        "model_n_ctx_train": 16384,
+        "peak_rss_bytes": 100,
+        "prefix_tok_fnv": 1,
+        "suffix_tok_fnv": 2,
+    }
+    for bad_patch in (
+        {"peak_rss_bytes": True},
+        {"suffix_tokens": -50, "suffix_evaluated_tokens": -50, "perf_n_p_eval": -40},
+        {"state_bytes": -1},
+        {"prefix_tokens": True},
+        {"startup_ns": -1},
+    ):
+        cand = {**base, **bad_patch}
+        with pytest.raises(native_bubble.HelperError):
+            native_bubble._validate(cand, "fresh", 0)
+
+    helper = tmp_path / "stub.py"
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"m")
+    for bad_out in (
+        {**base, "output_tokens": [True]},
+        {**base, "prefix_tok_fnv": True},
+        {**base, "suffix_tok_fnv": False},
+    ):
+        helper.write_text(f"import json; print(json.dumps({bad_out!r}))\n", encoding="utf-8")
+        with pytest.raises(native_bubble.HelperError):
+            native_bubble.call_helper(helper, model, "fresh", model, model, tmp_path / "s.bin")
+
+
+# ---------------------------------------------------------------- CO-19
+
+
+def test_native_helper_parse_and_read_file_hardening(tmp_path: Path) -> None:
+    src = NATIVE_CPP.read_text(encoding="utf-8")
+    assert "k_max_input_bytes" in src
+    assert "text.size() > (size_t) INT32_MAX" in src
+
+    compiler = shutil.which("clang++") or shutil.which("g++")
+    if compiler is None:
+        return
+    fn_start = src.index("static bool parse_i32(")
+    fn_end = src.index("\nstatic std::vector<llama_token> tokenize(")
+    snippet = src[fn_start:fn_end]
+    harness = tmp_path / "hardening.cpp"
+    harness.write_text(
+        "#include <cassert>\n"
+        "#include <cerrno>\n"
+        "#include <climits>\n"
+        "#include <cstdint>\n"
+        "#include <cstdio>\n"
+        "#include <cstdlib>\n"
+        "#include <string>\n"
+        + snippet
+        + "\nint main() {\n"
+        "  uint32_t u = 0;\n"
+        "  int32_t s = 0;\n"
+        '  assert(!parse_u32(" -1", &u));\n'
+        '  assert(!parse_u32("-1", &u));\n'
+        '  assert(!parse_u32("+1", &u));\n'
+        '  assert(!parse_u32(" 5", &u));\n'
+        '  assert(parse_u32("16384", &u) && u == 16384u);\n'
+        '  assert(!parse_i32(" 5", &s));\n'
+        '  assert(!parse_i32("-", &s));\n'
+        '  assert(parse_i32("-42", &s) && s == -42);\n'
+        '  assert(parse_i32("0", &s) && s == 0);\n'
+        '  std::string body;\n'
+        '  assert(!read_file("", &body));\n'
+        '  return 0;\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "hardening"
+    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

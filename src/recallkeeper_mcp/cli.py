@@ -32,7 +32,7 @@ def cmd_import(args: argparse.Namespace) -> int:
     settings = load_settings()
     path = Path(args.file)
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -102,7 +102,7 @@ def cmd_backfill_embeddings(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    store = MemoryStore(settings.db_path, embeddings, recall_min_cosine=settings.recall_min_cosine, migrate=False)
+    store = MemoryStore(settings.db_path, embeddings, recall_floor=settings.recall_floor, migrate=False)
     try:
         counts = store.backfill_embeddings(limit=args.limit)
     finally:
@@ -146,7 +146,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     settings = load_settings()
     _install_token_policies(settings)
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -170,7 +170,7 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
     _install_token_policies(settings)
     inbox = Path(args.dir) if args.dir else settings.data_dir / "inbox"
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -206,7 +206,7 @@ def cmd_upkeep(args: argparse.Namespace) -> int:
         else EmbeddingService.create()
     )
     store = MemoryStore(
-        settings.db_path, emb, recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, emb, recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -277,7 +277,7 @@ def cmd_export(_args: argparse.Namespace) -> int:
 def cmd_purge(args: argparse.Namespace) -> int:
     settings = load_settings()
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -357,7 +357,7 @@ def cmd_profile(_args: argparse.Namespace) -> int:
 
         from recallkeeper_mcp.bots import canonical_bot
 
-        conn = sqlite3.connect(f"{settings.db_path.as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{settings.db_path.resolve().as_uri()}?mode=ro", uri=True)
         try:
             authors = [r[0] for r in conn.execute("SELECT DISTINCT source_bot FROM memories")]
         except sqlite3.Error:
@@ -537,7 +537,10 @@ def _schema_gate(settings) -> int | None:
 def _service_answers(host: str, port: int, timeout_s: float = 2.0) -> bool:
     import urllib.request
 
-    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1"}.get(host, host)
+    bare = host.strip()
+    if bare.startswith("[") and bare.endswith("]"):
+        bare = bare[1:-1]
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bare, bare)
     if ":" in target:
         target = f"[{target}]"
     try:

@@ -326,6 +326,7 @@ class OAuthService:
         grants = body.get("grant_types") or ["authorization_code", "refresh_token"]
         if (
             not isinstance(grants, list)
+            or not all(isinstance(item, str) for item in grants)
             or set(grants) != {"authorization_code", "refresh_token"}
         ):
             return self._error(
@@ -335,7 +336,11 @@ class OAuthService:
                 cors=True,
             )
         responses = body.get("response_types") or ["code"]
-        if not isinstance(responses, list) or set(responses) != {"code"}:
+        if (
+            not isinstance(responses, list)
+            or not all(isinstance(item, str) for item in responses)
+            or set(responses) != {"code"}
+        ):
             return self._error(400, "invalid_client_metadata", "response_types must be code", cors=True)
         try:
             name = _client_name(body.get("client_name"))

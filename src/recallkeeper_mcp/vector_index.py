@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import weakref
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Iterable
@@ -210,6 +211,7 @@ class VectorIndex:
         self._loaded = False
         self._data_version: int | None = None
         self._conn_versions: dict[int, int] = {}
+        self._conn_finalizers: dict[int, weakref.finalize[Any, Any]] = {}
         self._warned_dims: set[int] = set()
         self._preferred_dim: int | None = None
         self._force_sync = False
@@ -230,8 +232,41 @@ class VectorIndex:
         self._cached_snapshot: VectorSnapshot | None = None
         self._snapshot_shared = False
         self._shared_len = 0
-        self._conn_versions = {}
+        self._clear_conn_versions()
         self.generation = getattr(self, "generation", 0) + 1
+
+    def _clear_conn_versions(self) -> None:
+        finalizers = getattr(self, "_conn_finalizers", None)
+        if finalizers:
+            for fin in list(finalizers.values()):
+                fin.detach()
+            finalizers.clear()
+        self._conn_versions = {}
+
+    def _track_conn_version(self, conn: Any, conn_id: int, version: int) -> None:
+        if conn_id in self._conn_finalizers:
+            self._conn_versions[conn_id] = version
+            return
+        idx_ref = weakref.ref(self)
+
+        def _cleanup(cid: int = conn_id) -> None:
+            idx = idx_ref()
+            if idx is not None:
+                idx._on_conn_gc(cid)
+
+        try:
+            fin = weakref.finalize(conn, _cleanup)
+            fin.atexit = False  # type: ignore[misc]
+        except TypeError:
+            # Raw sqlite3.Connection objects are not weak-referenceable in CPython; do not
+            # retain their id() without a finalizer (refresh always verifies rowid -> memory_id).
+            return
+        self._conn_finalizers[conn_id] = fin
+        self._conn_versions[conn_id] = version
+
+    def _on_conn_gc(self, conn_id: int) -> None:
+        self._conn_versions.pop(conn_id, None)
+        self._conn_finalizers.pop(conn_id, None)
 
     # ---- state -------------------------------------------------------------------------
 
@@ -268,12 +303,15 @@ class VectorIndex:
     def mark_stale(self) -> None:
         """Make the next refresh re-read the id list (cheap; vectors of known ids are kept)."""
         self._data_version = None
-        self._conn_versions.clear()
+        self._clear_conn_versions()
         self._force_sync = True
 
     def drop_connection(self, conn_id: int) -> None:
         """Forget a closed connection's cached PRAGMA data_version."""
         self._conn_versions.pop(conn_id, None)
+        fin = self._conn_finalizers.pop(conn_id, None)
+        if fin is not None:
+            fin.detach()
 
     def snapshot(self) -> VectorSnapshot:
         """Return an immutable snapshot sharing the active matrix slice (copy-on-write)."""
@@ -324,17 +362,17 @@ class VectorIndex:
         # PRAGMA data_version is per connection, so track it by id(conn) to prevent pooled
         # read connections from ping-ponging a single scalar.
         conn_id = id(conn)
-        prev_version = self._conn_versions.get(conn_id)
         version = int(conn.execute("PRAGMA data_version").fetchone()[0])
         if not self._loaded:
             self._full_load(conn)
             self._data_version = version
-            self._conn_versions[conn_id] = version
+            self._track_conn_version(conn, conn_id, version)
             return True
         changed = self._force_sync or self._db_fingerprint(conn) != self._fingerprint()
-        if not changed and version != prev_version and self._rowids:
-            # Another connection committed. Count and highest rowid match, but a purge of the
-            # highest row followed by an insert reuses its rowid; compare the id stored there.
+        if not changed and self._rowids:
+            # Always verify the memory_id at max_rowid (single rowid lookup): catches both
+            # another connection's delete+insert reusing max_rowid even if a connection id is
+            # reused and same-connection delete+insert where PRAGMA data_version does not bump.
             top_id = max(self._rowids, key=self._rowids.__getitem__)
             row = conn.execute(
                 "SELECT memory_id FROM memory_embeddings WHERE rowid = ?", (self._max_rowid,)
@@ -344,11 +382,11 @@ class VectorIndex:
             self._force_sync = False
             self._sync(conn)
             self._data_version = version
-            self._conn_versions[conn_id] = version
+            self._track_conn_version(conn, conn_id, version)
             return True
         # Same rows as before (possibly after another process's unrelated commit).
         self._data_version = version
-        self._conn_versions[conn_id] = version
+        self._track_conn_version(conn, conn_id, version)
         return False
 
     def _full_load(self, conn: sqlite3.Connection) -> None:

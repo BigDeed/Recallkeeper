@@ -702,3 +702,104 @@ def test_lm11_restricted_token_cannot_retire_owner_words_rule_via_card(tmp_path:
         assert s._conn.execute("SELECT superseded_by FROM memories WHERE id = ?", (r_bot,)).fetchone()[0] == r_own
     finally:
         s.close()
+
+
+# ------------------------------------------------------------------ LM-12
+
+
+def test_lm12_ingest_chunked_rejected_validation_folded_and_redaction(tmp_path: Path) -> None:
+    import json
+
+    from recallkeeper_mcp.ingest import ingest_file, ingest_items
+
+    s = _make_store(tmp_path / "lm12.db")
+    try:
+        mid = s.remember("Water bill is $99", "fact", "robin", provenance="owner_words", source_ref="c1")
+        s.forget(mid, "wrong", "robin", rejected=True)
+        f = tmp_path / "rej.jsonl"
+        f.write_text(
+            json.dumps({"content": "The water bill came to $99", "source_ref": "r1", "source_bot": "abacus"}) + "\n",
+            encoding="utf-8",
+        )
+        r_file = ingest_file(s, f)
+        assert r_file["rejected"] == 1
+        assert r_file["results"][0]["outcome"] == "rejected"
+
+        # Invalid event_date, unknown entity, and malformed tags fail in dry_run too.
+        bad_date = [{"content": "Fact A", "source_ref": "r2", "source_bot": "abacus", "event_date": "not-a-date"}]
+        bad_ent = [{"content": "Fact B", "source_ref": "r3", "source_bot": "abacus", "entities": ["no-such-ent"]}]
+        bad_tags = [{"content": "Fact C", "source_ref": "r4", "source_bot": "abacus", "tags": [123]}]
+        assert ingest_items(s, bad_date, dry_run=True)["results"][0]["outcome"] == "error"
+        assert ingest_items(s, bad_ent, dry_run=True)["results"][0]["outcome"] == "error"
+        assert ingest_items(s, bad_tags, dry_run=True)["results"][0]["outcome"] == "error"
+
+        # Secret-like source_ref is redacted in error payload.
+        secret_ref = "sk-1234567890abcdefghijklmnop1234567890"
+        r_sec = ingest_items(s, [{"content": "ok note", "source_ref": secret_ref, "source_bot": "abacus"}])
+        assert r_sec["results"][0]["outcome"] == "error"
+        assert r_sec["results"][0]["source_ref"] == "<redacted>"
+        assert "sk-123456" not in json.dumps(r_sec)
+
+        # Re-ingesting a folded active memory returns duplicate instead of inserting another copy.
+        s.add_entity("Bluegill", "org")
+        base = date(2025, 1, 1)
+        for i in range(5):
+            d = (base + timedelta(days=i * 10)).isoformat() + "T12:00:00+00:00"
+            s.remember(
+                f"Bluegill pool service bill {i + 1} was ${100 + i} on account alpha.",
+                "fact",
+                "abacus",
+                created_at=d,
+                entities=["bluegill"],
+            )
+        run_summaries(s, date(2025, 6, 1), now="2025-06-01T02:00:00+00:00")
+        r_fold = ingest_items(
+            s,
+            [{"content": "Bluegill pool service bill 1 was $100 on account alpha.", "source_ref": "new-ref", "source_bot": "abacus"}],
+        )
+        assert r_fold["results"][0]["outcome"] == "duplicate"
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------ LM-13
+
+
+def test_lm13_undo_summary_after_forget_refused_and_owner_effort_counts_goal(tmp_path: Path) -> None:
+    from recallkeeper_mcp.receipts import list_receipts, undo
+    from recallkeeper_mcp.scopes import WriteScope
+
+    s = _make_store(tmp_path / "lm13.db")
+    try:
+        s.add_entity("Bluegill", "org")
+        base = date(2025, 1, 1)
+        for i in range(5):
+            d = (base + timedelta(days=i * 10)).isoformat() + "T12:00:00+00:00"
+            s.remember(
+                f"Bluegill pool service bill {i + 1} was ${100 + i} on account alpha.",
+                "fact",
+                "abacus",
+                created_at=d,
+                entities=["bluegill"],
+            )
+        run_summaries(s, date(2025, 6, 1), now="2025-06-01T02:00:00+00:00")
+        s1_id = s._conn.execute(
+            "SELECT id FROM memories WHERE source_bot = 'system' AND tags LIKE '%summary%'"
+        ).fetchone()["id"]
+        rec_built = list_receipts(s, kind="summary_built")["receipts"][0]
+        s.forget(s1_id, "retired manually", "robin")
+        with pytest.raises(ValueError, match="already undone or retired"):
+            with s._write_transaction():
+                undo(s, rec_built["ref"]["receipt_id"], by="fleet", client_id="fleet", viewer="robin")
+        st_row = s._conn.execute(
+            "SELECT disabled FROM summary_state WHERE scope = ?", (rec_built["ref"]["scope"],)
+        ).fetchone()
+        assert st_row is None or st_row[0] == 0
+
+        # goal_superseded is counted in owner_effort.automatic_changes_7d.
+        proj = WriteScope("project", "alpha")
+        s.remember("Goal 1: ship v1", "fact", "abacus", tags=["goal"], write_scope=proj)
+        s.remember("Goal 2: ship v2", "fact", "abacus", tags=["goal"], write_scope=proj)
+        assert s.stats()["owner_effort"]["automatic_changes_7d"] >= 1
+    finally:
+        s.close()

@@ -429,3 +429,120 @@ def test_goal_auto_supersede_strict_subject_order_and_receipt_timestamp(tmp_path
         assert rec["when"] != "2026-04-01T10:00:00+00:00"
     finally:
         st.close()
+
+
+def test_vector_index_refresh_catches_reused_conn_id_and_same_conn_max_rowid_reuse(tmp_path: Path) -> None:
+    """SL-3: refresh() detects max-rowid delete+insert across reused conn ids and same conn."""
+    import gc
+
+    db = tmp_path / "reuse.db"
+    wconn = sqlite3.connect(str(db))
+    wconn.execute("PRAGMA journal_mode=WAL")
+    wconn.execute("CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, vector BLOB NOT NULL)")
+    v_a = pack_vector(np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    v_b = pack_vector(np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    v_c = pack_vector(np.array([0.0, 0.0, 1.0], dtype=np.float32))
+    v_d = pack_vector(np.array([1.0, 1.0, 0.0], dtype=np.float32))
+    wconn.executemany("INSERT INTO memory_embeddings VALUES (?, ?)", [("A", v_a), ("B", v_b)])
+    wconn.commit()
+
+    idx = VectorIndex()
+    r1 = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    id1 = id(r1)
+    assert idx.refresh(r1) is True
+    assert idx.ids() == ["A", "B"]
+    r1.close()
+    del r1
+    gc.collect()
+    # Weakref finalizer dropped the GC'd connection's cached version (if supported by runtime).
+    assert id1 not in idx._conn_versions
+
+    # Delete max row B (rowid 2) and insert C (reusing rowid 2).
+    wconn.execute("DELETE FROM memory_embeddings WHERE memory_id = 'B'")
+    wconn.execute("INSERT INTO memory_embeddings VALUES ('C', ?)", (v_c,))
+    wconn.commit()
+
+    # Reuse the freed sqlite3.Connection address when possible and verify refresh still syncs.
+    kept: list[sqlite3.Connection] = []
+    r2: sqlite3.Connection | None = None
+    try:
+        for _ in range(50):
+            c = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+            if id(c) == id1:
+                r2 = c
+                break
+            kept.append(c)
+        target = r2 if r2 is not None else kept[0]
+        assert idx.refresh(target) is True
+        assert sorted(idx.ids()) == ["A", "C"]
+    finally:
+        if r2 is not None:
+            r2.close()
+        for c in kept:
+            c.close()
+
+    # Same-connection delete max row C (rowid 2) + insert D (reusing rowid 2): data_version unchanged.
+    wconn.execute("DELETE FROM memory_embeddings WHERE memory_id = 'C'")
+    wconn.execute("INSERT INTO memory_embeddings VALUES ('D', ?)", (v_d,))
+    wconn.commit()
+    try:
+        assert idx.refresh(wconn) is True
+        assert sorted(idx.ids()) == ["A", "D"]
+    finally:
+        wconn.close()
+
+
+def test_store_close_inside_read_scope_raises_and_keeps_other_reader_safe(tmp_path: Path) -> None:
+    """SL-9: close() called while holding a read connection must raise instead of skipping drain."""
+    db = tmp_path / "close_guard.db"
+    emb = EmbeddingService(model_name="fake", enabled=False)
+    st = MemoryStore(db, emb)
+    try:
+        st.remember("hello", "fact", "claude-code")
+        entered = threading.Event()
+        proceed = threading.Event()
+        seen: dict[str, object] = {}
+
+        def other_reader() -> None:
+            with st._read_scope():
+                entered.set()
+                proceed.wait(timeout=5)
+                seen["count"] = st._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+
+        t = threading.Thread(target=other_reader)
+        t.start()
+        assert entered.wait(timeout=5)
+        with st._read_scope():
+            with pytest.raises(RuntimeError, match="read connection"):
+                st.close()
+        assert not st._closed
+        assert dblock.try_exclusive(db) is None
+        proceed.set()
+        t.join(timeout=5)
+        assert seen["count"] == 1
+    finally:
+        st.close()
+
+
+def test_memory_store_in_memory_creates_no_files_and_reopens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SL-10: MemoryStore(Path(':memory:')) must not create .initialized/.lock files in CWD."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    emb = EmbeddingService(model_name="fake", enabled=False)
+    s1 = MemoryStore(Path(":memory:"), emb)
+    try:
+        s1.remember("ephemeral fact", "fact", "claude-code")
+        assert len(s1.recall("ephemeral")) == 1
+    finally:
+        s1.close()
+    assert list(cwd.iterdir()) == []
+
+    # Second open in the same CWD must also succeed cleanly.
+    s2 = MemoryStore(Path(":memory:"), emb)
+    try:
+        assert s2.recall("ephemeral") == []
+    finally:
+        s2.close()
+    assert list(cwd.iterdir()) == []
+

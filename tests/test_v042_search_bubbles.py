@@ -592,3 +592,177 @@ def test_sb9_history_stops_at_unreadable_rows_and_masks_superseded(store: Memory
     assert chain_fleet[0]["superseded"] is True and chain_fleet[0]["superseded_by"] == h_mid
     assert chain_fleet[1]["superseded"] is True and chain_fleet[1]["superseded_by"] == h_b
     assert chain_fleet[2]["superseded"] is False and chain_fleet[2]["superseded_by"] is None
+
+
+def test_sb10_bubble_applies_to_allows_dot_and_underscore(store: MemoryStore) -> None:
+    install_policies(
+        {
+            "fleet": FLEET_DEFAULT,
+            "bot-dot": dataclasses.replace(
+                FLEET_DEFAULT,
+                client_id="bot-dot",
+                allowed_bots=frozenset({"otto"}),
+                owner_words=False,
+                sensitivity_read=frozenset(),
+                projects=frozenset({"app.v1", "app_v2"}),
+            ),
+        }
+    )
+    store.remember(
+        "Link to v2",
+        kind="fact",
+        source_bot="otto",
+        tags=["goal", "applies-to-app_v2"],
+        write_scope=WriteScope("project", "app.v1"),
+        client_id="fleet",
+    )
+    store.remember(
+        "Critical blocker in v2",
+        kind="fact",
+        source_bot="otto",
+        tags=["blocker"],
+        write_scope=WriteScope("project", "app_v2"),
+        client_id="fleet",
+    )
+    b_dot = store.bubble(project="app.v1", topic="link", viewer="otto", client_id="bot-dot")
+    texts = [d["text"] for d in b_dot["details"]]
+    assert "Critical blocker in v2" in texts
+
+
+def test_sb11_decisions_normalizes_since_offset(store: MemoryStore) -> None:
+    store.remember(
+        "Use strict mode always",
+        kind="rule",
+        source_bot="robin",
+        provenance="owner_words",
+        created_at="2026-01-01T10:00:00+00:00",
+        client_id="fleet",
+    )
+    assert store.decisions(since="2026-01-01T14:00:00+00:00", viewer="robin", client_id="fleet") == []
+    assert store.decisions(since="2026-01-01T09:00:00-05:00", viewer="robin", client_id="fleet") == []
+    assert len(store.decisions(since="2026-01-01T05:00:00-05:00", viewer="robin", client_id="fleet")) == 1
+
+
+def test_sb12_out_of_range_plain_note_does_not_suppress_in_range_summary(tmp_path) -> None:
+    import numpy as np
+
+    from recallkeeper_mcp import summaries
+
+    class _FakeEmb:
+        def __init__(self, vecs: dict[str, np.ndarray]) -> None:
+            self.enabled = True
+            self._vecs = vecs
+
+        def embed_one(self, text: str) -> np.ndarray:
+            return self._vecs.get(text, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+
+        def embed(self, texts: list[str]) -> list[np.ndarray]:
+            return [self.embed_one(t) for t in texts]
+
+    q = "What happened with EX7?"
+    store = MemoryStore(
+        tmp_path / "sb12.db",
+        _FakeEmb({q: np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)}),
+    )
+    try:
+        store.remember(
+            "EX7 brake pads replaced and rotor inspection",
+            kind="fact",
+            source_bot=summaries.SUMMARY_BOT,
+            tags=[summaries.SUMMARY_TAG],
+            entities=["ex7"],
+            created_at="2026-05-10T12:00:00+00:00",
+            vector=np.array([0.95, 0.3122, 0.0, 0.0], dtype=np.float32),
+        )
+        parked_id = store.remember(
+            "Parked EX7 in driveway",
+            kind="fact",
+            source_bot="otto",
+            entities=["ex7"],
+            created_at="2026-05-11T12:00:00+00:00",
+            vector=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        )
+        with store._write_transaction():
+            store._conn.execute("DELETE FROM memory_entities WHERE memory_id = ?", (parked_id,))
+        store.remember(
+            "EX7 tire rotation scheduled next week",
+            kind="fact",
+            source_bot="otto",
+            entities=["ex7"],
+            created_at="2026-06-15T12:00:00+00:00",
+            vector=np.array([0.9, 0.4359, 0.0, 0.0], dtype=np.float32),
+        )
+        res = store.ask(
+            "What happened with EX7 in May 2026?",
+            viewer="robin",
+            client_id="fleet",
+            today=date(2026, 7, 1),
+        )
+        assert "brake pads replaced" in (res["answer"] or "")
+    finally:
+        store.close()
+
+
+def test_sb13_extreme_boundary_dates_do_not_overflow(store: MemoryStore) -> None:
+    from zoneinfo import ZoneInfo
+
+    from recallkeeper_mcp.dates import local_time
+
+    assert local_time("0001-01-01T00:00:00+00:00", ZoneInfo("America/New_York")) is None
+    assert local_time("9999-12-31T23:00:00+00:00", ZoneInfo("Asia/Tokyo")) is None
+    assert store.rows_in_range(date(1, 1, 1), date(1, 1, 10), viewer="robin", client_id="fleet") == []
+    assert store.rows_in_range(date(9999, 12, 20), date(9999, 12, 31), viewer="robin", client_id="fleet") == []
+    res = store.ask("What happened this year?", viewer="robin", client_id="fleet", today=date(9999, 6, 1))
+    assert res["status"] == "ok"
+
+
+def test_sb14_unpaired_surrogates_in_search_do_not_raise(store: MemoryStore) -> None:
+    store.remember("Hello brave world", kind="fact", source_bot="otto", client_id="fleet")
+    assert store.recall("\ud800", viewer="robin", client_id="fleet") == []
+    hits = store.recall("hello \ud800 world", viewer="robin", client_id="fleet")
+    assert any("Hello brave world" in h["content"] for h in hits)
+    res = store.ask("\ud800", viewer="robin", client_id="fleet")
+    assert res["status"] == "ok"
+
+
+def test_sb15_brief_empty_topic_does_not_promote_blank_subject_rules(store: MemoryStore) -> None:
+    from recallkeeper_mcp.scopes import call_scope
+
+    install_policies({"fleet": FLEET_DEFAULT, "bot-a": _restricted_policy("bot-a")})
+    store.remember(
+        "General blank-subject rule",
+        kind="rule",
+        source_bot="robin",
+        provenance="owner_words",
+        subject="",
+        created_at="2026-01-02T00:00:00+00:00",
+        client_id="fleet",
+    )
+    store.remember(
+        "Specific newer rule",
+        kind="rule",
+        source_bot="robin",
+        provenance="owner_words",
+        subject="unrelated",
+        created_at="2026-06-01T00:00:00+00:00",
+        client_id="fleet",
+    )
+    with call_scope("proj-a", None):
+        br = store.brief(viewer="otto", client_id="bot-a", topic=None)
+    assert [r["text"] for r in br["rules"]] == [
+        "Specific newer rule",
+        "General blank-subject rule",
+    ]
+    # Non-empty topic matching a subject still promotes it to tier 1.
+    store.remember(
+        "Topic matched older rule",
+        kind="rule",
+        source_bot="robin",
+        provenance="owner_words",
+        subject="deployments",
+        created_at="2025-12-01T00:00:00+00:00",
+        client_id="fleet",
+    )
+    with call_scope("proj-a", None):
+        br_topic = store.brief(viewer="otto", client_id="bot-a", topic="deployments")
+    assert br_topic["rules"][0]["text"] == "Topic matched older rule"

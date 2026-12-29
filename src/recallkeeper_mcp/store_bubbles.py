@@ -38,7 +38,7 @@ _BUBBLE_CORE_LIMIT = 64
 _BUBBLE_TAG_LIMIT = 24
 _BUBBLE_POOL = 48
 _BUBBLE_OVERLAP_PROJECTS_MAX = 8
-_APPLIES_TO_RE = re.compile(r"^applies-to-([a-z0-9][a-z0-9-]*)$")
+_APPLIES_TO_RE = re.compile(r"^applies-to-([a-z0-9][a-z0-9._-]*)$")
 
 
 

@@ -7,6 +7,9 @@
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
+    <string>@REPO_ROOT@/scripts/launchd-run.sh</string>
+    <string>--</string>
+    <string>/bin/bash</string>
     <string>@REPO_ROOT@/scripts/backup.sh</string>
   </array>
   <key>WorkingDirectory</key>

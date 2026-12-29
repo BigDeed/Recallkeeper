@@ -312,8 +312,9 @@ class FileTokenVerifier:
         if not forced and signature == self._state.signature:
             return False
         new_state = self._load(self._state)
-        # Invariant: swap and install run in one synchronous block (no await between them) and
-        # store workers never call get_policy, so a request sees the old pair or the new pair.
+        # Invariant: swap and install run in one synchronous block (no await between them).
+        # Store worker threads do call get_policy(), so server.py pins each call's policy
+        # snapshot via client_policy.pin_policy() to avoid mid-flight removals or policy flips.
         self._state = new_state  # atomic swap
         install_policies(new_state.policies)
         logger.info(

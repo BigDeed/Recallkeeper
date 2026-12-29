@@ -39,6 +39,12 @@ static int64_t ns_since(int64_t t0_us) {
 
 static bool parse_i32(const char * s, int32_t * out) {
     if (!s || !*s) return false;
+    const char * p = s;
+    if (*p == '-' || *p == '+') ++p;
+    if (*p < '0' || *p > '9') return false;
+    for (const char * q = p; *q != '\0'; ++q) {
+        if (*q < '0' || *q > '9') return false;
+    }
     errno = 0;
     char * end = nullptr;
     const long v = std::strtol(s, &end, 10);
@@ -48,7 +54,10 @@ static bool parse_i32(const char * s, int32_t * out) {
 }
 
 static bool parse_u32(const char * s, uint32_t * out) {
-    if (!s || !*s || s[0] == '-') return false;
+    if (!s || !*s) return false;
+    for (const char * q = s; *q != '\0'; ++q) {
+        if (*q < '0' || *q > '9') return false;
+    }
     errno = 0;
     char * end = nullptr;
     const unsigned long v = std::strtoul(s, &end, 10);
@@ -57,6 +66,8 @@ static bool parse_u32(const char * s, uint32_t * out) {
     return true;
 }
 
+static constexpr size_t k_max_input_bytes = 64u * 1024u * 1024u;
+
 static bool read_file(const char * path, std::string * out) {
     if (!path || !*path || !out) return false;
     FILE * f = std::fopen(path, "rb");
@@ -64,15 +75,23 @@ static bool read_file(const char * path, std::string * out) {
     out->clear();
     char buf[8192];
     size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out->append(buf, n);
-    const bool ok = std::ferror(f) == 0;
+    bool too_large = false;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (n > k_max_input_bytes - out->size()) {
+            too_large = true;
+            break;
+        }
+        out->append(buf, n);
+    }
+    const bool ok = !too_large && std::ferror(f) == 0;
     std::fclose(f);
+    if (!ok) out->clear();
     return ok;
 }
 
 static std::vector<llama_token> tokenize(
         const llama_vocab * vocab, const std::string & text, bool add_special, bool parse_special) {
-    if (!vocab) return {};
+    if (!vocab || text.size() > (size_t) INT32_MAX) return {};
     int32_t need = llama_tokenize(
         vocab, text.data(), (int32_t) text.size(), nullptr, 0, add_special, parse_special);
     if (need == INT32_MIN) return {};
