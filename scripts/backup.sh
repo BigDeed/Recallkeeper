@@ -92,10 +92,6 @@ if [[ ! -f "${DB}" ]]; then
   log "ERROR database not found: ${DB}"
   exit 1
 fi
-if [[ -e "${DEST}" || -L "${DEST}" ]]; then
-  log "ERROR ${DEST} already exists (two runs in the same second); nothing written"
-  exit 1
-fi
 
 # rotate <keep> <protected-file-or-empty> <file>...   (files sorted by name, oldest first)
 # Removes all but the newest <keep>, never the protected file, plus -wal/-shm sidecars.
@@ -245,17 +241,46 @@ dev_id() {
   stat -c %d -- "$1" 2>/dev/null || stat -f %d -- "$1"
 }
 
-# Hold a shared lock on <db>.lock (the same lock every MemoryStore holds) for the
-# whole run, so `recallkeeper restore --yes` cannot swap the database while it is read.
+# Serialize concurrent backup runs for this backup directory, then hold a shared
+# lock on <db>.lock (the same lock every MemoryStore holds) for the whole run so
+# `recallkeeper restore --yes` cannot swap the database while it is read.
+exec 8>>"${BACKUP_DIR}/.backup.lock"
+if ! flock_fd -x -n 8; then
+  log "ERROR another backup is already running for ${BACKUP_DIR}; nothing written"
+  exit 1
+fi
+
 exec 9>>"${DB}.lock"
 if ! flock_fd -s -w 60 9; then
   log "ERROR could not take the shared database lock within 60 s (restore in progress?)"
   exit 1
 fi
 
-# 1. Online backup, then integrity check of the new file.
-if ! python3 - "${DB}" "${DEST}" <<'PY'
-import sqlite3, sys
+if [[ ! -f "${DB}" ]]; then
+  log "ERROR database not found: ${DB}"
+  exit 1
+fi
+if [[ -e "${DEST}" || -L "${DEST}" ]]; then
+  log "ERROR ${DEST} already exists (two runs in the same second); nothing written"
+  exit 1
+fi
+
+TMP_DEST=""
+cleanup_tmp_dest() {
+  if [[ -n "${TMP_DEST}" ]]; then
+    rm -f -- "${TMP_DEST}" "${TMP_DEST}-wal" "${TMP_DEST}-shm"
+  fi
+}
+trap cleanup_tmp_dest EXIT
+
+TMP_DEST="$(python3 -c 'import os, sys, tempfile; fd, p = tempfile.mkstemp(prefix=".tmp-backup-", suffix=".db", dir=sys.argv[1]); os.close(fd); print(p)' "${BACKUP_DIR}")" || {
+  log "ERROR could not create temporary backup file in ${BACKUP_DIR}"
+  exit 1
+}
+
+# 1. Online backup into a temp file, integrity check, then atomic rename.
+if ! python3 - "${DB}" "${TMP_DEST}" <<'PY'
+import os, sqlite3, sys
 src, dest = sys.argv[1], sys.argv[2]
 con = sqlite3.connect(src)
 try:
@@ -266,20 +291,47 @@ try:
         bck.close()
 finally:
     con.close()
+fd = os.open(dest, os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
 PY
 then
-  rm -f -- "${DEST}" "${DEST}-wal" "${DEST}-shm"
   log "ERROR local backup failed (source unreadable or corrupt)"
   exit 1
 fi
-chmod 600 "${DEST}"
+chmod 600 "${TMP_DEST}"
 
-if ! check_db "${DEST}" integrity_check setdelete 2>/dev/null; then
-  mv -f -- "${DEST}" "${DEST%.db}.corrupt"
-  rm -f -- "${DEST}-wal" "${DEST}-shm"
+if ! check_db "${TMP_DEST}" integrity_check setdelete 2>/dev/null; then
+  mv -f -- "${TMP_DEST}" "${DEST%.db}.corrupt"
+  rm -f -- "${TMP_DEST}-wal" "${TMP_DEST}-shm"
+  TMP_DEST=""
   log "ERROR integrity_check failed; renamed to ${DEST%.db}.corrupt, rotation skipped"
   exit 1
 fi
+if ! python3 - "${TMP_DEST}" "${DEST}" <<'PY'
+import os, sys
+tmp, dest = sys.argv[1], sys.argv[2]
+if os.path.lexists(dest):
+    sys.exit(2)
+fd = os.open(tmp, os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+os.rename(tmp, dest)
+dfd = os.open(os.path.dirname(dest) or ".", os.O_RDONLY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY
+then
+  log "ERROR ${DEST} already exists (two runs in the same second); nothing written"
+  exit 1
+fi
+TMP_DEST=""
 log "Backup written: ${DEST} (integrity ok)"
 
 # 2. Local rotation (never removes the file just written).

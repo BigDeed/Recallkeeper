@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from recallkeeper_mcp.dates import find_dates
@@ -68,13 +69,31 @@ def _stem(word: str) -> str:
     return word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith("ss") else word
 
 
+def _norm_numeric(value: str) -> str:
+    """Normalize money/percent text while keeping decimal points and dropping trailing zeros."""
+    compact = re.sub(r"[,\s]", "", value)
+    m = re.match(r"^([^\d]*)(\d+(?:\.\d+)?)(.*)$", compact)
+    if not m:
+        return compact
+    prefix, num_text, suffix = m.groups()
+    try:
+        text = format(Decimal(num_text), "f")
+    except InvalidOperation:
+        return compact
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return f"{prefix}{text or '0'}{suffix}"
+
+
 def value_labels(text: str) -> list[tuple[str, str, frozenset[str]]]:
     """Each amount, percent and long id in the text: (kind, value, label). The label is the last
     two content words before the value."""
     found = []
     for kind, rx in (("money", _MONEY), ("percent", _PCT), ("id", _ID)):
         for m in rx.finditer(text):
-            found.append((m.start(), kind, re.sub(r"[,\s]", "", m.group(0)), m))
+            raw = m.group(0)
+            norm = re.sub(r"[,\s]", "", raw) if kind == "id" else _norm_numeric(raw)
+            found.append((m.start(), kind, norm, m))
     found.sort(key=lambda f: f[0])
     out = []
     for start, kind, value, _m in found:

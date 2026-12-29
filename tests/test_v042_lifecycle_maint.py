@@ -262,12 +262,31 @@ def test_lm3_scheduler_and_maintenance_scans_hold_locks(tmp_path: Path) -> None:
             ac = auto_close_cards(s, date(2026, 12, 29), dry_run=True)
             assert ac["dry_run"] is True
 
-            # Live apply_owner_updates blocks until writer releases _write_lock.
-            def run_live_ou() -> None:
+            # Live apply_owner_updates runs scan_conflicts via _read_scope() (never seeing
+            # uncommitted u1 and never touching _primary_conn unlocked), and blocks on
+            # _write_transaction() if there is work to apply.
+            live_saw: dict[str, bool] = {}
+
+            def check_active_live(st):
+                live_saw["unlocked_primary"] = (
+                    st._write_owner is None
+                    and getattr(st._read_tls, "conn", None) is None
+                    and st._conn is st._primary_conn
+                )
+                rows = orig_active(st)
+                live_saw["saw_u1"] = any(r["id"] == "u1" for r in rows)
+                return rows
+
+            with patch("recallkeeper_mcp.audit._active_rows", side_effect=check_active_live):
                 apply_owner_updates(s, dry_run=False)
+            assert live_saw == {"unlocked_primary": False, "saw_u1": False}
+
+            # Live scheduler._run_audit blocks until writer releases _write_lock.
+            def run_sched_audit() -> None:
+                sched._run_audit()
                 done.set()
 
-            to = threading.Thread(target=run_live_ou)
+            to = threading.Thread(target=run_sched_audit)
             to.start()
             time.sleep(0.1)
             assert not done.is_set()
@@ -346,3 +365,340 @@ def test_lm5_jsonl_preserves_u2028_and_u2029(tmp_path: Path) -> None:
     finally:
         s1.close()
         s2.close()
+
+
+# ------------------------------------------------------------------ LM-6
+
+
+def test_lm6_stats_entities_count_is_scoped(tmp_path: Path, policies) -> None:
+    s = _make_store(tmp_path / "lm6.db")
+    try:
+        s.add_entity("SecretClinic", "org", description="Oncology")
+        s.remember("Robin visited SecretClinic for chemotherapy diagnosis", "fact", "juno", entities=["secretclinic"])
+        s.add_entity("PublicBench", "thing", description="Park bench")
+        s.remember("PublicBench is painted green", "fact", "abacus", entities=["publicbench"])
+
+        restricted_ents = s.list_entities(viewer="abacus", client_id="abacus-tok")
+        restricted_stats = s.stats(viewer="abacus", client_id="abacus-tok")
+        fleet_stats = s.stats(viewer="robin", client_id="fleet")
+        assert restricted_stats["entities"] == len(restricted_ents) == 1
+        assert fleet_stats["entities"] > restricted_stats["entities"]
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------ LM-7
+
+
+def test_lm7_scheduler_backup_atomic_0600_and_cleans_up_failure(tmp_path: Path) -> None:
+    import sqlite3
+    import stat
+
+    s = _make_store(tmp_path / "lm7.db")
+    try:
+        s.remember("Backup me", "fact", "abacus")
+        sched = Scheduler(store=s, data_dir=tmp_path)
+        orig_connect = sqlite3.connect
+        modes_during: list[int] = []
+
+        def spy_connect(target, *args, **kwargs):
+            conn = orig_connect(target, *args, **kwargs)
+            if ".recallkeeper-backup-" in str(target):
+                modes_during.append(stat.S_IMODE(os.stat(target).st_mode))
+            return conn
+
+        orig_umask = os.umask(0o022)
+        try:
+            with patch("sqlite3.connect", side_effect=spy_connect):
+                p1 = Path(sched._run_backup())
+        finally:
+            os.umask(orig_umask)
+        assert p1.exists()
+        if os.name != "nt":
+            assert modes_during == [0o600]
+            assert stat.S_IMODE(p1.stat().st_mode) == 0o600
+
+        # Simulate backup failure: temp file removed, no corrupt backup blocks retry.
+        p1.unlink()
+
+        class FailingConn:
+            def __init__(self, real):
+                self._r = real
+
+            def backup(self, dst):
+                dst.execute("CREATE TABLE partial (x)")
+                dst.commit()
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                self._r.close()
+
+            def __getattr__(self, name):
+                return getattr(self._r, name)
+
+        def fail_connect(target, *args, **kwargs):
+            conn = orig_connect(target, *args, **kwargs)
+            if str(target) == str(s.db_path):
+                return FailingConn(conn)
+            return conn
+
+        with patch("sqlite3.connect", side_effect=fail_connect):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                sched._run_backup()
+
+        bdir = tmp_path / "backups"
+        assert list(bdir.glob("recallkeeper-*.db")) == []
+        assert list(bdir.glob(".recallkeeper-backup-*.tmp")) == []
+
+        p2 = Path(sched._run_backup())
+        assert p2.exists()
+        con = sqlite3.connect(p2)
+        try:
+            assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            con.close()
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------ LM-8
+
+
+def test_lm8_jsonl_fidelity_scope_validation_and_embed_outside_tx(tmp_path: Path) -> None:
+    from recallkeeper_mcp.jsonl_io import ImportFormatError, import_record
+
+    s1 = _make_store(tmp_path / "s1.db")
+    s2 = _make_store(tmp_path / "s2.db")
+    s3 = _make_store(tmp_path / "s3.db")
+    try:
+        s1.add_entity("AutoEnt", "thing")
+        s1.add_entity("OrphanEnt", "thing", description="no links")
+        with s1._write_transaction():
+            s1._conn.execute("UPDATE entities SET source = 'auto' WHERE id = 'autoent'")
+            s1._conn.execute("UPDATE entities SET source = 'auto' WHERE id = 'orphanent'")
+
+        # Zero-memory store still exports orphan entities.
+        orphan_only_lines = export_lines(s1)
+        assert len(orphan_only_lines) == 1
+        import_lines(s3, orphan_only_lines)
+        row_o = s3._conn.execute("SELECT source, description FROM entities WHERE id = 'orphanent'").fetchone()
+        assert row_o is not None and tuple(row_o) == ("auto", "no links")
+
+        # Store with memory + linked auto entity + orphan entity round-trips both.
+        s1.remember("Fact about AutoEnt", "fact", "abacus", entities=["autoent"])
+        lines = export_lines(s1)
+        assert len(lines) == 1
+        import_lines(s2, lines)
+        assert s2._conn.execute("SELECT source FROM entities WHERE id = 'autoent'").fetchone()[0] == "auto"
+        assert s2._conn.execute("SELECT source FROM entities WHERE id = 'orphanent'").fetchone()[0] == "auto"
+
+        # Invalid scope, missing project scope_key, and bad expires_at fail validation.
+        for bad_fields in (
+            {"scope": "bogus", "scope_key": None},
+            {"scope": "project", "scope_key": None},
+            {"scope": "shared", "scope_key": "stray"},
+            {"scope": "shared", "scope_key": None, "expires_at": "not-a-date"},
+        ):
+            bad_line = (
+                '{"export_version":2,"id":"bad-1","content":"x","kind":"fact","source_bot":"abacus",'
+                '"created_at":"2026-01-01T00:00:00+00:00","tags":[],"note":0,'
+                '"provenance":"bot_inferred","sensitivity":"normal","entities":[],'
+                + ",".join(f'"{k}":{__import__("json").dumps(v)}' for k, v in bad_fields.items())
+                + "}"
+            )
+            with pytest.raises(ImportFormatError):
+                import_lines(s2, [bad_line])
+
+        # embed_one runs before BEGIN IMMEDIATE (_tx_depth == 0).
+        depths: list[int] = []
+
+        class SpyEmb:
+            model_name = "spy"
+            enabled = True
+
+            def embed_one(self, text: str):
+                depths.append(s2._tx_depth)
+                return None
+
+        s2.embeddings = SpyEmb()
+        v2_line = (
+            '{"export_version":2,"id":"emb-tx-1","content":"Embed outside tx","kind":"fact",'
+            '"source_bot":"abacus","created_at":"2026-01-01T00:00:00+00:00","tags":[],"note":0,'
+            '"provenance":"bot_inferred","sensitivity":"normal","entities":[]}'
+        )
+        import_lines(s2, [v2_line])
+        assert depths == [0]
+
+        # Legacy import_record validates fields before write.
+        with pytest.raises(ImportFormatError):
+            import_record(s2, {"content": "hello", "source_bot": "abacus", "kind": "bogus"})
+    finally:
+        s1.close()
+        s2.close()
+        s3.close()
+
+
+# ------------------------------------------------------------------ LM-9
+
+
+def test_lm9_summaries_dry_run_matches_live_quiet_and_unsafe(tmp_path: Path) -> None:
+    s = _make_store(tmp_path / "lm9a.db")
+    s2 = _make_store(tmp_path / "lm9b.db")
+    try:
+        s.add_entity("Bluegill", "org")
+        base = date(2025, 1, 1)
+        for i in range(5):
+            d = (base + timedelta(days=i * 10)).isoformat() + "T12:00:00+00:00"
+            s.remember(
+                f"Bluegill pool service bill {i + 1} was ${100 + i} on account alpha.",
+                "fact",
+                "abacus",
+                created_at=d,
+                entities=["bluegill"],
+            )
+        live1 = run_summaries(s, date(2025, 4, 20), now="2025-04-20T02:00:00+00:00")
+        assert live1["too_few"] == 1
+        prev = run_summaries(s, date(2025, 6, 1), now="2025-06-01T02:00:00+00:00", dry_run=True)
+        live2 = run_summaries(s, date(2025, 6, 1), now="2025-06-01T02:00:00+00:00", dry_run=False)
+        assert prev["quiet"] == 1 and live2["quiet"] == 1
+        assert prev["would_build"] == live2["built"] == 0
+
+        # Manually lowered sensitive rows fail classify() == 'normal' in both preview and live.
+        s2.add_entity("ClinicCo", "org")
+        for i in range(5):
+            d = (base + timedelta(days=i * 10)).isoformat() + "T12:00:00+00:00"
+            mid = s2.remember(
+                f"ClinicCo checkup visit bill {i + 1} was ${100 + i} on account beta.",
+                "fact",
+                "robin",
+                created_at=d,
+                entities=["clinicco"],
+            )
+            s2.set_sensitivity(mid, "normal", as_bot="robin", reason="lowered")
+        prev2 = run_summaries(s2, date(2025, 6, 1), now="2025-06-01T02:00:00+00:00", dry_run=True)
+        live2b = run_summaries(s2, date(2025, 6, 1), now="2025-06-01T02:00:00+00:00", dry_run=False)
+        assert prev2["would_build"] == 0 and prev2["unsafe"] == 1
+        assert live2b["built"] == 0 and live2b["unsafe"] == 1
+    finally:
+        s.close()
+        s2.close()
+
+
+# ------------------------------------------------------------------ LM-10 + VC-1
+
+
+def test_lm10_chained_undo_refused_and_vc1_scan_uses_read_scope(tmp_path: Path) -> None:
+    import numpy as np
+
+    from recallkeeper_mcp.receipts import list_receipts, undo
+    from recallkeeper_mcp.scopes import WriteScope
+
+    class ConstEmb:
+        model_name = "const"
+        enabled = True
+
+        def embed_one(self, text: str):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def embed(self, texts: list[str]):
+            return [self.embed_one(t) for t in texts]
+
+    s = MemoryStore(tmp_path / "lm10.db", ConstEmb(), allow_create=True)
+    try:
+        # Chained goal_superseded: undoing G1->G2 while G2->G3 is active must fail.
+        proj = WriteScope("project", "alpha")
+        g1 = s.remember("Goal 1: ship v1", "fact", "abacus", tags=["goal"], write_scope=proj)
+        s.remember("Goal 2: ship v2", "fact", "abacus", tags=["goal"], write_scope=proj)
+        s.remember("Goal 3: ship v3", "fact", "abacus", tags=["goal"], write_scope=proj)
+        g_recs = list_receipts(s, kind="goal_superseded")["receipts"]
+        r1 = [r for r in g_recs if r["ref"]["old_id"] == g1][0]
+        with pytest.raises(ValueError, match="newer project goal"):
+            with s._write_transaction():
+                undo(s, r1["ref"]["receipt_id"], by="fleet", client_id="fleet", viewer="robin")
+
+        # Chained owner_update: undoing O1->O2 while O2->O3 is active must fail;
+        # also VC-1: scan_conflicts inside apply_for_new_row uses _read_scope (not unlocked primary).
+        used_primary_unlocked: list[bool] = []
+        orig_scan = audit_mod.scan_conflicts
+
+        def spy_scan(st, *args, **kwargs):
+            on_primary_unlocked = (
+                st._write_owner is None
+                and getattr(st._read_tls, "conn", None) is None
+                and st._conn is st._primary_conn
+            )
+            used_primary_unlocked.append(on_primary_unlocked)
+            return orig_scan(st, *args, **kwargs)
+
+        with patch("recallkeeper_mcp.audit.scan_conflicts", side_effect=spy_scan):
+            o1 = s.remember(
+                "Budget cap for house bills is $100", "rule", "robin",
+                subject="cap", provenance="owner_words", source_ref="c1",
+                created_at="2026-01-01T10:00:00+00:00",
+            )
+            s.remember(
+                "Budget cap for house bills is $200", "rule", "robin",
+                subject="cap", provenance="owner_words", source_ref="c2",
+                created_at="2026-01-02T10:00:00+00:00",
+            )
+            s.remember(
+                "Budget cap for house bills is $300", "rule", "robin",
+                subject="cap", provenance="owner_words", source_ref="c3",
+                created_at="2026-01-03T10:00:00+00:00",
+            )
+        assert used_primary_unlocked and not any(used_primary_unlocked)
+
+        ou_recs = list_receipts(s, kind="owner_update")["receipts"]
+        ou1 = [r for r in ou_recs if r["ref"]["old_id"] == o1][0]
+        with pytest.raises(ValueError, match="newer memory"):
+            with s._write_transaction():
+                undo(s, ou1["ref"]["receipt_id"], by="fleet", client_id="fleet", viewer="robin")
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------ LM-11
+
+
+def test_lm11_restricted_token_cannot_retire_owner_words_rule_via_card(tmp_path: Path, policies) -> None:
+    import numpy as np
+
+    from recallkeeper_mcp.cards import review_cards
+
+    class ConstEmb:
+        model_name = "const"
+        enabled = True
+
+        def embed_one(self, text: str):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def embed(self, texts: list[str]):
+            return [self.embed_one(t) for t in texts]
+
+    s = MemoryStore(tmp_path / "lm11.db", ConstEmb(), allow_create=True)
+    try:
+        r_own = s.remember(
+            "Budget cap for house bills is $100", "rule", "robin",
+            subject="cap", provenance="owner_words", source_ref="c1",
+            created_at="2026-01-01T10:00:00+00:00",
+        )
+        r_bot = s.remember(
+            "Budget cap for house bills is $900", "fact", "abacus",
+            subject="cap", provenance="bot_inferred",
+            created_at="2026-01-02T10:00:00+00:00",
+        )
+        s.run_audit()
+        card = review_cards(s, viewer="abacus", client_id="abacus-tok")["cards"][0]
+        cid = card["card_id"]
+
+        # Retiring the owner_words rule via pick_2 is refused for restricted client.
+        with pytest.raises(ValueError, match="owner's own words|own words"):
+            s.answer_card(cid, "pick_2", "abacus", client_id="abacus-tok")
+        assert s._conn.execute("SELECT superseded_by FROM memories WHERE id = ?", (r_own,)).fetchone()[0] is None
+
+        # Keeping the owner_words rule and retiring the bot note via pick_1 IS allowed.
+        ans = s.answer_card(cid, "pick_1", "abacus", client_id="abacus-tok")
+        assert ans["memories_replaced"] == 1
+        assert s._conn.execute("SELECT superseded_by FROM memories WHERE id = ?", (r_bot,)).fetchone()[0] == r_own
+    finally:
+        s.close()

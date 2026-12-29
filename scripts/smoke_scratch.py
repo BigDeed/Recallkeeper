@@ -116,7 +116,7 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="recallkeeper-scratch-"))
     data = root / "data"
     data.mkdir()
-    s = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+    s = sqlite3.connect(f"{Path(src).resolve().as_uri()}?mode=ro", uri=True)
     d = sqlite3.connect(data / "recallkeeper.db")
     s.backup(d)
     d.close()
@@ -138,7 +138,7 @@ def main() -> int:
     }
     exe = str(Path(sys.executable).parent / "recallkeeper")
     subprocess.run([exe, "token-init"], env=env, check=True, capture_output=True)
-    proc = subprocess.Popen([exe, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([exe, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         base = f"http://127.0.0.1:{PORT}"
         for _ in range(120):

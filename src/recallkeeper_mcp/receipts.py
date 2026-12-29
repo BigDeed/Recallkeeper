@@ -368,6 +368,11 @@ def _undo_goal_superseded(store: MemoryStore, ref: dict[str, Any], stamp: str) -
     ).fetchone()
     if row is None or row["forgotten_at"] is not None or row["superseded_by"] != new_id:
         _refuse("The previous project goal changed again since, so this replacement cannot be undone.")
+    new_row = conn.execute(
+        "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (new_id,)
+    ).fetchone()
+    if new_row is None or new_row["forgotten_at"] is not None or new_row["superseded_by"] is not None:
+        _refuse("The newer project goal changed again since, so this replacement cannot be undone.")
     conn.execute(
         "UPDATE memories SET superseded_by = NULL WHERE id = ? AND superseded_by = ?",
         (old_id, new_id),

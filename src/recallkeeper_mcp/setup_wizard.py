@@ -116,7 +116,9 @@ def _stdio_env(settings: Settings) -> dict[str, str]:
 
 
 def _toml_inline_table(values: dict[str, str]) -> str:
-    return "{ " + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in values.items()) + " }"
+    from recallkeeper_mcp.site_profile import _toml_str
+
+    return "{ " + ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in values.items()) + " }"
 
 
 def client_config(client: str, settings: Settings, token: str, transport: str | None = None) -> str:
@@ -127,10 +129,13 @@ def client_config(client: str, settings: Settings, token: str, transport: str | 
     command, args = _local_command(settings)
     extra_env = _stdio_env(settings)
     if client == "codex":
+        from recallkeeper_mcp.site_profile import _toml_str
+
+        args_toml = "[" + ", ".join(_toml_str(a) for a in args) + "]"
         text = (
             "[mcp_servers.recallkeeper]\n"
-            f"command = {json.dumps(command)}\n"
-            f"args = {json.dumps(args)}\n"
+            f"command = {_toml_str(command)}\n"
+            f"args = {args_toml}\n"
         )
         if extra_env:
             text += f"env = {_toml_inline_table(extra_env)}\n"
@@ -150,9 +155,11 @@ def _http_config(client: str, settings: Settings, token: str) -> str:
     if client == "zed":
         return json.dumps({"context_servers": {"recallkeeper": {"url": url, "headers": auth}}}, indent=2)
     if client == "codex":
+        from recallkeeper_mcp.site_profile import _toml_str
+
         return (
             "[mcp_servers.recallkeeper]\n"
-            f"url = {json.dumps(url)}\n"
+            f"url = {_toml_str(url)}\n"
             f"http_headers = {_toml_inline_table(auth)}\n"
         )
     if client == "grok-bot":
@@ -203,17 +210,14 @@ def _ensure_profile(client: str, owner_name: str | None) -> tuple[str, str | Non
 
 def _ensure_token(settings: Settings) -> tuple[str, bool]:
     """Create the owner token if missing. Returns (token, created)."""
+    from recallkeeper_mcp.site_profile import write_private_atomic
+
     path = settings.token_file
     if path.exists():
         token = path.read_text(encoding="utf-8").strip()
         return token, False
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
     token = generate_token()
-    path.write_text(token + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:  # Windows: ACLs on the profile directory govern access
-        pass
+    write_private_atomic(path, token + "\n")
     return token, True
 
 

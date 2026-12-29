@@ -434,7 +434,11 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                 row[0]: row[1] for row in self._conn.execute(ingested_sql, visible_params)
             },
             "valid_bots": valid_ids(),
-            "entities": self._conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0],
+            "entities": (
+                self._conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+                if client_id == "fleet"
+                else len(self._visible_entities(viewer, client_id))
+            ),
             "entity_links": self._conn.execute(links_sql, visible_params).fetchone()[0],
             "owner_effort": self._owner_effort(viewer, client_id),
         }

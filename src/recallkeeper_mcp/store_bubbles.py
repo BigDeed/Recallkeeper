@@ -431,7 +431,8 @@ class StoreBubblesMixin(_StoreMixinHost):
             clauses = " OR ".join("memory_ids LIKE ?" for _mid in candidates)
             rows = self._conn.execute(
                 "SELECT memory_ids, detail FROM pending_review"
-                f" WHERE status = 'pending' AND flag_type = 'conflict' AND ({clauses})",
+                " WHERE status = 'pending' AND flag_type = 'conflict' AND severity != 'info'"
+                f" AND ({clauses})",
                 tuple(f"%{mid}%" for mid in sorted(candidate_ids)),
             ).fetchall()
             for row in rows:

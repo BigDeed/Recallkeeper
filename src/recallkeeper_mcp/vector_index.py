@@ -51,9 +51,9 @@ def normalized(vector: Any) -> np.ndarray | None:
         return None
     if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
         return None
-    norm = float(np.linalg.norm(arr))
+    norm = float(np.linalg.norm(arr.astype(np.float64)))
     if norm > 0.0:
-        arr = arr / norm
+        arr = (arr.astype(np.float64) / norm).astype(np.float32)
     return arr.astype(np.float32, copy=False)
 
 

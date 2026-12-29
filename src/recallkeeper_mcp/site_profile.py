@@ -39,7 +39,9 @@ changing it.
 
 from __future__ import annotations
 
+import os
 import re
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -292,8 +294,63 @@ def load_profile(path: Path | None = None) -> SiteProfile:
 
 
 def _toml_str(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def write_private_atomic(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via a private (0600) sibling temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    fd = -1
+    for _ in range(32):
+        candidate = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        tmp_path = candidate
+        break
+    if tmp_path is None:
+        raise OSError(f"Could not create a temporary file beside {path}")
+    replaced = False
+    fchmod = getattr(os, "fchmod", None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            if os.name != "nt" and fchmod is not None:
+                fchmod(fh.fileno(), 0o600)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _toml_list(values: tuple[str, ...]) -> str:
@@ -341,12 +398,7 @@ def write_profile(profile: SiteProfile, path: Path) -> None:
     """Write the profile privately (mode 600 where the platform has modes)."""
     text = render_profile(profile)
     parse_profile(tomllib.loads(text))  # never write a file that would not load
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:  # Windows: the profile directory's ACL governs access
-        pass
+    write_private_atomic(path, text)
 
 
 def with_bot(

@@ -444,18 +444,15 @@ def cmd_token_revoke(args: argparse.Namespace) -> int:
 
 
 def cmd_token_init(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.site_profile import write_private_atomic
+
     settings = load_settings()
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
     path = settings.token_file
     if path.exists() and not args.force:
         print(f"Token file already exists: {path}")
         return 0
     token = generate_token()
-    path.write_text(token + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:  # Windows: the profile ACL governs access
-        pass
+    write_private_atomic(path, token + "\n")
     print(f"Wrote token to {path}")
     return 0
 

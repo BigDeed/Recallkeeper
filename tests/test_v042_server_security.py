@@ -21,7 +21,10 @@ from starlette.testclient import TestClient
 from recallkeeper_mcp.auth import generate_token
 from recallkeeper_mcp.config import Settings, load_settings
 from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.oauth_flow import AttemptLimiter
 from recallkeeper_mcp.oauth_store import MAX_GRANTS, OAuthStore
+from recallkeeper_mcp.ingest import ingest_inbox
+from recallkeeper_mcp.secrets_guard import find_secret
 from recallkeeper_mcp.rate_limit import (
     _GLOBAL_AUTH_FAIL_KEY,
     RateLimitMiddleware,
@@ -282,12 +285,15 @@ def test_ss2_purge_removes_revoked_expired_and_abandoned_grants(tmp_path: Path) 
     )
     assert replay["ok"] is False
     assert store.verify_access(rot["access_token"]) is None
+    # verify_access is read-only (SS-5); next _mutate purges the revoked grant's tokens.
+    store._mutate(lambda _data: None)
     raw_after = json.loads(store.path.read_text(encoding="utf-8"))
     assert raw_after["tokens"] == {}
     assert len(raw_after["grants"]) == 1
     assert next(iter(raw_after["grants"].values()))["revoked"] is True
     with patch("recallkeeper_mcp.oauth_store._now", return_value=time.time() + 100):
-        store.verify_access("missing")
+        # verify_access is read-only (SS-5); trigger _purge via _mutate.
+        store._mutate(lambda _data: None)
     assert json.loads(store.path.read_text(encoding="utf-8"))["grants"] == {}
 
     # Also verify an unused live code retains its grant until code_ttl expires.
@@ -303,7 +309,7 @@ def test_ss2_purge_removes_revoked_expired_and_abandoned_grants(tmp_path: Path) 
     assert store.issue_code(txn2["id"], "juno") is not None
     assert len(json.loads(store.path.read_text(encoding="utf-8"))["grants"]) == 1
     with patch("recallkeeper_mcp.oauth_store._now", return_value=time.time() + 100):
-        store.verify_access("missing")
+        store._mutate(lambda _data: None)
     assert json.loads(store.path.read_text(encoding="utf-8"))["grants"] == {}
 
 
@@ -410,5 +416,262 @@ def test_ss3_oauth_service_respects_trust_proxy(tmp_path: Path) -> None:
             )
             # Same loopback peer despite varying XFF -> hits oauth_failure_limit=2.
             assert r2.status_code == 429
+    finally:
+        store.close()
+
+
+def test_ss4_attempt_limiter_prunes_sweeps_and_caps_keys() -> None:
+    lim = AttemptLimiter(limit=5, window=0.02, max_keys=10, sweep_interval=0.02)
+    for i in range(10):
+        assert lim.reached(f"10.0.0.{i}") is False
+    assert lim._hits == {}
+
+    for i in range(10):
+        lim.add(f"10.0.0.{i}")
+    assert len(lim._hits) == 10
+    # At max_keys, an unknown key fails closed rather than expanding _hits.
+    assert lim.reached("10.0.0.99") is True
+    lim.add("10.0.0.99")
+    assert len(lim._hits) == 10
+
+    time.sleep(0.03)
+    assert lim.reached("10.0.0.99") is False
+    assert lim._hits == {}
+
+
+def test_ss5_oauth_store_reads_non_mutating_and_fail_closed(tmp_path: Path) -> None:
+    store = OAuthStore(tmp_path, access_ttl=3600, code_ttl=60, refresh_ttl=3600)
+    client = store.register_client(
+        {"redirect_uris": ["http://localhost:8080/cb"], "grant_types": ["authorization_code", "refresh_token"]}
+    )
+    os.chmod(store.directory, 0o500)
+    try:
+        before_mode = store.directory.stat().st_mode & 0o777
+        before_ino = store.path.stat().st_ino
+        with patch.object(store, "_write", side_effect=AssertionError("read path wrote state.json")):
+            assert store.get_client(client["client_id"]) is not None
+            assert store.get_transaction("missing") is None
+            assert store.verify_access("missing") is None
+            assert store.list_grants() == []
+        assert (store.directory.stat().st_mode & 0o777) == before_mode
+        assert store.path.stat().st_ino == before_ino
+    finally:
+        os.chmod(store.directory, 0o700)
+
+    # Corrupt non-dict top-level key fails closed instead of wiping state.json.
+    raw = json.loads(store.path.read_text(encoding="utf-8"))
+    raw["grants"] = "CORRUPT"
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable"):
+        store.verify_access("anything")
+    with pytest.raises(ValueError, match="unreadable"):
+        store.list_grants()
+    with pytest.raises(ValueError, match="unreadable"):
+        store.register_client(
+            {"redirect_uris": ["http://localhost:8080/cb"], "grant_types": ["authorization_code", "refresh_token"]}
+        )
+    assert json.loads(store.path.read_text(encoding="utf-8"))["grants"] == "CORRUPT"
+
+
+def test_ss6_chunked_oauth_bodies_rejected_with_413(tmp_path: Path) -> None:
+    import asyncio
+    import httpx
+
+    tok_file = tmp_path / "token"
+    _write_token(tok_file, generate_token())
+    store = MemoryStore(tmp_path / "recallkeeper.db", _disabled_embeddings(), allow_create=True)
+    try:
+        cfg = Settings(
+            data_dir=tmp_path,
+            token_file=tok_file,
+            tokens_dir=tmp_path / "tokens",
+            host="127.0.0.1",
+            port=47995,
+            max_content_bytes=65536,
+            rate_limit_per_minute=100,
+            oauth_enabled=True,
+            oauth_issuer="http://127.0.0.1:47995",
+            oauth_resource="http://127.0.0.1:47995",
+        )
+        app = build_http_app(create_mcp_server(cfg, store), cfg, store)
+
+        async def run() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:47995") as c:
+                big_json = json.dumps({"redirect_uris": ["http://localhost:8080/cb"], "pad": "x" * 20000}).encode()
+                big_form = ("grant_type=refresh_token&client_id=x&pad=" + "y" * 20000).encode()
+
+                async def chunks(payload: bytes):
+                    for i in range(0, len(payload), 4096):
+                        yield payload[i : i + 4096]
+
+                r_reg = await c.post("/register", content=chunks(big_json), headers={"Content-Type": "application/json"})
+                assert r_reg.status_code == 413
+                r_tok = await c.post(
+                    "/token",
+                    content=chunks(big_form),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                assert r_tok.status_code == 413
+                r_auth = await c.post(
+                    "/authorize",
+                    content=chunks(big_form),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                assert r_auth.status_code == 413
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_ss7_refresh_checks_client_policy_and_revokes(tmp_path: Path) -> None:
+    tok_file = tmp_path / "token"
+    _write_token(tok_file, generate_token())
+    tokens_dir = tmp_path / "tokens"
+    issue_token("juno-ref", tokens_dir=tokens_dir, bots=["juno"], toolsets=["core"])
+    juno_tok = (tokens_dir / "juno-ref").read_text(encoding="utf-8").strip()
+
+    store = MemoryStore(tmp_path / "recallkeeper.db", _disabled_embeddings(), allow_create=True)
+    try:
+        cfg = Settings(
+            data_dir=tmp_path,
+            token_file=tok_file,
+            tokens_dir=tokens_dir,
+            host="127.0.0.1",
+            port=47996,
+            max_content_bytes=65536,
+            rate_limit_per_minute=100,
+            oauth_enabled=True,
+            oauth_issuer="http://127.0.0.1:47996",
+            oauth_resource="http://127.0.0.1:47996",
+        )
+        app = build_http_app(create_mcp_server(cfg, store), cfg, store)
+        with TestClient(app, base_url="http://127.0.0.1:47996") as client:
+            cid = client.post("/register", json={"redirect_uris": ["http://localhost:8080/cb"]}).json()["client_id"]
+            verifier, challenge = _pkce()
+            page = client.get(
+                "/authorize",
+                params={
+                    "client_id": cid,
+                    "redirect_uri": "http://localhost:8080/cb",
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "resource": "http://127.0.0.1:47996",
+                },
+            ).text
+            redir = client.post(
+                "/authorize",
+                data={"txn": _hidden(page, "txn"), "csrf": _hidden(page, "csrf"), "bot": "juno-ref", "proof": juno_tok},
+                follow_redirects=False,
+            )
+            code_match = re.search(r"code=([^&]+)", redir.headers["location"])
+            assert code_match is not None
+            toks = client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "client_id": cid,
+                    "code": code_match.group(1),
+                    "redirect_uri": "http://localhost:8080/cb",
+                    "code_verifier": verifier,
+                    "resource": "http://127.0.0.1:47996",
+                },
+            ).json()
+
+            (tokens_dir / "juno-ref.policy.json").write_text("{bad json", encoding="utf-8")
+            (tokens_dir / "juno-ref").unlink()
+            with patch("recallkeeper_mcp.auth._now", return_value=time.monotonic() + 100):
+                r_ref = client.post(
+                    "/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": cid,
+                        "refresh_token": toks["refresh_token"],
+                        "resource": "http://127.0.0.1:47996",
+                    },
+                )
+            assert r_ref.status_code == 400
+            assert "access_token" not in r_ref.json()
+            grants = OAuthStore(tmp_path, create=False).list_grants()
+            assert grants and grants[0]["revoked"] is True
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG",
+        "creds: " + "AS" + "IA1234567890ABCDEF",
+        "stripe key " + "sk_" + "live_51H8abcd1234567890efghijkl",
+        "rk_" + "live_51H8abcd1234567890efghijkl",
+        "token " + "gl" + "pat-abcdefghijklmnopqrst",
+        "hf" + "_abcdefghijklmnopqrstuvwxyz12345678",
+        "xa" + "pp-1-A0123456789-1234567890123-abcdef0123456789",
+        "xox" + "e-1-abcd1234567890efgh",
+        '{"password": "MySecretPassword1!"}',
+        '{"api_key": "abc123def456ghi789"}',
+        '{"client_secret": "s3cr3tValue123456789"}',
+        "password:\nMySecretPassword1!",
+        "password: correcthorsebatterystaple",
+        "passphrase: my-secret-passphrase-123!",
+        "pw=MySecret123!",
+        "my number is 123 45 6789",
+        "123.45.6789",
+        "4111.1111.1111.1111",
+    ],
+)
+def test_ss8_secrets_guard_catches_bypasses(sample: str) -> None:
+    assert find_secret(sample) is not None
+
+
+@pytest.mark.parametrize(
+    "safe",
+    [
+        "the Wi-Fi password is in the password manager",
+        "the password is forgotten",
+        "the password is stored in 1Password",
+        "UUID 550e8400-e29b-41d4-a716-446655440000",
+        "call 478-319-7579 tomorrow",
+        "date 2026-12-29",
+        "order 1234567890123 shipped",
+    ],
+)
+def test_ss8_secrets_guard_no_false_positives(safe: str) -> None:
+    assert find_secret(safe) is None
+
+
+def test_ss8_source_ref_cards_and_ingest_redaction(tmp_path: Path) -> None:
+    assert find_secret("chat:4111111111111111", cards=False) is None
+    assert find_secret("visa 4111-1111-1111-1111", cards=False) == "card number"
+    assert find_secret("card 4111111111111111", cards=False) == "card number"
+    assert find_secret("4111.1111.1111.1111", cards=False) == "card number"
+
+    store = MemoryStore(tmp_path / "recallkeeper.db", _disabled_embeddings(), allow_create=True)
+    try:
+        from recallkeeper_mcp.secrets_guard import SecretFound
+
+        with pytest.raises(SecretFound):
+            store.remember_detailed("paid bill", "fact", "juno", source_ref="visa 4111-1111-1111-1111")
+        with pytest.raises(SecretFound):
+            store.remember_detailed('{"password": "MySecretPassword1!"}', "fact", "juno")
+        with pytest.raises(SecretFound):
+            store.add_entity("Svc", "thing", description='{"api_key": "abc123def456ghi789"}')
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        (inbox / "juno__notes.jsonl").write_text(
+            '{"content": "password: SuperSecret123!", "source_ref": "note-1", "source_bot": "juno"}\n',
+            encoding="utf-8",
+        )
+        ingest_inbox(store, inbox)
+        rej = list((inbox / "rejected").glob("*.items.jsonl"))
+        assert rej
+        text = rej[0].read_text(encoding="utf-8")
+        assert "SuperSecret123!" not in text
+        rec = json.loads(text.splitlines()[0])
+        assert rec["item"] == {"redacted": True}
     finally:
         store.close()

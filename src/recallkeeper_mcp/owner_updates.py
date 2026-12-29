@@ -144,60 +144,60 @@ def apply_owner_updates(
             "would_replace": len({old for old, _new in scan.owner_update_pairs}),
         }
     out: dict[str, Any] = {"replaced": 0, "pairs": []}
-    with store._hold_write_lock():
+    with store._read_scope():
         scan = scan_conflicts(store, focus=focus)
-        if not scan.owner_update_pairs:
-            return out
-        now = now or utc_now_iso()
+    if not scan.owner_update_pairs:
+        return out
+    stamp = now or utc_now_iso()
+    with store._write_transaction():
         conn = store._conn
-        with store._write_transaction():
-            rows = {
-                r["id"]: r
-                for r in conn.execute(
-                    "SELECT * FROM memories WHERE id IN ({})".format(
-                        ",".join("?" * len({i for p in scan.owner_update_pairs for i in p}))
-                    ),
-                    sorted({i for p in scan.owner_update_pairs for i in p}),
-                )
-            }
-            # Oldest replacement first: a rule changed twice becomes a chain old -> middle -> new.
-            pairs = sorted(
-                scan.owner_update_pairs,
-                key=lambda p: (str(rows[p[1]]["created_at"]) if p[1] in rows else "", p),
+        rows = {
+            r["id"]: r
+            for r in conn.execute(
+                "SELECT * FROM memories WHERE id IN ({})".format(
+                    ",".join("?" * len({i for p in scan.owner_update_pairs for i in p}))
+                ),
+                sorted({i for p in scan.owner_update_pairs for i in p}),
             )
-            done: set[str] = set()
-            for old_id, new_id in pairs:
-                old, new = rows.get(old_id), rows.get(new_id)
-                # The scan ran before this transaction took the write lock; check again.
-                if old_id in done or not _live(old) or not _live(new):
-                    continue
-                current = conn.execute(
-                    "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (old_id,)
-                ).fetchone()
-                if current is None or current["superseded_by"] or current["forgotten_at"]:
-                    continue
-                conn.execute(
-                    "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL",
-                    (new_id, old_id),
-                )
-                conn.execute(
-                    "UPDATE pending_review SET status = 'obsolete', resolved_at = ?, "
-                    "resolved_by = 'system', resolution_note = ? "
-                    "WHERE status = 'pending' AND fingerprint = ?",
-                    (now, RESOLUTION_NOTE, _fingerprint("conflict", [old_id, new_id])),
-                )
-                kind = _owner_kind({**dict(old), "effective_kind": "note" if old["note"] else old["kind"]})
-                write_receipt(
-                    store,
-                    RECEIPT_KIND,
-                    f"Newer words from the owner replaced an older {_KIND_WORDS.get(kind or '', 'note')} "
-                    "on the same topic. The older one is kept in history.",
-                    memory_ids=[old_id, new_id],
-                    ref={"old_id": old_id, "new_id": new_id},
-                    now=now,
-                )
-                done.add(old_id)
-                out["pairs"].append((old_id, new_id))
+        }
+        # Oldest replacement first: a rule changed twice becomes a chain old -> middle -> new.
+        pairs = sorted(
+            scan.owner_update_pairs,
+            key=lambda p: (str(rows[p[1]]["created_at"]) if p[1] in rows else "", p),
+        )
+        done: set[str] = set()
+        for old_id, new_id in pairs:
+            old, new = rows.get(old_id), rows.get(new_id)
+            # The scan ran before this transaction took the write lock; check again.
+            if old_id in done or not _live(old) or not _live(new):
+                continue
+            current = conn.execute(
+                "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (old_id,)
+            ).fetchone()
+            if current is None or current["superseded_by"] or current["forgotten_at"]:
+                continue
+            conn.execute(
+                "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL",
+                (new_id, old_id),
+            )
+            conn.execute(
+                "UPDATE pending_review SET status = 'obsolete', resolved_at = ?, "
+                "resolved_by = 'system', resolution_note = ? "
+                "WHERE status = 'pending' AND fingerprint = ?",
+                (stamp, RESOLUTION_NOTE, _fingerprint("conflict", [old_id, new_id])),
+            )
+            kind = _owner_kind({**dict(old), "effective_kind": "note" if old["note"] else old["kind"]})
+            write_receipt(
+                store,
+                RECEIPT_KIND,
+                f"Newer words from the owner replaced an older {_KIND_WORDS.get(kind or '', 'note')} "
+                "on the same topic. The older one is kept in history.",
+                memory_ids=[old_id, new_id],
+                ref={"old_id": old_id, "new_id": new_id},
+                now=stamp,
+            )
+            done.add(old_id)
+            out["pairs"].append((old_id, new_id))
     out["replaced"] = len(out["pairs"])
     return out
 
@@ -226,6 +226,11 @@ def undo_owner_update(store: MemoryStore, ref: dict[str, Any], stamp: str) -> st
     ).fetchone()
     if row is None or row["forgotten_at"] is not None or row["superseded_by"] != new_id:
         _refuse("The older memory changed again since, so this replacement cannot be undone.")
+    new_row = conn.execute(
+        "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (new_id,)
+    ).fetchone()
+    if new_row is None or new_row["forgotten_at"] is not None or new_row["superseded_by"] is not None:
+        _refuse("The newer memory changed again since, so this replacement cannot be undone.")
     conn.execute(
         "UPDATE memories SET superseded_by = NULL WHERE id = ? AND superseded_by = ?",
         (old_id, new_id),

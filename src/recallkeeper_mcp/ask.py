@@ -61,6 +61,7 @@ import difflib
 import functools
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Callable
 
 from recallkeeper_mcp.about import snippet
@@ -1122,8 +1123,28 @@ _V_AMOUNT = re.compile(r"\$\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s?(?:%|dol
 _RAW_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
 
 
+_AMOUNT_PARTS = re.compile(r"^([^\d]*)(\d[\d,]*(?:\.\d+)?)(.*)$")
+
+
 def _norm(value: str) -> str:
     return re.sub(r"[\s.,]", "", value.lower())
+
+
+def _norm_amount(value: str) -> str:
+    """Normalize money/percent amounts while preserving and canonicalizing decimals."""
+    compact = re.sub(r"\s+", "", value.lower())
+    m = _AMOUNT_PARTS.match(compact)
+    if not m:
+        return re.sub(r"[\s,]", "", value.lower())
+    prefix, num_text, suffix = m.groups()
+    cleaned = num_text.replace(",", "")
+    try:
+        text = format(Decimal(cleaned), "f")
+    except InvalidOperation:
+        text = cleaned
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return f"{prefix}{text or '0'}{suffix}"
 
 
 # Three-letter month names: "Oct 25" is a date, not a name.
@@ -1140,7 +1161,7 @@ def note_values(text: str) -> dict[str, frozenset[str]]:
     from recallkeeper_mcp.store import _BOT_NAME_WORDS
 
     out = {
-        "amount": frozenset(_norm(m) for m in _V_AMOUNT.findall(text)),
+        "amount": frozenset(_norm_amount(m) for m in _V_AMOUNT.findall(text)),
         "time": frozenset(_norm(m.group(0)) for m in _VT_TIME.finditer(text)),
         "weekday": frozenset(m.group(0).lower().rstrip("s") for m in _VT_WEEKDAY.finditer(text)),
         "date": frozenset(_norm(m.group(0)) for m in _VT_DATE.finditer(text)),
@@ -1196,13 +1217,19 @@ def may_differ(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(UPDATE_WORDS & wa) != bool(UPDATE_WORDS & wb)
 
 
-def _name_only_both(store: MemoryStore, question: str, row: dict[str, Any]) -> bool:
+def _name_only_both(
+    store: MemoryStore,
+    question: str,
+    row: dict[str, Any],
+    viewer: str | None = None,
+    client_id: str = "fleet",
+) -> bool:
     """R3-d2 (review K): `row` is a "both" match, and the only question words in its text or
     subject are person names that are also bot names (store._entity_named_bot_words). Reads
-    the question, the row and the entity table only."""
+    the question, the row and the caller-visible entities only."""
     if row.get("matched_by") != "both":
         return False
-    keep = frozenset(store._entity_named_bot_words(question))
+    keep = frozenset(store._entity_named_bot_words(question, viewer=viewer, client_id=client_id))
     if not keep:
         return False
     text = f"{row['content']} {row.get('subject') or ''}"
@@ -1808,7 +1835,7 @@ def build_ask(
                 span.start, span.end, entity=entity or boost_id, viewer=viewer,
                 client_id=client_id, limit=DATE_POOL, tz=tz,
             )
-        keep = frozenset(store._entity_named_bot_words(question))
+        keep = frozenset(store._entity_named_bot_words(question, viewer=viewer, client_id=client_id))
         items = date_order(items, span.without_phrase(question), keep)
     else:
         items = meaning_order(items)
@@ -1874,7 +1901,7 @@ def build_ask(
         store, current, best, series_ids, weighed, common, dispute is not None, today, tz,
         date_tie=date_tie, asks_current=asks_if_current(question),
         series=ordered, changed_link=changed_link, past=asks_past_value(question),
-        name_only_both=_name_only_both(store, question, current),
+        name_only_both=_name_only_both(store, question, current, viewer=viewer, client_id=client_id),
         subject_rival=subject_rival_for(
             question, current, [i for i in items if i["id"] not in series_ids]
         ),

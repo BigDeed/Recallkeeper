@@ -23,6 +23,7 @@ from recallkeeper_mcp.dates import parse_created_at, parse_iso_date
 from recallkeeper_mcp.entities import ENTITY_TYPES, resolve_entity
 from recallkeeper_mcp.kinds import MEMORY_KINDS
 from recallkeeper_mcp.provenance import PROVENANCES, normalize_provenance
+from recallkeeper_mcp.scopes import ScopeError, WriteScope, parse_project, parse_session
 from recallkeeper_mcp.secrets_guard import check_no_secrets
 from recallkeeper_mcp.sensitivity import SENSITIVITIES, classify, rank
 from recallkeeper_mcp.store import MemoryStore, content_hash, utc_now_iso
@@ -30,7 +31,7 @@ from recallkeeper_mcp.store import MemoryStore, content_hash, utc_now_iso
 EXPORT_VERSION = 2
 
 # Keys of a v2 line that are not memories columns.
-_META_KEYS = {"export_version", "entities"}
+_META_KEYS = {"export_version", "entities", "orphan_entities", "record_type"}
 _INT_COLUMNS = {"note"}
 _REQUIRED = ("id", "content", "kind", "source_bot", "created_at")
 
@@ -94,7 +95,8 @@ def export_lines(store: MemoryStore) -> list[str]:
     links: dict[str, list[dict[str, Any]]] = {}
     for r in conn.execute(
         "SELECT me.memory_id, me.source, me.created_at AS link_created_at, "
-        "e.id, e.name, e.type, e.aliases, e.description, e.created_at AS entity_created_at "
+        "e.id, e.name, e.type, e.aliases, e.description, e.created_at AS entity_created_at, "
+        "e.source AS entity_source "
         "FROM memory_entities me JOIN entities e ON e.id = me.entity_id "
         "ORDER BY me.memory_id, e.id"
     ):
@@ -102,6 +104,7 @@ def export_lines(store: MemoryStore) -> list[str]:
             {
                 "id": r["id"],
                 "source": r["source"],
+                "entity_source": r["entity_source"],
                 "name": r["name"],
                 "type": r["type"],
                 "aliases": json.loads(r["aliases"]),
@@ -110,6 +113,22 @@ def export_lines(store: MemoryStore) -> list[str]:
                 "link_created_at": r["link_created_at"],
             }
         )
+    orphans = [
+        {
+            "id": r["id"],
+            "entity_source": r["source"],
+            "name": r["name"],
+            "type": r["type"],
+            "aliases": json.loads(r["aliases"]),
+            "description": r["description"],
+            "created_at": r["created_at"],
+        }
+        for r in conn.execute(
+            "SELECT e.* FROM entities e "
+            "WHERE NOT EXISTS (SELECT 1 FROM memory_entities me WHERE me.entity_id = e.id) "
+            "ORDER BY e.id"
+        )
+    ]
     records: list[dict[str, Any]] = []
     for row in rows:
         rec: dict[str, Any] = {"export_version": EXPORT_VERSION}
@@ -119,7 +138,13 @@ def export_lines(store: MemoryStore) -> list[str]:
         rec["note"] = int(row["note"] or 0)
         rec["entities"] = links.get(row["id"], [])
         records.append(rec)
-    return [_dumps_line(r) for r in _order_for_supersede(records)]
+    ordered = _order_for_supersede(records)
+    if orphans:
+        if ordered:
+            ordered[0]["orphan_entities"] = orphans
+        else:
+            return [_dumps_line({"export_version": EXPORT_VERSION, "record_type": "entity", "entities": orphans})]
+    return [_dumps_line(r) for r in ordered]
 
 
 # ------------------------------------------------------------------ parsing and validation
@@ -131,10 +156,38 @@ def _opt_str(rec: dict[str, Any], key: str, line: int) -> None:
         raise ImportFormatError(line, f"{key} must be a string or null")
 
 
+def _validate_entity_list(ents: Any, field_name: str, line: int) -> None:
+    if not isinstance(ents, list):
+        raise ImportFormatError(line, f"{field_name} must be a list")
+    for ent in ents:
+        if not isinstance(ent, dict):
+            raise ImportFormatError(line, "each entity must be an object")
+        if not isinstance(ent.get("id"), str) or not ent["id"]:
+            raise ImportFormatError(line, "entity id is required")
+        if not isinstance(ent.get("name"), str) or not ent["name"]:
+            raise ImportFormatError(line, f"entity {ent['id']!r} needs a name")
+        if ent.get("type") not in ENTITY_TYPES:
+            raise ImportFormatError(line, f"entity {ent['id']!r} has an invalid type")
+        aliases = ent.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+            raise ImportFormatError(line, f"entity {ent['id']!r} aliases must be a list of strings")
+        if not isinstance(ent.get("description", ""), str):
+            raise ImportFormatError(line, f"entity {ent['id']!r} description must be a string")
+        if not isinstance(ent.get("source", "auto"), str) or not ent.get("source", "auto"):
+            raise ImportFormatError(line, f"entity {ent['id']!r} has an invalid link source")
+        if "entity_source" in ent and ent["entity_source"] not in ("manual", "auto"):
+            raise ImportFormatError(line, f"entity {ent['id']!r} has an invalid entity_source")
+
+
 def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
     for key in rec:
         if key not in columns and key not in _META_KEYS:
             raise ImportFormatError(line, f"unknown key {key!r}")
+    if rec.get("record_type") == "entity":
+        _validate_entity_list(rec.get("entities", []), "entities", line)
+        return
+    if "record_type" in rec and rec["record_type"] is not None:
+        raise ImportFormatError(line, f"invalid record_type {rec['record_type']!r}")
     for key in _REQUIRED:
         if not isinstance(rec.get(key), str) or not rec[key]:
             raise ImportFormatError(line, f"{key} is required and must be a non-empty string")
@@ -164,25 +217,24 @@ def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
     for key in columns - _INT_COLUMNS - {"tags"}:
         if key in rec:
             _opt_str(rec, key, line)
-    ents = rec.get("entities", [])
-    if not isinstance(ents, list):
-        raise ImportFormatError(line, "entities must be a list")
-    for ent in ents:
-        if not isinstance(ent, dict):
-            raise ImportFormatError(line, "each entity must be an object")
-        if not isinstance(ent.get("id"), str) or not ent["id"]:
-            raise ImportFormatError(line, "entity id is required")
-        if not isinstance(ent.get("name"), str) or not ent["name"]:
-            raise ImportFormatError(line, f"entity {ent['id']!r} needs a name")
-        if ent.get("type") not in ENTITY_TYPES:
-            raise ImportFormatError(line, f"entity {ent['id']!r} has an invalid type")
-        aliases = ent.get("aliases", [])
-        if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
-            raise ImportFormatError(line, f"entity {ent['id']!r} aliases must be a list of strings")
-        if not isinstance(ent.get("description", ""), str):
-            raise ImportFormatError(line, f"entity {ent['id']!r} description must be a string")
-        if not isinstance(ent.get("source", "auto"), str) or not ent.get("source", "auto"):
-            raise ImportFormatError(line, f"entity {ent['id']!r} has an invalid link source")
+    if "scope" in rec and rec["scope"] is None:
+        raise ImportFormatError(line, "scope must be a string")
+    scope_val = rec.get("scope", "shared")
+    scope_key = rec.get("scope_key")
+    expires_at = rec.get("expires_at")
+    try:
+        ws = WriteScope(scope_val, scope_key, expires_at)
+        if ws.scope == "project":
+            parse_project(ws.key)
+        elif ws.scope == "session":
+            parse_session(ws.key)
+        if expires_at:
+            parse_created_at(expires_at)
+    except (ScopeError, ValueError) as exc:
+        raise ImportFormatError(line, str(exc)) from exc
+    _validate_entity_list(rec.get("entities", []), "entities", line)
+    if "orphan_entities" in rec:
+        _validate_entity_list(rec["orphan_entities"], "orphan_entities", line)
 
 
 def _validate_legacy(
@@ -249,10 +301,12 @@ def parse_and_validate(
         parsed.append((n, obj))
     file_entity_ids: set[str] = set()
     for _, obj in parsed:
-        if obj.get("export_version") == EXPORT_VERSION and isinstance(obj.get("entities"), list):
-            for ent in obj["entities"]:
-                if isinstance(ent, dict) and isinstance(ent.get("id"), str):
-                    file_entity_ids.add(ent["id"])
+        if obj.get("export_version") == EXPORT_VERSION:
+            for key in ("entities", "orphan_entities"):
+                if isinstance(obj.get(key), list):
+                    for ent in obj[key]:
+                        if isinstance(ent, dict) and isinstance(ent.get("id"), str):
+                            file_entity_ids.add(ent["id"])
     seen_ids: dict[str, int] = {}
     for n, obj in parsed:
         version = obj.get("export_version")
@@ -262,13 +316,19 @@ def parse_and_validate(
             _validate_v2(obj, columns, n)
         else:
             raise ImportFormatError(n, f"unsupported export_version {version!r}")
+        if obj.get("record_type") == "entity":
+            continue
         rid = obj.get("id")
         if isinstance(rid, str) and rid:
             if rid in seen_ids:
                 raise ImportFormatError(n, f"duplicate id {rid!r} (first on line {seen_ids[rid]})")
             seen_ids[rid] = n
     # Supersede cycles among v2 lines.
-    succ = {o["id"]: o.get("superseded_by") for _, o in parsed if o.get("export_version") == 2}
+    succ = {
+        o["id"]: o.get("superseded_by")
+        for _, o in parsed
+        if o.get("export_version") == EXPORT_VERSION and o.get("record_type") != "entity"
+    }
     for start, nxt in succ.items():
         seen = {start}
         cur = nxt
@@ -295,7 +355,31 @@ def _tombstone(conn: sqlite3.Connection, memory_id: str, reason: str) -> None:
     )
 
 
-def _insert_v2(store: MemoryStore, rec: dict[str, Any], superseded_by: str | None) -> None:
+def _insert_entities(conn: sqlite3.Connection, ents: list[dict[str, Any]]) -> None:
+    for ent in ents:
+        conn.execute(
+            "INSERT OR IGNORE INTO entities "
+            "(id, name, type, aliases, description, created_at, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                ent["id"],
+                ent["name"],
+                ent["type"],
+                json.dumps(ent.get("aliases", [])),
+                ent.get("description", ""),
+                ent.get("created_at") or utc_now_iso(),
+                ent.get("entity_source", "manual"),
+            ),
+        )
+
+
+def _insert_v2(
+    store: MemoryStore,
+    rec: dict[str, Any],
+    superseded_by: str | None,
+    *,
+    vector: Any = None,
+) -> None:
     """Verbatim insert of one validated v2 record. Caller holds the write transaction."""
     conn = store._conn
     values: dict[str, Any] = {k: v for k, v in rec.items() if k not in _META_KEYS}
@@ -317,23 +401,11 @@ def _insert_v2(store: MemoryStore, rec: dict[str, Any], superseded_by: str | Non
     names = ", ".join(values)
     marks = ", ".join("?" for _ in values)
     conn.execute(f"INSERT INTO memories ({names}) VALUES ({marks})", tuple(values.values()))
-    if store.embeddings.enabled:
-        vec = store.embeddings.embed_one(rec["content"])
-        if vec is not None:
-            store._store_vector(rec["id"], vec)
-    for ent in rec.get("entities", []):
-        conn.execute(
-            "INSERT OR IGNORE INTO entities (id, name, type, aliases, description, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                ent["id"],
-                ent["name"],
-                ent["type"],
-                json.dumps(ent.get("aliases", [])),
-                ent.get("description", ""),
-                ent.get("created_at") or utc_now_iso(),
-            ),
-        )
+    if vector is not None:
+        store._store_vector(rec["id"], vector)
+    ents = rec.get("entities", [])
+    _insert_entities(conn, ents)
+    for ent in ents:
         conn.execute(
             "INSERT OR IGNORE INTO memory_entities (memory_id, entity_id, source, created_at) "
             "VALUES (?, ?, ?, ?)",
@@ -347,9 +419,18 @@ def _insert_v2(store: MemoryStore, rec: dict[str, Any], superseded_by: str | Non
 
 
 def _import_v2_in_tx(
-    store: MemoryStore, rec: dict[str, Any], result: ImportResult
+    store: MemoryStore,
+    rec: dict[str, Any],
+    result: ImportResult,
+    *,
+    vector: Any = None,
 ) -> None:
     conn = store._conn
+    if rec.get("orphan_entities"):
+        _insert_entities(conn, rec["orphan_entities"])
+    if rec.get("record_type") == "entity":
+        _insert_entities(conn, rec.get("entities", []))
+        return
     if conn.execute("SELECT 1 FROM memories WHERE id = ?", (rec["id"],)).fetchone():
         result.skipped_existing += 1
         return
@@ -357,7 +438,7 @@ def _import_v2_in_tx(
     dangling = bool(target) and not conn.execute(
         "SELECT 1 FROM memories WHERE id = ?", (target,)
     ).fetchone()
-    _insert_v2(store, rec, None if dangling else target)
+    _insert_v2(store, rec, None if dangling else target, vector=vector)
     if dangling:
         _tombstone(conn, rec["id"], "import: the row that superseded this one is missing")
         result.tombstoned += 1
@@ -382,15 +463,51 @@ def _legacy_kwargs(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _precompute_v2_vectors(
+    store: MemoryStore, records: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Embed new v2 records before opening BEGIN IMMEDIATE."""
+    if not store.embeddings.enabled:
+        return {}
+    mem_recs = [r for r in records if r.get("record_type") != "entity"]
+    if not mem_recs:
+        return {}
+    existing: set[str] = set()
+    ids = [r["id"] for r in mem_recs]
+    with store._read_scope():
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            existing.update(
+                row[0]
+                for row in store._conn.execute(
+                    f"SELECT id FROM memories WHERE id IN ({marks})", chunk
+                )
+            )
+    vectors: dict[str, Any] = {}
+    for rec in mem_recs:
+        if rec["id"] in existing:
+            continue
+        vec = store._embed_foreground(rec["content"])
+        if vec is not None:
+            vectors[rec["id"]] = vec
+    return vectors
+
+
 def import_record(store: MemoryStore, obj: dict[str, Any]) -> str | None:
     """Import one record. Returns the stored id, or None when a v2 id already exists."""
+    if not isinstance(obj, dict):
+        raise ImportFormatError(1, "a line must be a JSON object")
     version = obj.get("export_version")
     if version is None:
+        _validate_legacy(store, obj, set(), 1)
         return store.remember_detailed(**_legacy_kwargs(obj))["id"]
     parsed = parse_and_validate(store, [json.dumps(obj)])
+    rec = parsed[0][1]
+    vectors = _precompute_v2_vectors(store, [rec])
     result = ImportResult()
     with store._write_transaction():
-        _import_v2_in_tx(store, parsed[0][1], result)
+        _import_v2_in_tx(store, rec, result, vector=vectors.get(rec.get("id", "")))
     return result.ids[0] if result.ids else None
 
 
@@ -401,11 +518,19 @@ def import_lines(store: MemoryStore, lines: Any) -> ImportResult:
     """
     parsed = parse_and_validate(store, list(lines))
     result = ImportResult()
-    v2 = [o for _, o in parsed if o.get("export_version") == EXPORT_VERSION]
+    v2_entities = [
+        o for _, o in parsed if o.get("export_version") == EXPORT_VERSION and o.get("record_type") == "entity"
+    ]
+    v2 = [
+        o for _, o in parsed if o.get("export_version") == EXPORT_VERSION and o.get("record_type") != "entity"
+    ]
     legacy = [o for _, o in parsed if o.get("export_version") is None]
+    vectors = _precompute_v2_vectors(store, v2)
     with store._write_transaction():
+        for erec in v2_entities:
+            _import_v2_in_tx(store, erec, result)
         for rec in _order_for_supersede(v2):
-            _import_v2_in_tx(store, rec, result)
+            _import_v2_in_tx(store, rec, result, vector=vectors.get(rec["id"]))
         id_map: dict[str, str] = {}
         created: set[str] = set()
         for rec in legacy:

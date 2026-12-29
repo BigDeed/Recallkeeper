@@ -103,7 +103,9 @@ class Scheduler:
         The shell script is the systemd path and stays the richer one (off-device copies,
         git bundle). This covers the essential case without requiring bash or a mount.
         """
+        import os
         import sqlite3
+        import tempfile
 
         dest_dir = self.data_dir / "backups"
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -116,19 +118,39 @@ class Scheduler:
             return str(today[-1])
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
         dest = dest_dir / f"recallkeeper-{stamp}.db"
-        src = sqlite3.connect(self.store.db_path)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".recallkeeper-backup-", suffix=".tmp", dir=dest_dir
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         try:
-            dst = sqlite3.connect(dest)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-        finally:
-            src.close()
-        try:
-            dest.chmod(0o600)
+            tmp_path.chmod(0o600)
         except OSError:  # Windows: the profile ACL governs access
             pass
+        busy_ms = int(getattr(self.store, "_busy_timeout_ms", 5000))
+        try:
+            src = sqlite3.connect(self.store.db_path)
+            try:
+                src.execute(f"PRAGMA busy_timeout={busy_ms}")
+                dst = sqlite3.connect(tmp_path)
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+            try:
+                tmp_path.chmod(0o600)
+            except OSError:  # Windows: the profile ACL governs access
+                pass
+            os.replace(tmp_path, dest)
+        except BaseException:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    Path(str(tmp_path) + suffix).unlink()
+                except OSError:
+                    pass
+            raise
         self._rotate(dest_dir)
         return str(dest)
 

@@ -16,7 +16,7 @@ import numpy as np
 from recallkeeper_mcp.config import RecallFloor, parse_min_cosine
 from recallkeeper_mcp.entities import EntityMatcher, resolve_entity
 from recallkeeper_mcp.kinds import parse_kind
-from recallkeeper_mcp.store_fts import _escape_like
+from recallkeeper_mcp.store_fts import _CACHE_MISSING, _escape_like, _lru_get, _lru_set
 from recallkeeper_mcp.sensitivity import PRIVILEGED_VIEWERS, resolve_viewer
 from recallkeeper_mcp.store_locks import _StoreMixinHost, _read_locked, normalize_content, parse_tags
 from recallkeeper_mcp.vector_index import VectorSnapshot, floor_passes, stable_top, z_stats
@@ -32,6 +32,16 @@ class StoreSearchMixin(_StoreMixinHost):
         def unknown_entity_message(
             self, ref: str, viewer: str | None, client_id: str
         ) -> str: ...
+
+        def _real_keyword_ids(
+            self,
+            query: str,
+            ids: list[str],
+            active: str,
+            params: Sequence[Any],
+            viewer: str | None = None,
+            client_id: str = "fleet",
+        ) -> set[str]: ...
 
     def ask(
         self,
@@ -272,13 +282,36 @@ class StoreSearchMixin(_StoreMixinHost):
         orig_words = set(_content_words(text))
         merged = list(candidates)
         with self._read_scope():
-            vecs = self._note_vectors([r["id"] for r in new_rows]) if qvec is not None else {}
+            snap: VectorSnapshot | None = None
+            scores: np.ndarray | None = None
+            stats: tuple[float, float] | None = None
+            if qvec is not None:
+                cand_snap = self._vector_snapshot()
+                if cand_snap.comparable(qvec):
+                    snap = cand_snap
+                    scores = snap.scores(qvec)
+                    if scores is not None:
+                        visible_sql, visible_params = self._visible_clause(viewer, client_id)
+                        active = self._active_filter(False) + visible_sql
+                        population = self._population_positions(snap, active, visible_params)
+                        stats = z_stats(scores[population], self.recall_floor.min_rows)
             for row in new_rows:
-                vec = vecs.get(row["id"])
-                true_cos = round(float(np.dot(vec, qvec)), 4) if (qvec is not None and vec is not None) else None
+                pos = snap.position(row["id"]) if (snap is not None and scores is not None) else None
+                raw_cos = float(scores[pos]) if (pos is not None and scores is not None) else None
+                true_cos = None if raw_cos is None else round(raw_cos, 4)
                 row_words = set(_content_words(f"{row.get('content') or ''} {row.get('subject') or ''}"))
                 has_orig_word = bool(orig_words & row_words)
-                has_sem = true_cos is not None and true_cos >= self.recall_floor.soft
+                if raw_cos is not None:
+                    z_arr = (
+                        None
+                        if stats is None
+                        else np.array([(raw_cos - stats[0]) / stats[1]], dtype=np.float64)
+                    )
+                    has_sem = bool(
+                        floor_passes(np.array([raw_cos], dtype=np.float64), z_arr, self.recall_floor)[0]
+                    )
+                else:
+                    has_sem = False
                 matched_by = (
                     "both" if (has_orig_word and has_sem)
                     else "semantic" if has_sem
@@ -648,7 +681,9 @@ class StoreSearchMixin(_StoreMixinHost):
                     pos = index.position(mid)
                     if pos is not None:
                         cos_of[mid] = float(scores[pos])
-            real_keyword = self._real_keyword_ids(query, list(fts_ranks), active, active_params)
+            real_keyword = self._real_keyword_ids(
+                query, list(fts_ranks), active, active_params, viewer=viewer, client_id=client_id
+            )
             scored = [mid for mid in merged if mid in cos_of]
             cos_arr = np.array([cos_of[mid] for mid in scored], dtype=np.float64)
             z_arr = None if stats is None else (cos_arr - stats[0]) / stats[1]
@@ -708,6 +743,8 @@ class StoreSearchMixin(_StoreMixinHost):
         item["matched_by"] = matched_by
         return item
 
+    _POP_CACHE_MAX = 64
+
     def _population_positions(
         self, index: VectorSnapshot, active: str, params: Sequence[Any]
     ) -> np.ndarray:
@@ -715,8 +752,8 @@ class StoreSearchMixin(_StoreMixinHost):
         until the data or the index changes. Its cosines give the z statistics."""
         cache = self._stats_cache()
         key = ("population", index.generation, active, tuple(params))
-        hit = cache.get(key)
-        if hit is not None:
+        hit = _lru_get(cache, "population-pos", key)
+        if hit is not _CACHE_MISSING:
             return hit
         positions = []
         for (mid,) in self._conn.execute(f"SELECT m.id FROM memories m WHERE {active}", tuple(params)):
@@ -724,7 +761,7 @@ class StoreSearchMixin(_StoreMixinHost):
             if pos is not None:
                 positions.append(pos)
         arr = np.array(sorted(positions), dtype=np.int64)
-        cache[key] = arr
+        _lru_set(cache, "population-pos", key, arr, self._POP_CACHE_MAX)
         return arr
 
     @staticmethod
@@ -908,14 +945,22 @@ class StoreSearchMixin(_StoreMixinHost):
         if not row or not self._can_view(row, viewer, client_id):
             raise ValueError(f"Memory not found: {memory_id}")
 
-        # Walk forward to the head (cycle guard), then walk back over every predecessor.
+        viewable: dict[str, bool] = {row["id"]: True}
+
+        def can_view(r: sqlite3.Row) -> bool:
+            if r["id"] not in viewable:
+                viewable[r["id"]] = self._can_view(r, viewer, client_id)
+            return viewable[r["id"]]
+
+        # Walk forward to the head and back over predecessors, stopping at unreadable rows
+        # so hidden intermediate entries never bridge visible segments or reveal linkage.
         head = row
         seen_fwd: set[str] = {row["id"]}
         while head["superseded_by"]:
             nxt = self._conn.execute(
                 "SELECT * FROM memories WHERE id = ?", (head["superseded_by"],)
             ).fetchone()
-            if nxt is None or nxt["id"] in seen_fwd:
+            if nxt is None or nxt["id"] in seen_fwd or not can_view(nxt):
                 break
             seen_fwd.add(nxt["id"])
             head = nxt
@@ -932,7 +977,7 @@ class StoreSearchMixin(_StoreMixinHost):
                     "SELECT rowid AS _rid, * FROM memories WHERE superseded_by = ?",
                     (node["id"],),
                 ).fetchall():
-                    if prev["id"] in visited:
+                    if prev["id"] in visited or not can_view(prev):
                         continue
                     visited.add(prev["id"])
                     level.append(prev)
@@ -947,13 +992,6 @@ class StoreSearchMixin(_StoreMixinHost):
         }
         found.sort(key=lambda t: (-t[0], t[1]["created_at"], rids.get(t[1]["id"], 0)))
 
-        viewable: dict[str, bool] = {}
-
-        def can_view(r: sqlite3.Row) -> bool:
-            if r["id"] not in viewable:
-                viewable[r["id"]] = self._can_view(r, viewer, client_id)
-            return viewable[r["id"]]
-
         from recallkeeper_mcp.client_policy import owner_level
 
         # Which token wrote each row (R3-b) is shown only to an owner-level token used by a
@@ -961,8 +999,6 @@ class StoreSearchMixin(_StoreMixinHost):
         show_writer = resolve_viewer(viewer).bot in PRIVILEGED_VIEWERS and owner_level(client_id)
         chain: list[dict[str, Any]] = []
         for _depth, r in found:
-            if not can_view(r):
-                continue
             item = self._row_to_dict(r)
             if show_writer:
                 item["written_by"] = r["written_by"]
@@ -974,6 +1010,7 @@ class StoreSearchMixin(_StoreMixinHost):
                 ).fetchone()
                 succ_ok = succ is not None and can_view(succ)
             item["superseded_by"] = succ_id if succ_ok else None
+            item["superseded"] = succ_ok
             chain.append(item)
         return chain
 

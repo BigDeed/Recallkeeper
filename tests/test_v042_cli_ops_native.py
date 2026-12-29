@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import time
+import tomllib
 from pathlib import Path
 
 import pytest
 
-from recallkeeper_mcp import cli
+from recallkeeper_mcp import cli, config, setup_wizard, site_profile
 from recallkeeper_mcp.config import LEGACY_DEFAULT_DATA_DIR, default_data_dir
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.migrations import MIGRATIONS
@@ -108,7 +112,8 @@ def test_backup_redact_py_redacts_quotes_escapes_and_continuations(tmp_path: Pat
 
 
 def test_scripts_contain_no_em_or_en_dashes() -> None:
-    for path in (BACKUP_SH, EVAL_ASK):
+    for name in ("backup.sh", "eval_ask.py", "smoke_scratch.py", "fix-perms.sh"):
+        path = SCRIPTS / name
         text = path.read_text(encoding="utf-8")
         assert "\u2014" not in text and "\u2013" not in text, f"em/en dash in {path}"
 
@@ -285,3 +290,231 @@ def test_native_helper_tokenizes_evidence_without_parse_special(tmp_path: Path) 
     exe = tmp_path / "check"
     subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+# ---------------------------------------------------------------- CO-5
+
+
+def test_atomic_private_writes_and_external_token_parent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(exist_ok=True)
+    ext_token = tmp_path / "outside" / "nested" / "token"
+    ext_wizard_token = tmp_path / "wizard_out" / "nested" / "token"
+    prof_path = tmp_path / "prof" / "profile.toml"
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("RECALLKEEPER_TOKEN_FILE", str(ext_token))
+
+    seen_modes: list[tuple[str, int]] = []
+    real_replace = os.replace
+
+    def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if os.name != "nt":
+            seen_modes.append((Path(dst).name, stat.S_IMODE(os.stat(src).st_mode)))
+        real_replace(src, dst)
+
+    old_umask = os.umask(0o022) if os.name != "nt" else 0
+    try:
+        monkeypatch.setattr(os, "replace", spy_replace)
+        assert cli.cmd_token_init(type("A", (), {"force": False})()) == 0
+        assert ext_token.is_file()
+
+        monkeypatch.setenv("RECALLKEEPER_TOKEN_FILE", str(ext_wizard_token))
+        tok, created = setup_wizard._ensure_token(config.load_settings())
+        assert created is True and tok and ext_wizard_token.is_file()
+
+        site_profile.write_profile(site_profile.SiteProfile(owner_name="Sam"), prof_path)
+        assert prof_path.is_file()
+    finally:
+        if os.name != "nt":
+            os.umask(old_umask)
+
+    if os.name != "nt":
+        assert seen_modes == [("token", 0o600), ("token", 0o600), ("profile.toml", 0o600)]
+        assert stat.S_IMODE(ext_token.stat().st_mode) == 0o600
+        assert stat.S_IMODE(ext_wizard_token.stat().st_mode) == 0o600
+        assert stat.S_IMODE(prof_path.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------------------------- CO-7
+
+
+def test_site_profile_toml_str_escapes_control_chars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tricky = 'A\\B"C\bD\tE\nF\fG\rH\x00I\x1fJ\x7fK\U0001f680'
+    parsed = tomllib.loads(f"v = {site_profile._toml_str(tricky)}\n")
+    assert parsed["v"] == tricky
+
+    prof_path = tmp_path / "profile.toml"
+    prof_path.write_text('[owner]\nid = "owner"\n', encoding="utf-8")
+    monkeypatch.setenv("RECALLKEEPER_PROFILE", str(prof_path))
+    bot_name = "Bot\nprivileged = true\tX\r\n"
+    ns = type("A", (), {"id": "ctlbot", "name": bot_name, "alias": None, "privileged": False})()
+    assert cli.cmd_bot_add(ns) == 0
+    loaded = site_profile.load_profile(prof_path)
+    assert any(b.slug == "ctlbot" and b.name == bot_name.strip() for b in loaded.bots)
+
+    init_dir = tmp_path / "init_data"
+    init_dir.mkdir()
+    init_prof = init_dir / "profile.toml"
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(init_dir))
+    monkeypatch.setenv("RECALLKEEPER_PROFILE", str(init_prof))
+    assert setup_wizard.run_init("claude", quiet=True, owner_name="Sam\n[bots.evil]") == 0
+    assert site_profile.load_profile(init_prof).owner_name == "Sam\n[bots.evil]"
+
+
+# ---------------------------------------------------------------- CO-8
+
+
+def test_setup_wizard_codex_toml_handles_non_bmp_unicode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    emoji_dir = tmp_path / "data-\U0001f680"
+    emoji_dir.mkdir()
+    emoji_prof = emoji_dir / "profile-\U0001f9ea.toml"
+    settings = config.Settings(
+        data_dir=emoji_dir,
+        token_file=emoji_dir / "token",
+        host="127.0.0.1",
+        port=47840,
+        max_content_bytes=65536,
+        rate_limit_per_minute=120,
+    )
+    fake_exe = "C:\\Users\\Sam-\U0001f680\\python.exe"
+    monkeypatch.setattr(sys, "executable", fake_exe)
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(emoji_dir))
+    monkeypatch.setenv("RECALLKEEPER_PROFILE", str(emoji_prof))
+
+    stdio_toml = setup_wizard.client_config("codex", settings, "tok-\U0001f511", transport="stdio")
+    stdio_parsed = tomllib.loads(stdio_toml)
+    srv = stdio_parsed["mcp_servers"]["recallkeeper"]
+    assert srv["command"] == fake_exe
+    assert srv["env"]["RECALLKEEPER_DATA_DIR"] == str(emoji_dir)
+    assert srv["env"]["RECALLKEEPER_PROFILE"] == str(emoji_prof)
+
+    http_toml = setup_wizard.client_config("codex", settings, "tok-\U0001f511", transport="http")
+    http_parsed = tomllib.loads(http_toml)
+    assert http_parsed["mcp_servers"]["recallkeeper"]["http_headers"]["Authorization"] == "Bearer tok-\U0001f511"
+
+
+# ---------------------------------------------------------------- CO-9
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
+def test_backup_concurrent_same_second_runs_do_not_both_succeed(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    backups = tmp_path / "backups"
+    home = tmp_path / "home"
+    data.mkdir(exist_ok=True)
+    backups.mkdir()
+    home.mkdir()
+    st = MemoryStore(data / "recallkeeper.db", EmbeddingService(model_name="unused", enabled=False))
+    st.remember("concurrent backup test", "fact", "robin")
+    st.close()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(home),
+        "LC_ALL": "C",
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_BACKUP_DIR": str(backups),
+        "RECALLKEEPER_OFFSITE_DIR": "",
+        "RECALLKEEPER_SITE_ENV": str(home / "env"),
+        "RECALLKEEPER_UNIT_DIR": str(home / "units"),
+    }
+    time.sleep(1.0 - (time.time() % 1.0) + 0.02)
+    p1 = subprocess.Popen(
+        ["bash", str(BACKUP_SH)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    p2 = subprocess.Popen(
+        ["bash", str(BACKUP_SH)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    o1, e1 = p1.communicate(timeout=30)
+    o2, e2 = p2.communicate(timeout=30)
+    rcs = sorted([p1.returncode, p2.returncode])
+    assert rcs == [0, 1], f"expected one ok and one refused; got p1=({p1.returncode}, {o1!r}, {e1!r}) p2=({p2.returncode}, {o2!r}, {e2!r})"
+    assert len(list(backups.glob("recallkeeper-*.db"))) == 1
+
+
+# ---------------------------------------------------------------- CO-10
+
+
+def test_smoke_scratch_escapes_sqlite_uri_and_avoids_stderr_pipe(tmp_path: Path) -> None:
+    smoke_src = (SCRIPTS / "smoke_scratch.py").read_text(encoding="utf-8")
+    assert 'Path(src).resolve().as_uri()}?mode=ro' in smoke_src
+    assert "stderr=subprocess.PIPE" not in smoke_src
+    assert "stderr=subprocess.DEVNULL" in smoke_src
+
+    hashed = tmp_path / "dir#hash"
+    hashed.mkdir()
+    db = hashed / "recallkeeper.db"
+    c = sqlite3.connect(str(db))
+    c.execute("CREATE TABLE t (v INTEGER)")
+    c.execute("INSERT INTO t VALUES (42)")
+    c.commit()
+    c.close()
+    ro = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        assert ro.execute("SELECT v FROM t").fetchall() == [(42,)]
+    finally:
+        ro.close()
+    assert not (tmp_path / "dir").exists()
+
+
+# ---------------------------------------------------------------- CO-11
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX bash script test")
+def test_fix_perms_skips_chmod_700_on_shared_site_env_dirs(tmp_path: Path) -> None:
+    fix_perms = SCRIPTS / "fix-perms.sh"
+    data = tmp_path / "data"
+    home = tmp_path / "home"
+    data.mkdir(exist_ok=True)
+    home.mkdir()
+
+    # Case 1: directory with unrelated sibling file is left at 0755; env file becomes 0600.
+    shared = tmp_path / "shared_dir"
+    shared.mkdir()
+    shared.chmod(0o755)
+    se = shared / "recallkeeper.env"
+    se.write_text("RECALLKEEPER_ALLOWED_HOSTS=example.com\n", encoding="utf-8")
+    se.chmod(0o644)
+    (shared / "other.txt").write_text("keep", encoding="utf-8")
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home),
+        "LC_ALL": "C",
+        "RECALLKEEPER_DATA_DIR": str(data),
+        "RECALLKEEPER_SITE_ENV": str(se),
+    }
+    r = subprocess.run(["bash", str(fix_perms)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert stat.S_IMODE(se.stat().st_mode) == 0o600
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+
+    # Case 2: ${HOME}/.config even with only env inside is left at 0755.
+    dot_cfg = home / ".config"
+    dot_cfg.mkdir()
+    dot_cfg.chmod(0o755)
+    se2 = dot_cfg / "recallkeeper.env"
+    se2.write_text("RECALLKEEPER_ALLOWED_HOSTS=example.com\n", encoding="utf-8")
+    se2.chmod(0o644)
+    env["RECALLKEEPER_SITE_ENV"] = str(se2)
+    r2 = subprocess.run(["bash", str(fix_perms)], env=env, capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stderr
+    assert stat.S_IMODE(se2.stat().st_mode) == 0o600
+    assert stat.S_IMODE(dot_cfg.stat().st_mode) == 0o755
+
+    # Case 3: dedicated directory containing only env becomes 0700.
+    dedicated = tmp_path / "dedicated_cfg"
+    dedicated.mkdir()
+    dedicated.chmod(0o755)
+    se3 = dedicated / "env"
+    se3.write_text("RECALLKEEPER_ALLOWED_HOSTS=example.com\n", encoding="utf-8")
+    se3.chmod(0o644)
+    env["RECALLKEEPER_SITE_ENV"] = str(se3)
+    r3 = subprocess.run(["bash", str(fix_perms)], env=env, capture_output=True, text=True)
+    assert r3.returncode == 0, r3.stderr
+    assert stat.S_IMODE(se3.stat().st_mode) == 0o600
+    assert stat.S_IMODE(dedicated.stat().st_mode) == 0o700

@@ -172,11 +172,11 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         # Before anything is created: a missing database in a used folder is an error, not
         # a new empty store (dbguard). restore and migrate pass allow_create=True.
         dbguard.check_database(db_path, allow_create=allow_create)
-        if not migrate:
-            # Read-only check before anything is opened or written. A file that does not
-            # exist yet may still be initialized.
+        if str(db_path) != ":memory:":
+            # Read-only check before anything is opened or written. Never open a newer
+            # schema read-write (R3-d1), even when migrate=True.
             status = schema_status(db_path)
-            if status.exists and not status.ok:
+            if status.exists and (status.unknown or (not migrate and not status.ok)):
                 raise SchemaVersionError(status.describe())
         self.db_path = db_path
         self.embeddings = embeddings
@@ -567,6 +567,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         arr = np.asarray(vector, dtype=np.float32).reshape(-1)
         if arr.size == 0:
             raise ValueError("Empty embedding vector")
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError("Embedding vector must contain only finite values")
         with self._index_lock:
             expected = self._model_dim
             if expected is None and self._index.loaded and len(self._index):
@@ -841,13 +843,15 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         if out.get("scope", "shared") != "shared":
             return out
         replaced = apply_for_new_row(self, out["id"])
-        for old_id in replaced:
-            row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (old_id,)).fetchone()
-            if row is not None and self._can_view(row, source_bot, client_id):
-                out["warnings"].append(
-                    f"replaces {old_id}: the owner's newer words changed it, so it was superseded "
-                    "on its own (kept in history; receipts lists it and undo reverses it)"
-                )
+        if replaced:
+            with self._read_scope():
+                for old_id in replaced:
+                    row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (old_id,)).fetchone()
+                    if row is not None and self._can_view(row, source_bot, client_id):
+                        out["warnings"].append(
+                            f"replaces {old_id}: the owner's newer words changed it, so it was superseded "
+                            "on its own (kept in history; receipts lists it and undo reverses it)"
+                        )
         return out
 
     def _near_duplicate_hint(
@@ -912,10 +916,12 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         # created_at is stored in UTC. The event date fallback still reads the caller's own
         # day from the value as sent, so a late evening write stays on its local day.
         future_note: str | None = None
+        explicit_created_at = False
         if created_at is None or created_at == "":
             ts = utc_now_iso()
             event_basis = ts
         else:
+            explicit_created_at = True
             event_basis = parse_created_at(created_at).isoformat()
             ts = normalize_created_at(created_at)
             now_ts = utc_now_iso()
@@ -930,6 +936,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 )
                 ts = now_ts
                 event_basis = now_ts
+                explicit_created_at = False
         explicit = require_entities(self._conn, entities) if entities else []
         decision = decide_kind(kind, provenance, source_ref, bot, enforce)
         tag_list = parse_tags(tags)
@@ -1128,18 +1135,20 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 if stag not in lowered_tags:
                     continue
                 if stag == "goal" and sens == "normal" and where.expires_at is None:
+                    # Strict subject match: blank matches only blank/NULL, non-blank matches exact normalized.
+                    goal_subj_filter = " AND LOWER(TRIM(COALESCE(m.subject, ''))) = ?"
                     prior = self._conn.execute(
                         f"""
-                        SELECT m.id, m.kind, m.note, m.provenance FROM memories m
+                        SELECT m.id, m.kind, m.note, m.provenance, m.created_at FROM memories m
                         WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL
                           AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ?
-                          AND m.sensitivity = 'normal' AND m.expires_at IS NULL{subj_filter}
+                          AND m.sensitivity = 'normal' AND m.expires_at IS NULL{goal_subj_filter}
                           AND EXISTS (SELECT 1 FROM json_each(m.tags) je
                                       WHERE LOWER(CAST(je.value AS TEXT)) = 'goal')
                         ORDER BY m.created_at DESC, m.rowid DESC
                         LIMIT 1
                         """,
-                        (memory_id, where.key, *subj_params),
+                        (memory_id, where.key, subj_norm),
                     ).fetchone()
                     if prior is not None:
                         from recallkeeper_mcp.client_policy import may_replace_owner_rules
@@ -1151,6 +1160,11 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                         can_replace_governed = (not prior_governed) or (
                             decision.provenance == "owner_words" and may_replace_owner_rules(client_id)
                         )
+                        ts_dt = datetime.fromisoformat(ts)
+                        prior_dt = datetime.fromisoformat(prior["created_at"])
+                        # Live writes without created_at share 1s resolution (utc_now_iso), so
+                        # allow >= when created_at was omitted; explicit backfills require >.
+                        is_newer = ts_dt > prior_dt if explicit_created_at else ts_dt >= prior_dt
                         blocked = (
                             self._conn.execute(
                                 "SELECT 1 FROM summary_state WHERE scope = ? AND disabled = 1",
@@ -1158,7 +1172,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                             ).fetchone()
                             is not None
                         )
-                        if can_replace_governed and not blocked:
+                        if can_replace_governed and is_newer and not blocked:
                             self._mark_superseded(prior["id"], memory_id, bot, client_id)
                             write_receipt(
                                 self,
@@ -1167,7 +1181,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                                 "The older goal is kept in history.",
                                 memory_ids=[prior["id"], memory_id],
                                 ref={"old_id": prior["id"], "new_id": memory_id, "project": where.key},
-                                now=ts,
+                                now=utc_now_iso(),
                             )
                             warnings.append(
                                 f"superseded prior active goal {prior['id']} in project {where.key!r} "

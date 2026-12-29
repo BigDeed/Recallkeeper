@@ -560,7 +560,20 @@ def _write_item_errors(
         dest.mkdir(exist_ok=True)
         base = dest / f"{path.name}.{stamp}"
         lines = [
-            json.dumps({"index": r["index"], "error": r["error"], "item": items[r["index"]]}, default=str)
+            json.dumps(
+                {
+                    "index": r["index"],
+                    "error": r["error"],
+                    "item": (
+                        {"redacted": True}
+                        if str(r.get("error") or "").startswith(
+                            "Rejected: the text looks like it contains a secret"
+                        )
+                        else items[r["index"]]
+                    ),
+                },
+                default=str,
+            )
             for r in permanent
         ]
         Path(f"{base}.items.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")

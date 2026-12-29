@@ -453,11 +453,21 @@ def run_summaries(
         if not dry_run:
             # Before the quiet-night test: a summary made bad by any path is repaired every night.
             counts["unfolded"] += repair(store, now)
-            sig = global_signature(conn)
-            st = _state(conn, GLOBAL_SCOPE)
-            if st is not None and st["signature"] == sig:
-                counts["quiet"] = 1
-                return counts
+        sig = global_signature(conn)
+        st = _state(conn, GLOBAL_SCOPE)
+        if st is not None and st["signature"] == sig:
+            counts["quiet"] = 1
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "quiet": 1,
+                    "groups": 0,
+                    "would_build": 0,
+                    "would_rebuild": 0,
+                    "would_fold": 0,
+                    "unsafe": 0,
+                }
+            return counts
         rows = _candidates(store)
         by_id = {r["id"]: r for r in rows}
         common = common_entities(store, None, "fleet")
@@ -542,10 +552,12 @@ def run_summaries(
         if dry_run:
             return {
                 "dry_run": True,
+                "quiet": 0,
                 "groups": counts["groups"],
                 "would_build": counts["built"],
                 "would_rebuild": counts["rebuilt"],
                 "would_fold": counts["folded"],
+                "unsafe": counts["unsafe"],
             }
         with store._write_transaction():
             _save_state(conn, GLOBAL_SCOPE, global_signature(conn), now, None)
@@ -633,7 +645,7 @@ def _consider(
         counts["disabled"] += 1
         return
     signature = _member_signature(ids)
-    if not dry_run and state is not None and state["signature"] == signature:
+    if state is not None and state["signature"] == signature:
         counts["unchanged"] += 1
         return
     # A contiguous oldest run: stop at the oldest row that must stay visible (too young, an open
@@ -654,11 +666,24 @@ def _consider(
             with store._write_transaction():
                 _save_state(conn, scope, signature, now, None)
         return
+    text = summary_text(entity_name, eligible)
+    source_ref = f"summary:{hashlib.sha256(scope.encode()).hexdigest()[:16]}"
     if dry_run:
+        from recallkeeper_mcp.secrets_guard import check_no_secrets
+        from recallkeeper_mcp.sensitivity import classify
+
+        try:
+            check_no_secrets(text, summary_subject, SUMMARY_TAG)
+            check_no_secrets(source_ref, cards=False)
+        except ValueError:
+            counts["unsafe"] += 1
+            return
+        if classify(text, summary_subject, [SUMMARY_TAG, source_ref]) != "normal":
+            counts["unsafe"] += 1
+            return
         counts["rebuilt" if old_summary else "built"] += 1
         counts["folded"] += len(eligible) - len(folded_now)
         return
-    text = summary_text(entity_name, eligible)
     vector = store._embed_foreground(text)  # before BEGIN IMMEDIATE
     newest_folded = max(eligible, key=lambda r: (r["created_at"], r["id"]))
     try:
@@ -670,7 +695,7 @@ def _consider(
                 text, "note", SUMMARY_BOT, tags=[SUMMARY_TAG],
                 entities=[link_entity] if link_entity is not None else None,
                 subject=summary_subject,
-                provenance="bot_inferred", source_ref=f"summary:{hashlib.sha256(scope.encode()).hexdigest()[:16]}",
+                provenance="bot_inferred", source_ref=source_ref,
                 created_at=newest_folded["created_at"],
                 event_date=_day(newest_folded).isoformat(), client_id="fleet", vector=vector,
                 written_by="system", entity_link_source=SUMMARY_LINK_SOURCE,

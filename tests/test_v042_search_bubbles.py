@@ -294,3 +294,301 @@ def test_sb1_sb2_sb3_hide_other_project_and_private_entities(store: MemoryStore)
     assert store.ask("What about robin-diary?", viewer="otto", client_id="bot-a")["searched"][
         "entity"
     ] is None
+
+
+def test_sb4_decimal_amounts_preserved_and_canonicalized() -> None:
+    from recallkeeper_mcp.ask import may_differ, note_values
+    from recallkeeper_mcp.series import same_labelled_value_changed, value_labels
+
+    # ask.note_values / may_differ preserve decimals and equate trailing zeros.
+    assert note_values("Parking fee is $1.50")["amount"] == frozenset({"$1.5"})
+    assert note_values("Parking fee is $150")["amount"] == frozenset({"$150"})
+    assert may_differ(
+        {"content": "Parking fee is $1.50"}, {"content": "Parking fee is $150"}
+    )
+    assert may_differ(
+        {"content": "Tax rate is 1.5%"}, {"content": "Tax rate is 15%"}
+    )
+    assert may_differ(
+        {"content": "Fee is $12.50"}, {"content": "Fee is $1,250"}
+    )
+    assert not may_differ(
+        {"content": "Fee is $100"}, {"content": "Fee is $100.00"}
+    )
+    assert not may_differ(
+        {"content": "Rate is 10%"}, {"content": "Rate is 10.00%"}
+    )
+    # Non-numeric abbreviations still strip dots (e.g. a.m., Jan.).
+    assert note_values("Alarm set for 8 a.m.")["time"] == note_values("Alarm set for 8am")["time"]
+    assert note_values("Due Jan. 5")["date"] == note_values("Due Jan 5")["date"]
+
+    # series.value_labels / same_labelled_value_changed canonicalize decimals too.
+    assert not same_labelled_value_changed("Water bill $100", "Water bill $100.00")
+    assert not same_labelled_value_changed("Savings rate 1.5%", "Savings rate 1.50%")
+    assert same_labelled_value_changed("Water bill $1.50", "Water bill $150")
+    assert value_labels("ID 001234567")[0][1] == "001234567"
+
+
+def test_sb5_ask_pass2_applies_z_stats_and_floor_passes(tmp_path) -> None:
+    import numpy as np
+
+    from recallkeeper_mcp.config import RecallFloor
+
+    class _FakeEmb:
+        def __init__(self, vecs: dict[str, np.ndarray]) -> None:
+            self.enabled = True
+            self._vecs = vecs
+
+        def embed_one(self, text: str) -> np.ndarray:
+            return self._vecs.get(text, np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+
+        def embed(self, texts: list[str]) -> list[np.ndarray]:
+            return [self.embed_one(t) for t in texts]
+
+    def _unit(x: float) -> np.ndarray:
+        v = np.array([x, (1.0 - x * x) ** 0.5, 0.0, 0.0], dtype=np.float32)
+        return v / np.linalg.norm(v)
+
+    q = "What is the vaultpin?"
+    vecs = {q: np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)}
+    store = MemoryStore(
+        tmp_path / "sb5.db",
+        _FakeEmb(vecs),
+        recall_floor=RecallFloor(hard=0.50, soft=0.40, min_z=1.0, hub_z=0.5, min_rows=5),
+    )
+    try:
+        for i in range(20):
+            txt = f"unrelated archive entry {i}"
+            vecs[txt] = _unit(0.88 + 0.0045 * i)
+            store.remember(txt, kind="fact", source_bot="otto", subject=f"f-{i}", vector=vecs[txt])
+        anchor = "vaultpin vaultpin vaultpin vaultpin index"
+        vecs[anchor] = _unit(0.10)
+        store.remember(anchor, kind="fact", source_bot="otto", subject="vault", vector=vecs[anchor])
+        target = "Safe box vaultpin 7711"
+        vecs[target] = _unit(0.72)
+        store.remember(target, kind="fact", source_bot="otto", subject="vault", vector=vecs[target])
+
+        p1 = store.recall(q, limit=50, viewer="robin", client_id="fleet")
+        anchor_only = [r for r in p1 if "index" in r["content"]]
+        target_p1 = [r for r in p1 if "7711" in r["content"]]
+        assert target_p1 and target_p1[0]["matched_by"] == "keyword"
+
+        merged = store._ask_pass2_candidates(
+            q, anchor_only, entity=None, limit=5, pool=15, span=None, viewer="robin", client_id="fleet"
+        )
+        added = [r for r in merged if "7711" in r["content"]]
+        assert added and added[0]["matched_by"] == "keyword"
+        with store._read_scope():
+            built = build_ask(
+                store,
+                q,
+                merged,
+                entity=None,
+                viewer="robin",
+                client_id="fleet",
+                span=None,
+                today=date(2026, 12, 29),
+            )
+        assert built["confidence"] == "not sure"
+    finally:
+        store.close()
+
+
+def test_sb6_per_connection_fts_and_stats_caches_are_bounded(store: MemoryStore) -> None:
+    from unittest.mock import patch
+
+    _seed_hidden_entity(store)
+    with patch("recallkeeper_mcp.store.visibility_now") as mock_vn:
+        for i in range(80):
+            mock_vn.return_value = f"2026-12-29T{i // 60:02d}:{i % 60:02d}:00+00:00"
+            store.recall("deployment", subject=f"subj-{i}", viewer="otto", client_id="bot-a")
+            store.recall("deployment", entity="ex7", viewer="otto", client_id="bot-a")
+        with store._read_scope():
+            cc = store._conn_cache()
+            fts_masks = cc["fts_data"].get("rowid-masks", {})
+            stat_masks = cc["stat_cache"].get("rowid-masks", {})
+            assert len(fts_masks) <= store._MASK_CACHE_MAX
+            assert len(stat_masks) <= store._MASK_CACHE_MAX
+
+            # _population_positions is also bounded in stat_cache.
+            class _Snap:
+                generation = 1
+
+                @staticmethod
+                def position(mid: str) -> int | None:
+                    return 0 if mid else None
+
+            snap = _Snap()
+            for j in range(80):
+                store._population_positions(snap, "m.subject = ?", (f"s-{j}",))
+            assert len(cc["stat_cache"].get("population-pos", {})) <= store._POP_CACHE_MAX
+
+
+def test_sb7_bubble_ignores_info_severity_conflict_flags(store: MemoryStore) -> None:
+    import json
+
+    install_policies({"fleet": FLEET_DEFAULT, "bot-a": _restricted_policy("bot-a")})
+    pid1 = store.remember(
+        "Proj A budget is $500",
+        kind="fact",
+        source_bot="otto",
+        subject="budget",
+        tags=["goal"],
+        write_scope=WriteScope("project", "proj-a"),
+        created_at="2026-01-01T12:00:00+00:00",
+        client_id="fleet",
+    )
+    pid2 = store.remember(
+        "Proj A budget is $600",
+        kind="fact",
+        source_bot="otto",
+        subject="budget",
+        tags=["blocker"],
+        write_scope=WriteScope("project", "proj-a"),
+        created_at="2026-02-01T12:00:00+00:00",
+        client_id="fleet",
+    )
+    with store._write_transaction():
+        store._conn.execute(
+            "INSERT INTO audit_runs (started_at, finished_at, trigger) "
+            "VALUES ('2026-02-02T00:00:00+00:00', '2026-02-02T00:00:01+00:00', 'manual')"
+        )
+        run_id = store._conn.execute("SELECT MAX(id) FROM audit_runs").fetchone()[0]
+        store._conn.execute(
+            "INSERT INTO pending_review (fingerprint, flag_type, severity, entity_id, memory_ids, "
+            "summary, detail, status, created_at, last_seen_at, first_run_id, last_run_id) "
+            "VALUES ('fp-sb7-info', 'conflict', 'info', NULL, ?, 'info conflict', ?, 'pending', "
+            "'2026-02-02T00:00:00+00:00', '2026-02-02T00:00:00+00:00', ?, ?)",
+            (json.dumps([pid1, pid2]), json.dumps({"differs_on": ["money"]}), run_id, run_id),
+        )
+    assert store.review_cards(viewer="robin", client_id="fleet")["pending_cards"] == 0
+    bubble = store.bubble(project="proj-a", topic="budget", viewer="otto", client_id="bot-a")
+    assert "review_cards" not in (bubble["follow_up"] or "")
+
+
+def test_sb8_entity_named_bot_words_skips_unreadable_person_entities(tmp_path) -> None:
+    import numpy as np
+
+    from recallkeeper_mcp.config import RecallFloor
+
+    class _FakeEmb:
+        enabled = True
+
+        def embed_one(self, text: str) -> np.ndarray:
+            del text
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def embed(self, texts: list[str]) -> list[np.ndarray]:
+            return [self.embed_one(t) for t in texts]
+
+    store = MemoryStore(
+        tmp_path / "sb8.db",
+        _FakeEmb(),
+        recall_floor=RecallFloor(hard=0.9, soft=0.8, min_z=1.0, hub_z=0.5, min_rows=5),
+    )
+    try:
+        install_policies(
+            {
+                "fleet": FLEET_DEFAULT,
+                "bot-a": dataclasses.replace(
+                    FLEET_DEFAULT,
+                    client_id="bot-a",
+                    allowed_bots=frozenset({"otto"}),
+                    owner_words=False,
+                    sensitivity_read=frozenset(),
+                ),
+            }
+        )
+        ortho = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        pub_id = store.remember(
+            "Amos brought firewood yesterday", kind="fact", source_bot="otto", vector=ortho
+        )
+        for i in range(5):
+            store.remember(
+                f"Ordinary household note {i}", kind="fact", source_bot="otto", vector=ortho
+            )
+
+        assert store.recall("amos", viewer="otto", client_id="bot-a") == []
+        store.add_entity(
+            "Amos",
+            "person",
+            aliases=["Amos"],
+            description="Private uncle",
+            viewer="robin",
+            client_id="fleet",
+        )
+        # Keep the entity linked only to unreadable medical rows so it is truly hidden from bot-a.
+        with store._write_transaction():
+            store._conn.execute(
+                "DELETE FROM memory_entities WHERE memory_id = ? AND entity_id = 'amos'",
+                (pub_id,),
+            )
+        store.remember(
+            "Amos medical record private",
+            kind="fact",
+            source_bot="robin",
+            sensitivity="medical",
+            entities=["amos"],
+            vector=ortho,
+        )
+        with store._read_scope():
+            assert not store._can_view_entity("amos", "otto", "bot-a")
+            assert store._entity_named_bot_words("amos", viewer="otto", client_id="bot-a") == []
+            assert store._entity_named_bot_words("amos", viewer="robin", client_id="fleet") == [
+                "amos"
+            ]
+        # Restricted caller still sees 0 hits; fleet sees the person-name promotion.
+        assert store.recall("amos", viewer="otto", client_id="bot-a") == []
+        assert len(store.recall("amos", viewer="robin", client_id="fleet")) >= 1
+    finally:
+        store.close()
+
+
+def test_sb9_history_stops_at_unreadable_rows_and_masks_superseded(store: MemoryStore) -> None:
+    install_policies({"fleet": FLEET_DEFAULT, "bot-a": _restricted_policy("bot-a")})
+
+    # Medical middle row: h_a (normal, otto) -> h_mid (medical, robin) -> h_b (normal, robin)
+    h_a = store.remember("Old normal fact v1", kind="fact", source_bot="otto", subject="hchain", client_id="fleet")
+    h_mid = store.supersede(h_a, "Middle medical fact v2", source_bot="otto", client_id="fleet")
+    with store._write_transaction():
+        store._conn.execute(
+            "UPDATE memories SET sensitivity = 'medical', source_bot = 'robin' WHERE id = ?",
+            (h_mid,),
+        )
+    h_b = store.supersede(h_mid, "New normal fact v3", source_bot="robin", client_id="fleet")
+    with store._write_transaction():
+        store._conn.execute("UPDATE memories SET sensitivity = 'normal' WHERE id = ?", (h_b,))
+
+    chain_a = store.history(h_a, viewer="otto", client_id="bot-a")
+    assert [(c["content"], c["superseded_by"], c["superseded"]) for c in chain_a] == [
+        ("Old normal fact v1", None, False)
+    ]
+    chain_b = store.history(h_b, viewer="otto", client_id="bot-a")
+    assert [(c["content"], c["superseded_by"], c["superseded"]) for c in chain_b] == [
+        ("New normal fact v3", None, False)
+    ]
+
+    # Private middle row: p_a (shared) -> p_mid (private, robin) -> p_b (shared)
+    p_a = store.remember("Shared normal v1", kind="fact", source_bot="otto", subject="pchain", client_id="fleet")
+    p_mid = store.supersede(p_a, "Robin private v2", source_bot="robin", client_id="fleet")
+    with store._write_transaction():
+        store._conn.execute("UPDATE memories SET scope = 'private' WHERE id = ?", (p_mid,))
+    p_b = store.supersede(p_mid, "Shared normal v3", source_bot="robin", client_id="fleet")
+    with store._write_transaction():
+        store._conn.execute("UPDATE memories SET scope = 'shared' WHERE id = ?", (p_b,))
+
+    chain_pa = store.history(p_a, viewer="otto", client_id="bot-a")
+    assert [(c["content"], c["superseded_by"], c["superseded"]) for c in chain_pa] == [
+        ("Shared normal v1", None, False)
+    ]
+    chain_pb = store.history(p_b, viewer="otto", client_id="bot-a")
+    assert [(c["content"], c["superseded_by"], c["superseded"]) for c in chain_pb] == [
+        ("Shared normal v3", None, False)
+    ]
+
+    # Fleet owner still sees the complete 3-node chain with superseded=True.
+    chain_fleet = store.history(h_a, viewer="robin", client_id="fleet")
+    assert [c["id"] for c in chain_fleet] == [h_a, h_mid, h_b]
+    assert chain_fleet[0]["superseded"] is True and chain_fleet[0]["superseded_by"] == h_mid
+    assert chain_fleet[1]["superseded"] is True and chain_fleet[1]["superseded_by"] == h_b
+    assert chain_fleet[2]["superseded"] is False and chain_fleet[2]["superseded_by"] is None

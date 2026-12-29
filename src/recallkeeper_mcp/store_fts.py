@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import math
@@ -72,6 +73,30 @@ def _bm25_idf(rows: int, hits: int) -> float:
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
+
+_CACHE_MISSING = object()
+
+
+def _lru_get(cache: dict[Any, Any], bucket: str, key: Any) -> Any:
+    """Read `key` from a bounded OrderedDict bucket inside `cache`, promoting on hit."""
+    store = cache.get(bucket)
+    if store is None or key not in store:
+        return _CACHE_MISSING
+    store.move_to_end(key)
+    return store[key]
+
+
+def _lru_set(cache: dict[Any, Any], bucket: str, key: Any, value: Any, max_size: int) -> None:
+    """Write `key` into a bounded OrderedDict bucket inside `cache`, evicting oldest entries."""
+    store = cache.get(bucket)
+    if store is None:
+        store = OrderedDict()
+        cache[bucket] = store
+    store[key] = value
+    store.move_to_end(key)
+    while len(store) > max_size:
+        store.popitem(last=False)
+
 # Query words that never make a keyword hit "real" for the recall relevance floor. Used ONLY to
 # decide whether a candidate below the semantic floor is kept; never to change the FTS query or
 # the keyword ranking (stopword filtering of keyword search is deferred). A word outside this
@@ -136,6 +161,9 @@ class StoreFtsMixin(_StoreMixinHost):
     """FTS5 keyword search, BM25 visibility-scoped ranking, and keyword-floor checks."""
 
     _PHRASE_CACHE_MAX = 256
+    _MASK_CACHE_MAX = 64
+    _STATS_ROWS_CACHE_MAX = 64
+    _STATS_DF_CACHE_MAX = 256
 
     @staticmethod
     def _text_fallback_allowed(query: str) -> bool:
@@ -176,29 +204,39 @@ class StoreFtsMixin(_StoreMixinHost):
             out.append(self._recall_item(r, None, cos, "text"))
         return out
 
-    def _real_keyword_tokens(self, query: str, active: str, params: Sequence[Any]) -> list[str]:
+    def _real_keyword_tokens(
+        self,
+        query: str,
+        active: str,
+        params: Sequence[Any],
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> list[str]:
         """Query words that make a keyword hit "real" for the floor: not a common word, and in
         at most max(RECALL_KEYWORD_MIN_DF, 15%) of the caller's active rows. The document
         frequency is counted with the FTS index itself (same tokenizer and stemming as the
         keyword search) over the rows the caller may see, and cached until the data changes."""
-        tokens = _floor_words(query) + self._entity_named_bot_words(query)
+        tokens = _floor_words(query) + self._entity_named_bot_words(
+            query, viewer=viewer, client_id=client_id
+        )
         if not tokens:
             return []
         cache = self._stats_cache()
         scope = (active, tuple(params))
-        total = cache.get(("rows", scope))
-        if total is None:
+        total = _lru_get(cache, "rows-count", scope)
+        if total is _CACHE_MISSING:
             total = int(
                 self._conn.execute(
                     f"SELECT COUNT(*) FROM memories m WHERE {active}", tuple(params)
                 ).fetchone()[0]
             )
-            cache[("rows", scope)] = total
+            _lru_set(cache, "rows-count", scope, total, self._STATS_ROWS_CACHE_MAX)
         max_df = max(float(RECALL_KEYWORD_MIN_DF), RECALL_KEYWORD_MAX_DF_SHARE * total)
         out = []
         for token in tokens:
-            df = cache.get(("df", scope, token))
-            if df is None:
+            df_key = (scope, token)
+            df = _lru_get(cache, "df-count", df_key)
+            if df is _CACHE_MISSING:
                 df = int(
                     self._conn.execute(
                         "SELECT COUNT(*) FROM (SELECT 1 FROM memories_fts "
@@ -207,20 +245,22 @@ class StoreFtsMixin(_StoreMixinHost):
                         (f'"{token}"', *params, int(max_df) + 1),
                     ).fetchone()[0]
                 )
-                cache[("df", scope, token)] = df
+                _lru_set(cache, "df-count", df_key, df, self._STATS_DF_CACHE_MAX)
             if df <= max_df:
                 out.append(token)
         return out
 
-    def _entity_named_bot_words(self, query: str) -> list[str]:
+    def _entity_named_bot_words(
+        self, query: str, viewer: str | None = None, client_id: str = "fleet"
+    ) -> list[str]:
         """R3-c K: query words that are bot names (so RECALL_COMMON_WORDS drops them) but also
         a whole word of the name or an alias of a PERSON entity other than the owner, and not
         a word of the owner's own names: a person named like a bot ("Amos" the uncle and
         "amos" the bot). Things and orgs do not count (seed entities carry words such as
         "recallkeeper"), and a family name shared with the owner does not. They may count as real
         keywords; the document-frequency rule of _real_keyword_tokens still applies, over the
-        caller's rows, so a name on most rows is still common. The entity table is not
-        visibility-scoped, but it only decides which query words are tried."""
+        caller's rows, so a name on most rows is still common. Unreadable person entities are
+        skipped so they cannot create an existence side-channel."""
         from recallkeeper_mcp.site_profile import OWNER_ENTITY
 
         bot_words = _BOT_NAME_WORDS
@@ -231,18 +271,26 @@ class StoreFtsMixin(_StoreMixinHost):
         names: set[str] = set()
         owner: set[str] = set()
         for r in self._conn.execute("SELECT id, type, name, aliases FROM entities WHERE type = 'person'"):
+            if r["id"] != OWNER_ENTITY and not self._can_view_entity(r["id"], viewer, client_id):
+                continue
             found = {w for n in [r["name"], *json.loads(r["aliases"] or "[]")]
                      for w in re.findall(r"\w+", n.lower())}
             (owner if r["id"] == OWNER_ENTITY else names).update(found)
         return [t for t in words if t in names - owner]
 
     def _real_keyword_ids(
-        self, query: str, ids: list[str], active: str, params: Sequence[Any]
+        self,
+        query: str,
+        ids: list[str],
+        active: str,
+        params: Sequence[Any],
+        viewer: str | None = None,
+        client_id: str = "fleet",
     ) -> set[str]:
         """The ids (among `ids`) that match at least one real keyword of the query."""
         if not ids:
             return set()
-        tokens = self._real_keyword_tokens(query, active, params)
+        tokens = self._real_keyword_tokens(query, active, params, viewer=viewer, client_id=client_id)
         if not tokens:
             return set()
         match = " OR ".join(f'"{t}"' for t in tokens)
@@ -341,8 +389,8 @@ class StoreFtsMixin(_StoreMixinHost):
         fail `where_sql` (alias m); rowids with no row stay True, so combine it with `present`.
         SQL lists the failing rows, usually few (hidden, forgotten or replaced)."""
         key = ("rowid-mask", where_sql, tuple(params), length)
-        mask = cache.get(key)
-        if mask is None:
+        mask = _lru_get(cache, "rowid-masks", key)
+        if mask is _CACHE_MISSING:
             mask = np.ones(length, dtype=bool)
             failing = [
                 r[0]
@@ -354,7 +402,7 @@ class StoreFtsMixin(_StoreMixinHost):
             failing = [r for r in failing if r < length]
             if failing:
                 mask[np.array(failing, dtype=np.int64)] = False
-            cache[key] = mask
+            _lru_set(cache, "rowid-masks", key, mask, self._MASK_CACHE_MAX)
         return mask
 
     def _phrase_counts(self, phrase: str, rowids: list[int]) -> dict[int, int]:
