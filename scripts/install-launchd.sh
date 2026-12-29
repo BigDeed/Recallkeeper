@@ -63,7 +63,8 @@ PORT="${RECALLKEEPER_PORT}"
 LOG_DIR="${HOME}/Library/Logs/Recallkeeper"
 TARGET_DIR="${RENDER_ONLY:-${HOME}/Library/LaunchAgents}"
 
-[[ "${HOST}" =~ ^[A-Za-z0-9.:_-]+$ ]] || die "RECALLKEEPER_HOST has unexpected characters"
+HOST_RE='^([A-Za-z0-9.:_-]+|\[[A-Za-z0-9.:_-]+\])$'
+[[ "${HOST}" =~ ${HOST_RE} ]] || die "RECALLKEEPER_HOST has unexpected characters"
 [[ "${PORT}" =~ ^[0-9]{1,5}$ ]] || die "RECALLKEEPER_PORT must be a number"
 
 render_plists() {
@@ -124,17 +125,27 @@ for plist in "${TARGET_DIR}"/com.recallkeeper.*.plist; do
   launchctl bootstrap "gui/${uid}" "${plist}"
 done
 
+BARE_HOST="${HOST#[}"
+BARE_HOST="${BARE_HOST%]}"
+case "${BARE_HOST}" in
+  ""|0.0.0.0) HEALTH_HOST="127.0.0.1" ;;
+  ::) HEALTH_HOST="[::1]" ;;
+  *:*) HEALTH_HOST="[${BARE_HOST}]" ;;
+  *) HEALTH_HOST="${BARE_HOST}" ;;
+esac
+HEALTH_URL="http://${HEALTH_HOST}:${PORT}/health"
+
 # Wait briefly for /health to answer on loopback.
 ok=0
 for _ in $(seq 1 20); do
-  if curl -fsS "http://${HOST}:${PORT}/health" >/dev/null 2>&1; then
+  if curl -fsS "${HEALTH_URL}" >/dev/null 2>&1; then
     ok=1
     break
   fi
   sleep 0.5
 done
 if (( ok )); then
-  echo "Recallkeeper launchd agents installed and healthy at http://${HOST}:${PORT}/health"
+  echo "Recallkeeper launchd agents installed and healthy at ${HEALTH_URL}"
 else
   echo "WARNING: launchd agents loaded, but /health did not answer within 10 s; check ${LOG_DIR}" >&2
 fi

@@ -194,10 +194,22 @@ def first_diff_index(left, right) -> int:
     return -1 if len(left) == len(right) else n
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+_NONNEG_INT_FIELDS = (
+    "prefix_tokens", "suffix_tokens", "prefix_evaluated_tokens", "suffix_evaluated_tokens",
+    "generated_tokens", "state_bytes", "perf_n_p_eval", "model_n_ctx_train",
+    "startup_ns", "prefix_eval_ns", "suffix_eval_ns", "save_ns", "load_ns",
+    "ttft_ns", "total_ns", "peak_rss_bytes",
+)
+
+
 def focused_choice(hits) -> dict:
     """Count-only roles for the ephemeral color control. Wrong length is not knowledge."""
     empty = {"present": False, "absent": False, "switched": False}
-    if not isinstance(hits, list) or len(hits) != 3 or not all(isinstance(x, int) for x in hits):
+    if not isinstance(hits, list) or len(hits) != 3 or not all(_is_int(x) for x in hits):
         return empty
     present, switched, unknown = (x != 0 for x in hits)
     return {"present": present and not switched, "absent": unknown and not present and not switched,
@@ -205,6 +217,12 @@ def focused_choice(hits) -> dict:
 
 
 def _validate(result: dict, mode: str, prefix_tokens: int) -> dict:
+    for field in _NONNEG_INT_FIELDS:
+        val = result[field]
+        if not _is_int(val) or val < 0:
+            raise HelperError(f"{field} invalid")
+    if not _is_int(result["pos_min"]) or not _is_int(result["pos_max"]):
+        raise HelperError("position mismatch: non-integer position")
     if prefix_tokens and result["prefix_tokens"] != prefix_tokens:
         raise HelperError(f"prefix length mismatch: got {result['prefix_tokens']}, want {prefix_tokens}")
     if result["pos_max"] != result["prefix_tokens"] - 1:
@@ -225,7 +243,7 @@ def _validate(result: dict, mode: str, prefix_tokens: int) -> dict:
         raise HelperError("suffix counter mismatch")
     if result["generated_tokens"] != len(result["output_tokens"]):
         raise HelperError("generated counter mismatch")
-    if not isinstance(result["peak_rss_bytes"], int) or result["peak_rss_bytes"] <= 0:
+    if result["peak_rss_bytes"] <= 0:
         raise HelperError("peak_rss_bytes invalid")
     needed = result["prefix_tokens"] + result["suffix_tokens"] + result["generated_tokens"]
     if needed > result["model_n_ctx_train"] or needed > N_CTX:
@@ -264,9 +282,9 @@ def call_helper(helper, model, mode, prefix_file, suffix_file, state_file,
         raise HelperError(f"helper {mode} missing fields: {sorted(missing)}")
     if result.get("kv_type") != kv_type:
         raise HelperError(f"helper {mode} kv_type mismatch")
-    if not isinstance(result["output_tokens"], list) or not all(isinstance(t, int) for t in result["output_tokens"]):
+    if not isinstance(result["output_tokens"], list) or not all(_is_int(t) for t in result["output_tokens"]):
         raise HelperError("helper output_tokens invalid")
-    if not isinstance(result["prefix_tok_fnv"], int) or not isinstance(result["suffix_tok_fnv"], int):
+    if not _is_int(result["prefix_tok_fnv"]) or not _is_int(result["suffix_tok_fnv"]):
         raise HelperError("token sequence digest invalid")
     return _validate(result, mode, prefix_tokens)
 

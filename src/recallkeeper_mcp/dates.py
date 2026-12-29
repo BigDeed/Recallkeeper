@@ -221,7 +221,10 @@ def local_time(created_at: object, tz: tzinfo | None = None) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(tz)
+    try:
+        return dt.astimezone(tz)
+    except OverflowError:
+        return None
 
 
 def when_words(value: object, tz: tzinfo | None = None) -> str:

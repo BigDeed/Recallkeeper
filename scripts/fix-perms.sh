@@ -129,9 +129,39 @@ if [[ -d "${CACHE}" && ! -L "${CACHE}" ]]; then
   done < <(find "${CACHE}" -mindepth 1 \( -type d -o -type f \) \( -perm -001 -o -perm -002 -o -perm -004 -o -perm -010 -o -perm -020 -o -perm -040 \) -print0)
 fi
 
+is_shared_site_dir() {
+  local d="${1%/}" base="$2" other
+  [[ -n "${d}" ]] || d="/"
+  case "${d}" in
+    /|/etc|/tmp|/var|/var/tmp|/usr|/opt|/private/etc|/private/tmp|/private/var|/private/var/tmp)
+      return 0
+      ;;
+  esac
+  if [[ -n "${HOME:-}" ]]; then
+    local h="${HOME%/}"
+    if [[ "${d}" == "${h}" || "${d}" == "${h}/.config" ]]; then
+      return 0
+    fi
+  fi
+  if [[ -n "${XDG_CONFIG_HOME:-}" && "${d}" == "${XDG_CONFIG_HOME%/}" ]]; then
+    return 0
+  fi
+  while IFS= read -r -d '' other; do
+    if [[ "$(basename -- "${other}")" != "${base}" ]]; then
+      return 0
+    fi
+  done < <(find "${d}" -mindepth 1 -maxdepth 1 -print0)
+  return 1
+}
+
 if [[ -f "${SITE_ENV}" && ! -L "${SITE_ENV}" ]]; then
   set_mode 600 "${SITE_ENV}"
-  set_mode 700 "$(dirname "${SITE_ENV}")"
+  site_dir="$(dirname "${SITE_ENV}")"
+  if is_shared_site_dir "${site_dir}" "$(basename -- "${SITE_ENV}")"; then
+    echo "skip chmod 700 ${site_dir} (shared directory)"
+  else
+    set_mode 700 "${site_dir}"
+  fi
 fi
 
 if (( DRY )); then

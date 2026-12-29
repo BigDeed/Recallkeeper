@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 0.4.1.
+Version 0.4.2.
 
 ## Quick start (any OS, about a minute)
 
@@ -85,7 +85,7 @@ If you have [uv](https://docs.astral.sh/uv/) and only need a desktop `stdio` cli
 run Recallkeeper straight from the tagged release without cloning the repository:
 
 ```bash
-uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.1" recallkeeper init --client claude --owner-name "Your Name"
+uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.2" recallkeeper init --client claude --owner-name "Your Name"
 ```
 
 ```json
@@ -95,7 +95,7 @@ uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.1" recallkeeper ini
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/bigdeed/recallkeeper@v0.4.1",
+        "git+https://github.com/bigdeed/recallkeeper@v0.4.2",
         "recallkeeper-mcp"
       ]
     }

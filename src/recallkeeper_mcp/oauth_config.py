@@ -42,7 +42,11 @@ def normalize_public_url(value: str, *, what: str) -> str:
     if not host:
         raise OAuthConfigError(f"{what} must include a host")
     path = parts.path.rstrip("/")
-    port = f":{parts.port}" if parts.port else ""
+    try:
+        port_num = parts.port
+    except ValueError as exc:
+        raise OAuthConfigError(f"{what} has an invalid port: {exc}") from None
+    port = f":{port_num}" if port_num else ""
     bracketed = f"[{host}]" if ":" in host else host
     return f"{parts.scheme}://{bracketed}{port}{path}"
 
@@ -123,9 +127,18 @@ def redirect_allowed(uri: str, patterns: tuple[str, ...]) -> bool:
     if not uri or len(uri) > 500 or not isinstance(uri, str):
         return False
     lowered = uri.lower()
-    if any(char in uri for char in " \t\r\n\\@") or "%0d" in lowered or "%0a" in lowered or "%00" in lowered:
+    if (
+        any(ord(char) <= 0x1F or ord(char) == 0x7F or char in " \\@" for char in uri)
+        or "%0d" in lowered
+        or "%0a" in lowered
+        or "%00" in lowered
+    ):
         return False
     parts = urlsplit(uri)
+    try:
+        _ = parts.port
+    except ValueError:
+        return False
     host = (parts.hostname or "").lower()
     if parts.scheme not in ("https", "http") or not host:
         return False

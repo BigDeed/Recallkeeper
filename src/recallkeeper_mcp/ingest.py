@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -45,11 +46,12 @@ from recallkeeper_mcp.audit import typed_tokens
 from recallkeeper_mcp.scopes import shared_only_sql
 from recallkeeper_mcp.bots import canonical_bot, require_bot
 from recallkeeper_mcp.client_policy import owner_level
-from recallkeeper_mcp.dates import normalize_created_at
+from recallkeeper_mcp.dates import normalize_created_at, parse_iso_date
+from recallkeeper_mcp.entities import require_entities
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.provenance import decide_kind, normalize_provenance
 from recallkeeper_mcp.rejections import RejectedValueError
-from recallkeeper_mcp.secrets_guard import check_no_secrets
+from recallkeeper_mcp.secrets_guard import SecretFound, check_no_secrets
 
 if TYPE_CHECKING:
     from recallkeeper_mcp.store import MemoryStore
@@ -243,7 +245,9 @@ def _prior_is_visible(store: MemoryStore, memory_id: str | None, viewer: str, cl
     return store._can_view(row, viewer, client_id)
 
 
-_STR_FIELDS = ("content", "source_ref", "source_bot", "kind", "subject", "provenance", "created_at")
+_STR_FIELDS = (
+    "content", "source_ref", "source_bot", "kind", "subject", "provenance", "created_at", "event_date",
+)
 
 
 def _validate_item(item: Any) -> None:
@@ -267,6 +271,9 @@ def _validate_item(item: Any) -> None:
         except ValueError:
             raise ValueError(f"created_at is not an ISO date or time: {created!r}") from None
         normalize_created_at(created)  # same rule the store applies on write (dry runs too)
+    event_date = item.get("event_date")
+    if event_date:
+        parse_iso_date(event_date)
 
 
 def ingest_items(
@@ -300,7 +307,11 @@ def ingest_items(
                 raise ValueError("source_ref is required (file path, journal line, chat id)")
             # Checked before anything is written (ingest_log keeps source_ref), and in dry runs.
             # No card check: chat ids are long digit runs that often pass Luhn.
-            check_no_secrets(ref, cards=False)
+            try:
+                check_no_secrets(ref, cards=False)
+            except SecretFound:
+                res["source_ref"] = "<redacted>"
+                raise
             bot = require_bot(item.get("source_bot") or default_bot)
             rh = ref_hash(ref, content)
             owner_words = normalize_provenance(item.get("provenance")) == "owner_words"
@@ -341,8 +352,18 @@ def ingest_items(
                     upgrade = _authority(
                         decision.provenance, decision.note, decision.stored_kind
                     ) > _authority(exact["provenance"], exact["note"], exact["kind"])
-                retired = None
+                folded = None
                 if not exact and not owner_words:
+                    # A folded active memory stays live under its summary; do not duplicate it.
+                    folded = store._conn.execute(
+                        "SELECT m.id FROM memories m WHERE m.content_hash = ? "
+                        "AND m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NOT NULL"
+                        + visible_sql
+                        + f" ORDER BY {_AUTHORITY_SQL} DESC, m.created_at, m.id LIMIT 1",
+                        (ch, *visible_params),
+                    ).fetchone()
+                retired = None
+                if not exact and not folded and not owner_words:
                     # Superseded or forgotten rows the caller may see. A hidden one is not a match.
                     retired = store._conn.execute(
                         "SELECT m.id FROM memories m WHERE m.content_hash = ? AND "
@@ -353,8 +374,8 @@ def ingest_items(
                 near = None
                 changes: list[str] = []
                 qvec = None
-                checks_near = not exact and not retired and not owner_words
-                may_store = not dry_run and not (exact and not upgrade) and not retired
+                checks_near = not exact and not folded and not retired and not owner_words
+                may_store = not dry_run and not (exact and not upgrade) and not folded and not retired
                 if store.embeddings.enabled and (checks_near or may_store):
                     qvec = store.embeddings.embed_one(content)
                 if checks_near:
@@ -371,6 +392,11 @@ def ingest_items(
                     if not dry_run:
                         with store._write_transaction():
                             _log(store, rh, ref, bot, exact["id"], "duplicate")
+                elif folded:
+                    res.update(outcome="duplicate", id=folded["id"])
+                    if not dry_run:
+                        with store._write_transaction():
+                            _log(store, rh, ref, bot, folded["id"], "duplicate")
                 elif retired:
                     res.update(outcome="previously_retired", id=retired["id"])
                     if not dry_run:
@@ -386,12 +412,17 @@ def ingest_items(
                     if "ingested" not in tags:
                         tags.append("ingested")
                     if dry_run:
+                        from recallkeeper_mcp.store_locks import parse_tags
+
                         if owner_words and kind != "note":
                             parse_kind(kind)
-                        check_no_secrets(content, item.get("subject"), " ".join(tags))
+                        parsed_tags = parse_tags(tags)
+                        if item.get("entities"):
+                            require_entities(store._conn, item["entities"])
+                        check_no_secrets(content, item.get("subject"), " ".join(parsed_tags))
                         store._refuse_rejected(
                             content, ch, item.get("subject"), owner_words and owner_level(client_id),
-                            bot=bot, client_id=client_id, entities=item.get("entities"), tags=tags,
+                            bot=bot, client_id=client_id, entities=item.get("entities"), tags=parsed_tags,
                         )
                         res.update(outcome="would_import", kind=kind)
                         if upgrade:
@@ -460,9 +491,17 @@ def parse_markdown(text: str, ref_prefix: str, only_decisions: bool = True) -> l
     return items
 
 
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL strictly on LF (stripping optional trailing CR) so U+2028/U+2029 stay intact."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
 def parse_jsonl(text: str) -> list[dict[str, Any]]:
     items = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(_split_jsonl_lines(text), start=1):
         line = line.strip()
         if not line:
             continue
@@ -482,8 +521,17 @@ def bot_from_filename(path: Path) -> str | None:
     return canonical_bot(stem.split("__")[0])
 
 
-def _load_file_items(path: Path, default_bot: str | None, only_decisions: bool) -> tuple[list[dict[str, Any]], str | None]:
-    text = path.read_text(encoding="utf-8")
+def _read_text_nofollow(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _load_file_items(
+    path: Path, default_bot: str | None, only_decisions: bool, *, nofollow: bool = False
+) -> tuple[list[dict[str, Any]], str | None]:
+    text = _read_text_nofollow(path) if nofollow else path.read_text(encoding="utf-8")
     bot = default_bot or bot_from_filename(path)
     if path.suffix.lower() == ".jsonl":
         return parse_jsonl(text), bot
@@ -501,12 +549,12 @@ def _ingest_chunked(
 ) -> dict[str, Any]:
     """Run a file's items through ingest_items in chunks of MAX_BATCH (the per-call limit)."""
     total: dict[str, Any] = {
-        "imported": 0, "duplicate": 0, "near_duplicate": 0, "already_ingested": 0, "error": 0,
-        "dry_run": dry_run, "results": [],
+        "imported": 0, "duplicate": 0, "near_duplicate": 0, "already_ingested": 0,
+        "rejected": 0, "error": 0, "dry_run": dry_run, "results": [],
     }
     for start in range(0, max(len(items), 1), MAX_BATCH):
         part = ingest_items(store, items[start:start + MAX_BATCH], default_bot=bot, dry_run=dry_run)
-        for key in ("imported", "duplicate", "near_duplicate", "already_ingested", "error"):
+        for key in ("imported", "duplicate", "near_duplicate", "already_ingested", "rejected", "error"):
             total[key] += part[key]
         for r in part["results"]:
             total["results"].append({**r, "index": r["index"] + start})
@@ -542,7 +590,20 @@ def _write_item_errors(
         dest.mkdir(exist_ok=True)
         base = dest / f"{path.name}.{stamp}"
         lines = [
-            json.dumps({"index": r["index"], "error": r["error"], "item": items[r["index"]]}, default=str)
+            json.dumps(
+                {
+                    "index": r["index"],
+                    "error": r["error"],
+                    "item": (
+                        {"redacted": True}
+                        if str(r.get("error") or "").startswith(
+                            "Rejected: the text looks like it contains a secret"
+                        )
+                        else items[r["index"]]
+                    ),
+                },
+                default=str,
+            )
             for r in permanent
         ]
         Path(f"{base}.items.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -566,10 +627,26 @@ def ingest_inbox(store: MemoryStore, inbox: Path, dry_run: bool = False) -> dict
         "files": 0, "imported": 0, "skipped": 0, "errors": 0, "item_errors": [], "details": [],
     }
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    for path in sorted(p for p in inbox.iterdir() if p.is_file() and not p.name.startswith(".")):
+    inbox_resolved = inbox.resolve()
+    candidates: list[Path] = []
+    for p in sorted(inbox.iterdir()):
+        if p.name.startswith("."):
+            continue
+        if p.is_symlink():
+            summary["errors"] += 1
+            summary["details"].append({"file": p.name, "error": "refused symlink in inbox"})
+            continue
+        if not p.is_file():
+            continue
+        if not p.resolve().is_relative_to(inbox_resolved):
+            summary["errors"] += 1
+            summary["details"].append({"file": p.name, "error": "refused path outside inbox"})
+            continue
+        candidates.append(p)
+    for path in candidates:
         summary["files"] += 1
         try:
-            items, bot = _load_file_items(path, None, True)
+            items, bot = _load_file_items(path, None, True, nofollow=True)
             res = _ingest_chunked(store, items, bot, dry_run)
         except sqlite3.OperationalError as exc:
             summary["errors"] += 1

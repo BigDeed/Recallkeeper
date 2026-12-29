@@ -17,6 +17,7 @@ from recallkeeper_mcp.entities import (
     add_entity as _add_entity,
     entities_of,
     entity_dict,
+    resolve_entity as _resolve_entity,
     update_entity as _update_entity,
 )
 from recallkeeper_mcp.secrets_guard import check_no_secrets
@@ -181,9 +182,14 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             # id rows would let it change what a privileged viewer sees through about and
             # entity-filtered recall.
             visible_sql, visible_params = self._link_scope(viewer, client_id)
+            can_view_entity = None
+            if client_id != "fleet":
+                allowed_entities = self._visible_entities(viewer, client_id)
+                can_view_entity = allowed_entities.__contains__
             out = _add_entity(
                 self._conn, name, etype, aliases, description, commit=False,
                 visible_sql=visible_sql, visible_params=visible_params,
+                can_view_entity=can_view_entity,
             )
             if client_id != "fleet":
                 # Links are made on every matching row; the count only names what the caller sees.
@@ -216,6 +222,7 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             *(remove_aliases or []),
         )
         if dry_run:
+            can_view_entity = self._check_entity_access(entity, viewer, client_id)
             visible_sql, visible_params = self._link_scope(viewer, client_id)
             out = _update_entity(
                 self._conn,
@@ -228,9 +235,11 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                 commit=False,
                 visible_sql=visible_sql,
                 visible_params=visible_params,
+                can_view_entity=can_view_entity,
             )
             return self._filter_link_report(out, viewer, client_id)
         with self._write_transaction():
+            can_view_entity = self._check_entity_access(entity, viewer, client_id)
             visible_sql, visible_params = self._link_scope(viewer, client_id)
             out = _update_entity(
                 self._conn,
@@ -243,8 +252,22 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                 commit=False,
                 visible_sql=visible_sql,
                 visible_params=visible_params,
+                can_view_entity=can_view_entity,
             )
             return self._filter_link_report(out, viewer, client_id)
+
+    def _check_entity_access(
+        self, entity: str, viewer: str | None, client_id: str
+    ) -> Any:
+        """For non-fleet clients, ensure the target entity is visible and return a predicate
+        for redacting unreadable entity ids in alias-collision errors."""
+        if client_id == "fleet":
+            return None
+        allowed = self._visible_entities(viewer, client_id)
+        row = _resolve_entity(self._conn, entity)
+        if row is None or row["id"] not in allowed:
+            raise ValueError(self.unknown_entity_message(entity, viewer, client_id))
+        return allowed.__contains__
 
     def _link_scope(self, viewer: str | None, client_id: str) -> tuple[str, list[Any]]:
         """The rows an entity relink may touch for this client.
@@ -411,7 +434,11 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                 row[0]: row[1] for row in self._conn.execute(ingested_sql, visible_params)
             },
             "valid_bots": valid_ids(),
-            "entities": self._conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0],
+            "entities": (
+                self._conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+                if client_id == "fleet"
+                else len(self._visible_entities(viewer, client_id))
+            ),
             "entity_links": self._conn.execute(links_sql, visible_params).fetchone()[0],
             "owner_effort": self._owner_effort(viewer, client_id),
         }
@@ -439,7 +466,10 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             if fleet or _row_visible(self, r, viewer, client_id):
                 answered += 1
         pending = review_cards(self, limit=1, viewer=viewer, client_id=client_id, with_last_run=False)["pending_cards"]
-        auto_kinds = ("summary_built", "card_auto_closed", "entity_added", "alias_added", "owner_update")
+        auto_kinds = (
+            "summary_built", "card_auto_closed", "entity_added", "alias_added",
+            "owner_update", "goal_superseded",
+        )
         auto = {k: 0 for k in auto_kinds}
 
         for r in self._conn.execute(

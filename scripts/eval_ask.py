@@ -33,6 +33,11 @@ from datetime import date
 from pathlib import Path
 
 from recallkeeper_mcp.ask import CONFIDENCE_LEVELS
+from recallkeeper_mcp.config import (
+    LEGACY_DEFAULT_DATA_DIR,
+    default_data_dir,
+    env as config_env,
+)
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.store import MemoryStore
 
@@ -41,10 +46,18 @@ DB_NAME = "recallkeeper.db"
 
 def live_dirs() -> set[Path]:
     """Data dirs that belong to the live service."""
-    dirs = {Path("~/.local/share/recallkeeper-mcp").expanduser()}
-    env = os.environ.get("RECALLKEEPER_DATA_DIR")
-    if env:
-        dirs.add(Path(env).expanduser())
+    dirs = {
+        Path("~/.local/share/recallkeeper-mcp").expanduser(),
+        Path(LEGACY_DEFAULT_DATA_DIR).expanduser(),
+        default_data_dir(),
+    }
+    for raw in (
+        config_env("DATA_DIR"),
+        os.environ.get("RECALLKEEPER_DATA_DIR"),
+        os.environ.get("NEURALINK_DATA_DIR"),
+    ):
+        if raw and raw.strip():
+            dirs.add(Path(raw).expanduser())
     return {d.resolve() for d in dirs}
 
 

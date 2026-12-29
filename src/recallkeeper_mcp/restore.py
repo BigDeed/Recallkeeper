@@ -156,9 +156,9 @@ def _current_summary(db: Path) -> DbSummary | None | str:
     """Summary of the live database, read-only. None when it does not exist."""
     if not db.exists():
         return None
-    # Without a -wal the main file is complete: read it as immutable so nothing is created.
-    # With a -wal, a normal read-only open also sees the writes that are still in the -wal.
-    immutable = not _sidecar(db, "-wal").exists()
+    # Without a -wal or -journal the main file is complete: read it as immutable so nothing
+    # is created. With either sidecar, a normal read-only open lets SQLite see/recover it.
+    immutable = not _sidecar(db, "-wal").exists() and not _sidecar(db, "-journal").exists()
     try:
         conn = _open_ro(db, immutable=immutable)
         try:
@@ -351,14 +351,19 @@ def _file_problem(source: Path, db: Path) -> str | None:
             f"{source} is the live database. Restore from a backup file, "
             f"for example one listed by 'recallkeeper restore --list'."
         )
-    for suffix in ("-wal", "-journal"):
-        side = _sidecar(source, suffix)
-        if os.path.lexists(side):
-            return (
-                f"{source} has a sibling {side.name}, so it is an unclean copy of a database "
-                f"that was in use. Its newest writes may be only in that file. Make a clean "
-                f"copy with scripts/backup.sh (or the sqlite3 backup API) and restore that."
-            )
+    candidates = [source]
+    resolved = Path(os.path.realpath(source))
+    if resolved != source:
+        candidates.append(resolved)
+    for candidate in candidates:
+        for suffix in ("-wal", "-journal"):
+            side = _sidecar(candidate, suffix)
+            if os.path.lexists(side):
+                return (
+                    f"{source} has a sibling {side.name}, so it is an unclean copy of a database "
+                    f"that was in use. Its newest writes may be only in that file. Make a clean "
+                    f"copy with scripts/backup.sh (or the sqlite3 backup API) and restore that."
+                )
     return None
 
 
@@ -414,7 +419,8 @@ def _pre_restore_copy(db: Path, dest: Path) -> str:
     fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     try:
-        src = _open_ro(db, immutable=not _sidecar(db, "-wal").exists())
+        immutable = not _sidecar(db, "-wal").exists() and not _sidecar(db, "-journal").exists()
+        src = _open_ro(db, immutable=immutable)
         try:
             dst = sqlite3.connect(str(dest))
             try:

@@ -32,15 +32,15 @@ def cmd_import(args: argparse.Namespace) -> int:
     settings = load_settings()
     path = Path(args.file)
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
         if path.suffix.lower() == ".jsonl":
             from recallkeeper_mcp.jsonl_io import ImportFormatError, import_lines
 
-            with path.open(encoding="utf-8") as fh:
-                lines = fh.read().splitlines()
+            with path.open(encoding="utf-8", newline="\n") as fh:
+                lines = [line.removesuffix("\r") for line in fh.read().split("\n")]
             try:
                 res = import_lines(store, lines)
             except ImportFormatError as exc:
@@ -102,7 +102,7 @@ def cmd_backfill_embeddings(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    store = MemoryStore(settings.db_path, embeddings, recall_min_cosine=settings.recall_min_cosine, migrate=False)
+    store = MemoryStore(settings.db_path, embeddings, recall_floor=settings.recall_floor, migrate=False)
     try:
         counts = store.backfill_embeddings(limit=args.limit)
     finally:
@@ -146,7 +146,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     settings = load_settings()
     _install_token_policies(settings)
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -170,7 +170,7 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
     _install_token_policies(settings)
     inbox = Path(args.dir) if args.dir else settings.data_dir / "inbox"
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -206,7 +206,7 @@ def cmd_upkeep(args: argparse.Namespace) -> int:
         else EmbeddingService.create()
     )
     store = MemoryStore(
-        settings.db_path, emb, recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, emb, recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -277,7 +277,7 @@ def cmd_export(_args: argparse.Namespace) -> int:
 def cmd_purge(args: argparse.Namespace) -> int:
     settings = load_settings()
     store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_min_cosine=settings.recall_min_cosine,
+        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
         migrate=False,
     )
     try:
@@ -357,7 +357,7 @@ def cmd_profile(_args: argparse.Namespace) -> int:
 
         from recallkeeper_mcp.bots import canonical_bot
 
-        conn = sqlite3.connect(f"{settings.db_path.as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{settings.db_path.resolve().as_uri()}?mode=ro", uri=True)
         try:
             authors = [r[0] for r in conn.execute("SELECT DISTINCT source_bot FROM memories")]
         except sqlite3.Error:
@@ -444,18 +444,15 @@ def cmd_token_revoke(args: argparse.Namespace) -> int:
 
 
 def cmd_token_init(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.site_profile import write_private_atomic
+
     settings = load_settings()
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
     path = settings.token_file
     if path.exists() and not args.force:
         print(f"Token file already exists: {path}")
         return 0
     token = generate_token()
-    path.write_text(token + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:  # Windows: the profile ACL governs access
-        pass
+    write_private_atomic(path, token + "\n")
     print(f"Wrote token to {path}")
     return 0
 
@@ -540,7 +537,10 @@ def _schema_gate(settings) -> int | None:
 def _service_answers(host: str, port: int, timeout_s: float = 2.0) -> bool:
     import urllib.request
 
-    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1"}.get(host, host)
+    bare = host.strip()
+    if bare.startswith("[") and bare.endswith("]"):
+        bare = bare[1:-1]
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bare, bare)
     if ":" in target:
         target = f"[{target}]"
     try:
@@ -580,6 +580,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         if not status.exists:
             print("Nothing to roll back: the database does not exist.", file=sys.stderr)
             return 2
+        if status.unknown:
+            print(f"recallkeeper: {status.describe()}", file=sys.stderr)
+            return 2
         if target < 0 or target >= (max(status.applied, default=0)):
             print(
                 f"Nothing to roll back: the schema is at v{status.db_version}, target v{target}.",
@@ -618,21 +621,29 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         return 2
 
     if args.rollback is not None:
-        fd = dblock.acquire_shared(db)
-        conn = sqlite3.connect(str(db), check_same_thread=False)
+        lock = dblock.try_exclusive(db)
+        if lock is None:
+            print(
+                f"Refusing: another process has {db} open. Stop it first before rolling back.",
+                file=sys.stderr,
+            )
+            return 2
         try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA foreign_keys=ON")
-            while True:
-                current = schema_status(db).applied
-                if not current or max(current) <= args.rollback:
-                    break
-                v = max(current)
-                rollback_migration(conn, v, db)
-                print(f"Rolled back v{v} (backup written to {db.parent / 'backups'})")
+            conn = sqlite3.connect(str(db), check_same_thread=False)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
+                while True:
+                    current = schema_status(db).applied
+                    if not current or max(current) <= args.rollback:
+                        break
+                    v = max(current)
+                    rollback_migration(conn, v, db)
+                    print(f"Rolled back v{v} (backup written to {db.parent / 'backups'})")
+            finally:
+                conn.close()
         finally:
-            conn.close()
-            dblock.release(fd)
+            lock.release()
         print(f"Schema is now v{schema_status(db).db_version}.")
         return 0
 

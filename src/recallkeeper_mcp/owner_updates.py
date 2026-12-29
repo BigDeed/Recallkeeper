@@ -136,18 +136,21 @@ def apply_owner_updates(
     from recallkeeper_mcp.receipts import write_receipt
     from recallkeeper_mcp.store import utc_now_iso
 
-    scan = scan_conflicts(store, focus=focus)
     if dry_run:
+        with store._read_scope():
+            scan = scan_conflicts(store, focus=focus)
         return {
             "dry_run": True,
             "would_replace": len({old for old, _new in scan.owner_update_pairs}),
         }
     out: dict[str, Any] = {"replaced": 0, "pairs": []}
+    with store._read_scope():
+        scan = scan_conflicts(store, focus=focus)
     if not scan.owner_update_pairs:
         return out
-    now = now or utc_now_iso()
-    conn = store._conn
+    stamp = now or utc_now_iso()
     with store._write_transaction():
+        conn = store._conn
         rows = {
             r["id"]: r
             for r in conn.execute(
@@ -181,7 +184,7 @@ def apply_owner_updates(
                 "UPDATE pending_review SET status = 'obsolete', resolved_at = ?, "
                 "resolved_by = 'system', resolution_note = ? "
                 "WHERE status = 'pending' AND fingerprint = ?",
-                (now, RESOLUTION_NOTE, _fingerprint("conflict", [old_id, new_id])),
+                (stamp, RESOLUTION_NOTE, _fingerprint("conflict", [old_id, new_id])),
             )
             kind = _owner_kind({**dict(old), "effective_kind": "note" if old["note"] else old["kind"]})
             write_receipt(
@@ -191,7 +194,7 @@ def apply_owner_updates(
                 "on the same topic. The older one is kept in history.",
                 memory_ids=[old_id, new_id],
                 ref={"old_id": old_id, "new_id": new_id},
-                now=now,
+                now=stamp,
             )
             done.add(old_id)
             out["pairs"].append((old_id, new_id))
@@ -223,6 +226,11 @@ def undo_owner_update(store: MemoryStore, ref: dict[str, Any], stamp: str) -> st
     ).fetchone()
     if row is None or row["forgotten_at"] is not None or row["superseded_by"] != new_id:
         _refuse("The older memory changed again since, so this replacement cannot be undone.")
+    new_row = conn.execute(
+        "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (new_id,)
+    ).fetchone()
+    if new_row is None or new_row["forgotten_at"] is not None or new_row["superseded_by"] is not None:
+        _refuse("The newer memory changed again since, so this replacement cannot be undone.")
     conn.execute(
         "UPDATE memories SET superseded_by = NULL WHERE id = ? AND superseded_by = ?",
         (old_id, new_id),

@@ -12,6 +12,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 import signal
 import sys
+from pathlib import Path
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -30,8 +31,10 @@ from recallkeeper_mcp.bots import registry_listing
 from recallkeeper_mcp.client_policy import (
     FLEET_CLIENT_ID,
     ClientPolicy,
+    current_pinned_policy,
     get_policy,
     install_policies,
+    pin_policy,
     policy_for_token_file,
 )
 from recallkeeper_mcp.policy_enforcement import (
@@ -314,13 +317,23 @@ def _register_tools(
     write_limiter = anyio.CapacityLimiter(1)
 
     async def _db_read(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        pinned = current_pinned_policy() or try_current_policy()
+
         def work() -> Any:
+            if pinned is not None:
+                with pin_policy(pinned):
+                    return fn(*args, **kwargs)
             return fn(*args, **kwargs)
 
         return await anyio.to_thread.run_sync(work, limiter=read_limiter)
 
     async def _db_write(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        pinned = current_pinned_policy() or try_current_policy()
+
         def work() -> Any:
+            if pinned is not None:
+                with pin_policy(pinned):
+                    return fn(*args, **kwargs)
             return fn(*args, **kwargs)
 
         return await anyio.to_thread.run_sync(work, limiter=write_limiter)
@@ -349,12 +362,13 @@ def _register_tools(
             policy = get_policy(access.client_id)
         except RuntimeError:
             return JSONResponse(body)
-        if "stats" in policy.tools_denied:
+        if "stats" not in effective_tools(registered, policy):
             return JSONResponse(body)
         # Same data and scope as the stats tool, through _db_read (worker thread, WAL reader).
-        data = await _db_read(
-            store.stats, viewer=resolve_as_bot(policy, None), client_id=policy.client_id
-        )
+        with pin_policy(policy):
+            data = await _db_read(
+                store.stats, viewer=resolve_as_bot(policy, None), client_id=policy.client_id
+            )
         data["ok"] = body["ok"]
         data["version"] = __version__
         data["database_present"] = body["database_present"]
@@ -982,7 +996,7 @@ def _open_store(cfg: Settings) -> MemoryStore:
     # embedding model is built, so a refusal is quick.
     dbguard.check_database(cfg.db_path)
     embeddings = EmbeddingService.create(allow_download=False)
-    store = MemoryStore(cfg.db_path, embeddings, recall_min_cosine=cfg.recall_min_cosine)
+    store = MemoryStore(cfg.db_path, embeddings, recall_floor=cfg.recall_floor)
     _settings = cfg
     _store = store
     _warn_unregistered_authors(store)
@@ -1044,8 +1058,19 @@ def stdio_policies(cfg: Settings, client_id: str | None = None) -> tuple[str, di
     name = (client_id if client_id is not None else env(STDIO_CLIENT_ENV) or "").strip()
     if not name or name == FLEET_CLIENT_ID:
         return FLEET_CLIENT_ID, policies
+    if (
+        "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or ".." in Path(name).parts
+        or Path(name).is_absolute()
+    ):
+        raise ValueError(f"Invalid client id {name!r}: must be a plain name inside tokens dir.")
     tokens_dir = cfg.tokens_dir or (cfg.data_dir / "tokens")
-    policies[name] = policy_for_token_file(tokens_dir / name, cfg.token_file, cfg.tokens_dir)
+    candidate = tokens_dir / name
+    if not candidate.resolve().is_relative_to(tokens_dir.resolve()):
+        raise ValueError(f"Invalid client id {name!r}: resolves outside tokens dir.")
+    policies[name] = policy_for_token_file(candidate, cfg.token_file, cfg.tokens_dir)
     return name, policies
 
 
@@ -1065,7 +1090,11 @@ def build_http_app(mcp: FastMCP, settings: Settings, store: MemoryStore) -> Any:
     """Build the ASGI app: rate limiting plus a process-level shutdown that checkpoints the WAL
     and closes the store. uvicorn runs the app lifespan shutdown on SIGTERM."""
     app = mcp.streamable_http_app()
-    app.add_middleware(RateLimitMiddleware, max_per_minute=settings.rate_limit_per_minute)
+    app.add_middleware(
+        RateLimitMiddleware,
+        max_per_minute=settings.rate_limit_per_minute,
+        trust_proxy=settings.trust_proxy,
+    )
 
     original = app.router.lifespan_context
 

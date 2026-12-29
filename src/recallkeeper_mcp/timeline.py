@@ -43,6 +43,8 @@ def build_timeline(
     if subject and subject.strip():
         text = subject.strip()
         ent = resolve_entity(conn, text)
+        if ent is not None and not store._can_view_entity(ent["id"], viewer, client_id):
+            ent = None
         ors = ["LOWER(m.subject) = LOWER(?)"]
         params_or: list[Any] = [text]
         by = ["subject"]

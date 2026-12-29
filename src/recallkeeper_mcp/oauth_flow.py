@@ -18,6 +18,7 @@ twice revokes the grant. The issuer URL is configuration, never the request Host
 
 from __future__ import annotations
 
+import anyio.to_thread
 import hashlib
 import hmac
 import html
@@ -75,22 +76,56 @@ _EXPIRED = "This sign-in has expired. Close this page and start again from the c
 class AttemptLimiter:
     """A fixed window of failures, keyed by client address."""
 
-    def __init__(self, limit: int, window: float = 600.0) -> None:
+    def __init__(
+        self,
+        limit: int,
+        window: float = 600.0,
+        *,
+        max_keys: int = 4096,
+        sweep_interval: float = 30.0,
+    ) -> None:
         self.limit = max(1, limit)
         self.window = window
+        self.max_keys = max(1, max_keys)
+        self.sweep_interval = min(sweep_interval, max(window, 0.0))
         self._hits: dict[str, list[float]] = {}
+        self._next_sweep = time.monotonic() + self.sweep_interval
 
     def reached(self, key: str) -> bool:
-        self._prune(key)
-        return len(self._hits.get(key, [])) >= self.limit
+        now = time.monotonic()
+        self._prune(key, now)
+        if now >= self._next_sweep:
+            self._sweep(now)
+        if key not in self._hits and len(self._hits) >= self.max_keys:
+            self._sweep(now)
+            if len(self._hits) >= self.max_keys:
+                return True
+        return len(self._hits.get(key, ())) >= self.limit
 
     def add(self, key: str) -> None:
-        self._prune(key)
-        self._hits.setdefault(key, []).append(time.monotonic())
-
-    def _prune(self, key: str) -> None:
         now = time.monotonic()
-        self._hits[key] = [stamp for stamp in self._hits.get(key, []) if now - stamp < self.window]
+        self._prune(key, now)
+        if now >= self._next_sweep or (key not in self._hits and len(self._hits) >= self.max_keys):
+            self._sweep(now)
+        if key not in self._hits and len(self._hits) >= self.max_keys:
+            return
+        self._hits.setdefault(key, []).append(now)
+
+    def _prune(self, key: str, now: float | None = None) -> None:
+        stamp_now = time.monotonic() if now is None else now
+        existing = self._hits.get(key)
+        if existing is None:
+            return
+        kept = [stamp for stamp in existing if stamp_now - stamp < self.window]
+        if kept:
+            self._hits[key] = kept
+        else:
+            del self._hits[key]
+
+    def _sweep(self, now: float) -> None:
+        for key in list(self._hits.keys()):
+            self._prune(key, now)
+        self._next_sweep = now + self.sweep_interval
 
 
 class ResourceMetadataMiddleware:
@@ -142,10 +177,31 @@ class DualTokenVerifier:
         if found is not None:
             return found
         try:
-            return self._service.verify_access_token(token)
+            verified = await anyio.to_thread.run_sync(self._service.store.verify_access, token)
         except ValueError:
             logger.error("OAuth state file is unreadable; rejecting the bearer token")
             return None
+        if verified is None:
+            return None
+        bot, expires_at, resource = verified
+        if resource.rstrip("/") != self._service.resource.rstrip("/"):
+            return None
+        # Keep FileTokenVerifier.refresh() on the event loop thread; offload revoke disk I/O.
+        if not self._service.static.client_has_policy(bot):
+            try:
+                await anyio.to_thread.run_sync(self._service.store.revoke_bot, bot)
+            except ValueError:
+                logger.error("OAuth state file is unreadable; could not revoke client %s", bot)
+            else:
+                logger.info("OAuth grant revoked because client %s no longer has a policy", bot)
+            return None
+        return AccessToken(
+            token=token,
+            client_id=bot,
+            scopes=["mcp"],
+            expires_at=expires_at,
+            resource=resource,
+        )
 
     @property
     def healthy(self) -> bool:
@@ -173,6 +229,7 @@ class OAuthService:
         prefixes: list[str],
         passphrase: str | None,
         failure_limit: int,
+        trust_proxy: bool = False,
     ) -> None:
         self.static = static
         self.store = store
@@ -182,6 +239,7 @@ class OAuthService:
         self.discovery_paths = discovery_paths(prefixes)
         self.endpoint_paths = endpoint_paths(prefixes)
         self.passphrase = passphrase or None
+        self.trust_proxy = bool(trust_proxy)
         self.failures = AttemptLimiter(failure_limit)
         self.transactions = AttemptLimiter(30)
 
@@ -243,10 +301,11 @@ class OAuthService:
     async def register(self, request: Request) -> Response:
         if request.method == "OPTIONS":
             return self._empty(204, cors=True)
-        if _too_large(request):
+        raw_body = await _read_bounded_body(request)
+        if raw_body is None:
             return self._error(413, "invalid_client_metadata", "request is too large", cors=True)
         try:
-            body = json.loads(await request.body())
+            body = json.loads(raw_body)
         except (json.JSONDecodeError, UnicodeError):
             return self._error(400, "invalid_client_metadata", "body must be a JSON object", cors=True)
         if not isinstance(body, dict):
@@ -267,6 +326,7 @@ class OAuthService:
         grants = body.get("grant_types") or ["authorization_code", "refresh_token"]
         if (
             not isinstance(grants, list)
+            or not all(isinstance(item, str) for item in grants)
             or set(grants) != {"authorization_code", "refresh_token"}
         ):
             return self._error(
@@ -276,7 +336,11 @@ class OAuthService:
                 cors=True,
             )
         responses = body.get("response_types") or ["code"]
-        if not isinstance(responses, list) or set(responses) != {"code"}:
+        if (
+            not isinstance(responses, list)
+            or not all(isinstance(item, str) for item in responses)
+            or set(responses) != {"code"}
+        ):
             return self._error(400, "invalid_client_metadata", "response_types must be code", cors=True)
         try:
             name = _client_name(body.get("client_name"))
@@ -312,9 +376,10 @@ class OAuthService:
     async def token(self, request: Request) -> Response:
         if request.method == "OPTIONS":
             return self._empty(204, cors=True)
-        if _too_large(request):
+        raw_body = await _read_bounded_body(request)
+        if raw_body is None:
             return self._error(413, "invalid_request", "request is too large", cors=True)
-        form = await request.form()
+        form = await _replay_request(request, raw_body).form()
         grant_type = _form_str(form, "grant_type")
         client_id = _form_str(form, "client_id")
         try:
@@ -341,6 +406,7 @@ class OAuthService:
                     refresh_token=_form_str(form, "refresh_token"),
                     resource=resource,
                     expected_resource=self.resource,
+                    client_allowed=self.static.client_has_policy,
                 )
             elif not grant_type:
                 return self._error(400, "invalid_request", "grant_type is required", cors=True)
@@ -408,7 +474,7 @@ class OAuthService:
         scope = query.get("scope")
         if scope is not None and scope != "" and set(scope.split()) != {"mcp"}:
             return fail("invalid_scope", "scope must be mcp")
-        peer = _trusted_client_ip(request)
+        peer = _trusted_client_ip(request, trust_proxy=self.trust_proxy)
         if self.transactions.reached(peer):
             return self._error(429, "temporarily_unavailable", "too many sign-in attempts")
         self.transactions.add(peer)
@@ -429,14 +495,15 @@ class OAuthService:
         return self._consent(txn, action=request.url.path, message=None, status=200)
 
     async def _authorize_post(self, request: Request) -> Response:
-        if _too_large(request):
+        raw_body = await _read_bounded_body(request)
+        if raw_body is None:
             return self._error(413, "invalid_request", "request is too large")
-        form = await request.form()
+        form = await _replay_request(request, raw_body).form()
         txn_id = _form_str(form, "txn")
         csrf = _form_str(form, "csrf")
         bot_name = _form_str(form, "bot")
         proof = _form_str(form, "proof")
-        peer = _trusted_client_ip(request)
+        peer = _trusted_client_ip(request, trust_proxy=self.trust_proxy)
         try:
             txn = self.store.get_transaction(txn_id) if txn_id else None
         except ValueError:
@@ -562,6 +629,7 @@ def build_oauth_service(settings: Settings, static: FileTokenVerifier) -> OAuthS
         prefixes=prefixes,
         passphrase=settings.oauth_owner_passphrase,
         failure_limit=settings.oauth_failure_limit,
+        trust_proxy=settings.trust_proxy,
     )
 
 
@@ -657,9 +725,36 @@ def _state_unsafe(state: str | None) -> bool:
     return any(char in state for char in "\r\n\x00")
 
 
-def _too_large(request: Request) -> bool:
+_MAX_OAUTH_BODY_BYTES = 16384
+
+
+async def _read_bounded_body(request: Request, limit: int = _MAX_OAUTH_BODY_BYTES) -> bytes | None:
     raw = request.headers.get("content-length") or ""
-    return raw.isdigit() and int(raw) > 16384
+    if raw.isdigit() and int(raw) > limit:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _replay_request(request: Request, body: bytes) -> Request:
+    sent = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    return Request(request.scope, receive)
 
 
 def _with_query(url: str, params: dict[str, str]) -> str:

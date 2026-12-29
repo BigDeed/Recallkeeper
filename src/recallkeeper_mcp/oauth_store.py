@@ -13,18 +13,13 @@ import hmac
 import json
 import os
 import secrets
-import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-# Windows has no fcntl. The threading lock still covers one process there.
-if sys.platform != "win32":
-    import fcntl
-else:
-    fcntl = None
+from recallkeeper_mcp import dblock
 
 MAX_CLIENTS = 200
 MAX_GRANTS = 500
@@ -98,13 +93,25 @@ class OAuthStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         _chmod(self.directory, 0o700)
 
-    def _lock_fd(self) -> int | None:
-        if fcntl is None or not self.directory.is_dir():
+    def _acquire_lock(self, *, exclusive: bool) -> int | None:
+        if not self.directory.is_dir():
             return None
-        flags = os.O_RDWR | os.O_CREAT
-        fd = os.open(self.directory / ".lock", flags, 0o600)
-        _chmod(self.directory / ".lock", 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_file = self.directory / ".lock"
+        if not exclusive and not lock_file.exists():
+            return None
+        if lock_file.is_symlink():
+            raise ValueError("OAuth lock file must not be a symlink")
+        mode = dblock._EXCLUSIVE if exclusive else dblock._SHARED
+        try:
+            fd = dblock._lock(lock_file, mode, timeout_s=10.0, poll_s=0.02)
+        except PermissionError:
+            if not exclusive:
+                return None
+            raise
+        if fd is None:
+            raise ValueError("OAuth state file is busy")
+        if exclusive:
+            _chmod(lock_file, 0o600)
         return fd
 
     def _read(self) -> dict[str, Any] | None:
@@ -124,8 +131,9 @@ class OAuthStore:
         if not isinstance(data, dict):
             return None
         for key in _EMPTY_KEYS:
-            if not isinstance(data.get(key), dict):
-                data[key] = {}
+            if key in data and not isinstance(data[key], dict):
+                return None
+            data.setdefault(key, {})
         return data
 
     def _write(self, data: dict[str, Any]) -> None:
@@ -154,11 +162,25 @@ class OAuthStore:
         os.replace(tmp, self.path)
         _chmod(self.path, 0o600)
 
+    def _read_locked(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+        if not self._ready and not self.path.is_file():
+            return fn({key: {} for key in _EMPTY_KEYS})
+        with self._thread:
+            fd = self._acquire_lock(exclusive=False)
+            try:
+                data = self._read()
+                if data is None:
+                    raise ValueError("OAuth state file is unreadable")
+                return fn(data)
+            finally:
+                if fd is not None:
+                    dblock.release(fd)
+
     def _mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
         if not self._ready and not self.path.is_file():
             return fn({key: {} for key in _EMPTY_KEYS})
         with self._thread:
-            fd = self._lock_fd()
+            fd = self._acquire_lock(exclusive=True)
             try:
                 data = self._read()
                 if data is None:
@@ -169,7 +191,7 @@ class OAuthStore:
                 return result
             finally:
                 if fd is not None:
-                    os.close(fd)
+                    dblock.release(fd)
 
     def _purge(self, data: dict[str, Any]) -> None:
         """Drop expired rows, but keep reuse tombstones while the grant still has live tokens.
@@ -208,6 +230,31 @@ class OAuthStore:
         data["tokens"] = {
             key: value for key, value in data["tokens"].items() if isinstance(value, dict) and _keep_token(value)
         }
+        referenced = {
+            value.get("grant_id")
+            for bucket in (data["codes"], data["tokens"])
+            for value in bucket.values()
+            if isinstance(value, dict) and value.get("grant_id") is not None
+        }
+
+        def _keep_grant(key: str, grant: dict[str, Any]) -> bool:
+            gid = grant.get("id")
+            if gid in referenced or key in referenced:
+                return True
+            if grant.get("revoked"):
+                revoked_at = grant.get("revoked_at")
+                stamp = float(revoked_at if revoked_at is not None else (grant.get("created_at") or 0))
+                return stamp + self.refresh_ttl > now
+            raw_until = grant.get("tokens_valid_until")
+            if raw_until is not None:
+                return float(raw_until) > now
+            return float(grant.get("created_at") or 0) + self.code_ttl > now
+
+        data["grants"] = {
+            key: grant
+            for key, grant in data["grants"].items()
+            if isinstance(grant, dict) and _keep_grant(key, grant)
+        }
 
     def register_client(self, record: dict[str, Any]) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> dict[str, Any]:
@@ -236,15 +283,14 @@ class OAuthStore:
             client = data["clients"].get(client_id)
             found = dict(client) if isinstance(client, dict) else None
 
-        self._mutate(apply)
+        self._read_locked(apply)
         return found
 
     def create_transaction(self, record: dict[str, Any]) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> dict[str, Any]:
             pending = data["transactions"]
-            while len(pending) >= MAX_TRANSACTIONS:
-                oldest_key = min(pending, key=lambda key: float(pending[key].get("expires_at", 0)))
-                pending.pop(oldest_key, None)
+            if len(pending) >= MAX_TRANSACTIONS:
+                raise OAuthLimit("too many pending transactions")
             txn_id = secrets.token_urlsafe(32)
             csrf = secrets.token_urlsafe(32)
             stored = {
@@ -272,7 +318,7 @@ class OAuthStore:
             if isinstance(txn, dict) and float(txn.get("expires_at", 0)) > _now():
                 found = dict(txn)
 
-        self._mutate(apply)
+        self._read_locked(apply)
         return found
 
     def rotate_csrf(self, txn_id: str) -> str | None:
@@ -347,6 +393,7 @@ class OAuthStore:
                 return _err("invalid_grant", "authorization code is not valid")
             if rec.get("used"):
                 grant["revoked"] = True
+                grant["revoked_at"] = int(_now())
                 return _err("invalid_grant", "authorization code has already been used")
             if float(rec.get("expires_at", 0)) <= _now():
                 data["codes"].pop(digest, None)
@@ -370,6 +417,7 @@ class OAuthStore:
         refresh_token: str,
         resource: str,
         expected_resource: str,
+        client_allowed: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> dict[str, Any]:
             digest = token_hash(refresh_token)
@@ -381,11 +429,18 @@ class OAuthStore:
                 return _err("invalid_grant", "refresh token is not valid")
             if rec.get("rotated"):
                 grant["revoked"] = True
+                grant["revoked_at"] = int(_now())
                 return _err("invalid_grant", "refresh token has already been used")
             if float(rec.get("expires_at", 0)) <= _now():
                 return _err("invalid_grant", "refresh token is not valid")
             if not _resource_ok(resource, expected_resource, str(rec.get("resource") or "")):
                 return _err("invalid_target", "resource is not this server")
+            if client_allowed is not None:
+                bot = grant.get("bot_client_id")
+                if not isinstance(bot, str) or not bot or not client_allowed(bot):
+                    grant["revoked"] = True
+                    grant["revoked_at"] = int(_now())
+                    return _err("invalid_grant", "refresh token is not valid")
             rec["rotated"] = True
             access, refresh, expires_in = self._issue_tokens(data, grant)
             return _ok(access, refresh, expires_in)
@@ -437,7 +492,7 @@ class OAuthStore:
                 return
             found = (bot, int(rec["expires_at"]), str(rec.get("resource") or ""))
 
-        self._mutate(apply)
+        self._read_locked(apply)
         return found
 
     def list_grants(self) -> list[dict[str, Any]]:
@@ -459,7 +514,7 @@ class OAuthStore:
 
         if not self.path.is_file():
             return []
-        self._mutate(apply)
+        self._read_locked(apply)
         rows.sort(key=lambda row: (bool(row["revoked"]), str(row["created_at"])))
         return rows
 
@@ -475,6 +530,7 @@ class OAuthStore:
             for grant in chosen:
                 if not grant.get("revoked"):
                     grant["revoked"] = True
+                    grant["revoked_at"] = int(_now())
                     count += 1
 
         if not self._ready and not self.path.is_file():

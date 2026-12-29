@@ -142,17 +142,22 @@ def issue_token(
             raise TokenError(f"Refusing to overwrite existing {what}: {path}")
 
     # Validate the policy on a temporary file first, so a bad one writes nothing at all.
-    staging = tokens_dir / f".{name}.policy.json.tmp.{os.getpid()}"
-    token_staging = tokens_dir / f".{name}.tmp.{os.getpid()}"
+    nonce = secrets.token_hex(4)
+    staging = tokens_dir / f".{name}.policy.json.tmp.{os.getpid()}.{nonce}"
+    token_staging = tokens_dir / f".{name}.tmp.{os.getpid()}.{nonce}"
     try:
-        staging.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+        fd_pol = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd_pol, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(policy, indent=2) + "\n")
         _chmod(staging, 0o600)
         try:
             load_policy_json(staging, name)
         except ValueError as exc:
             raise TokenError(f"Invalid policy: {exc}") from None
 
-        token_staging.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+        fd_tok = os.open(token_staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd_tok, "w", encoding="utf-8") as handle:
+            handle.write(secrets.token_urlsafe(32) + "\n")
         _chmod(token_staging, 0o600)
         # Policy first: the server must never see a token that has no policy.
         os.replace(staging, policy_path)
@@ -183,7 +188,14 @@ def revoke_token(name: str, *, tokens_dir: Path, data_dir: Path | None = None) -
     revoked_root.mkdir(parents=True, exist_ok=True)
     _chmod(revoked_root, 0o700)
     dest = revoked_root / f"{name}-{stamp}"
-    dest.mkdir(parents=True, exist_ok=False)
+    suffix = 1
+    while True:
+        try:
+            dest.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            dest = revoked_root / f"{name}-{stamp}-{suffix}"
+            suffix += 1
     _chmod(dest, 0o700)
 
     moved: list[Path] = []

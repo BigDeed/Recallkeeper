@@ -34,6 +34,7 @@ _WIN_OPEN_ALWAYS = 4
 _WIN_FILE_ATTRIBUTE_NORMAL = 0x80
 _WIN_LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _WIN_LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_WIN_ERROR_LOCK_VIOLATION = 33
 
 
 class _OVERLAPPED(ctypes.Structure):
@@ -115,6 +116,19 @@ def _win_kernel32() -> Any:
     return kernel32
 
 
+def _win_error(err: int, filename: str | None = None) -> OSError:
+    """Build an OSError from a Win32 error code without misinterpreting it as POSIX errno."""
+    win_error = getattr(ctypes, "WinError", None)
+    if win_error is not None:
+        exc: OSError = win_error(err)
+        if filename is not None:
+            exc.filename = filename
+        return exc
+    format_error = getattr(ctypes, "FormatError", None)
+    msg = str(format_error(err)) if format_error is not None else f"Win32 error {err}"
+    return OSError(None, msg, filename) if filename is not None else OSError(None, msg)
+
+
 def _win_open(path: Path) -> int:
     kernel32 = _win_kernel32()
     handle = kernel32.CreateFileW(
@@ -129,7 +143,9 @@ def _win_open(path: Path) -> int:
     invalid = ctypes.c_void_p(-1).value
     if handle is None or handle == invalid:
         err = int(getattr(ctypes, "get_last_error")())
-        raise OSError(err, os.strerror(err) if err else "CreateFileW failed", str(path))
+        if err:
+            raise _win_error(err, str(path))
+        raise OSError("CreateFileW failed", str(path))
     try:
         return int(_msvcrt().open_osfhandle(handle, os.O_RDWR))
     except BaseException:
@@ -144,7 +160,12 @@ def _win_lock(fd: int, *, exclusive: bool) -> bool:
     ok = _win_kernel32().LockFileEx(
         ctypes.c_void_p(handle), flags, 0, 1, 0, ctypes.byref(overlapped)
     )
-    return bool(ok)
+    if ok:
+        return True
+    err = int(getattr(ctypes, "get_last_error")())
+    if err == _WIN_ERROR_LOCK_VIOLATION:
+        return False
+    raise _win_error(err)
 
 
 def _win_unlock(fd: int) -> None:
