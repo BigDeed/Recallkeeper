@@ -240,7 +240,10 @@ def test_restore_refuses_symlink_to_unclean_backup(tmp_path: Path) -> None:
         c.execute("INSERT INTO memories VALUES ('2', 'in-wal', NULL, NULL)")
         c.commit()
         link = bdir / "clean-link.db"
-        os.symlink(target, link)
+        try:
+            os.symlink(target, link)
+        except OSError:
+            pytest.skip("symlinks unavailable on this system")
         settings = Settings(
             data_dir=data_dir,
             token_file=data_dir / "token",

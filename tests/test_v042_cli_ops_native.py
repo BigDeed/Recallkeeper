@@ -257,7 +257,7 @@ def test_native_helper_tokenizes_evidence_without_parse_special(tmp_path: Path) 
     assert "tokenize(vocab, k_ask, false, true)" in src
 
     compiler = shutil.which("clang++") or shutil.which("g++")
-    if compiler is None:
+    if compiler is None or os.name == "nt":
         return
     # Compile-check and exercise tokenize_chat_wrapped against a minimal stub llama_tokenize.
     fn_start = src.index("static void append_tokens(")
@@ -878,7 +878,7 @@ def test_native_helper_parse_and_read_file_hardening(tmp_path: Path) -> None:
     assert "text.size() > (size_t) INT32_MAX" in src
 
     compiler = shutil.which("clang++") or shutil.which("g++")
-    if compiler is None:
+    if compiler is None or os.name == "nt":
         return
     fn_start = src.index("static bool parse_i32(")
     fn_end = src.index("\nstatic std::vector<llama_token> tokenize(")

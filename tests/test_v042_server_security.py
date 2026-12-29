@@ -831,7 +831,11 @@ def test_vs2_stdio_policies_rejects_traversal_and_symlink_escape(tmp_path: Path)
     _write_token(tok_file, generate_token())
     tokens_dir = tmp_path / "tokens"
     tokens_dir.mkdir(mode=0o700)
-    (tokens_dir / "escape").symlink_to(tok_file)
+    has_symlink = True
+    try:
+        (tokens_dir / "escape").symlink_to(tok_file)
+    except OSError:
+        has_symlink = False
     cfg = Settings(
         data_dir=tmp_path,
         token_file=tok_file,
@@ -841,6 +845,9 @@ def test_vs2_stdio_policies_rejects_traversal_and_symlink_escape(tmp_path: Path)
         max_content_bytes=65536,
         rate_limit_per_minute=100,
     )
-    for bad in ("../token", "..\\token", "sub/bot", "..", ".", "escape", "/etc/passwd"):
+    bad_names = ["../token", "..\\token", "sub/bot", "..", ".", "/etc/passwd"]
+    if has_symlink:
+        bad_names.append("escape")
+    for bad in bad_names:
         with pytest.raises(ValueError):
             stdio_policies(cfg, client_id=bad)

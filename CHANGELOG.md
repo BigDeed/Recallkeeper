@@ -5,6 +5,8 @@ sees differently.
 
 ## Unreleased
 
+## 0.4.2
+
 ### Comprehensive `v0.4.1` security, concurrency, data-integrity, and cross-platform bug audit (72 fixes)
 
 **What and why.**
@@ -32,7 +34,7 @@ Resolved 72 unique bugs found during the `v0.4.1` multi-angle audit across three
 
 **Files.** Core library modules under `src/recallkeeper_mcp/`, ops scripts and service units under `scripts/`, native helper files under `experiments/bubbles/`, regression test suites `tests/test_v042_*.py` (plus targeted updates to `tests/test_rate_limit.py`, `tests/test_visibility_boundaries.py`, and `tests/test_policy_http.py`), and `CHANGELOG.md`.
 
-**Tests and risks.** Added dedicated `tests/test_v042_*.py` regression suites covering storage/locks, search/bubbles, lifecycle/maintenance, server security/OAuth, and CLI/ops/native behavior (verified with `ruff`, cross-platform `mypy` on `darwin`/`linux`/`win32`, full `pytest`, and bubble evals). No schema migration, no version bump (`0.4.1`), no `core` MCP tool schema growth (`8995` bytes), and `server_instructions("Robin")` remains `450` words.
+**Tests and risks.** Added dedicated `tests/test_v042_*.py` regression suites covering storage/locks, search/bubbles, lifecycle/maintenance, server security/OAuth, and CLI/ops/native behavior (verified with `ruff`, cross-platform `mypy` on `darwin`/`linux`/`win32`, full `pytest`, and bubble evals). No schema migration, no `core` MCP tool schema growth (`8995` bytes), and `server_instructions("Robin")` remains `450` words.
 
 **Bot-visible behavior.** Normal tool schemas and happy-path payloads are unchanged. Restricted callers no longer receive hidden entity names, IDs, or metadata through `recall`, `ask`, `timeline`, `history`, `stats`, `update_entity`, or `/health`; `RECALLKEEPER_TRUST_PROXY` defaults to `false`; and malformed OAuth, surrogate, date-bound, or secret-bearing inputs fail cleanly with proper errors or redaction.
 

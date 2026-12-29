@@ -312,7 +312,10 @@ def test_lm4_ingest_inbox_rejects_symlinks(tmp_path: Path) -> None:
         inbox = tmp_path / "inbox"
         inbox.mkdir()
         link = inbox / "abacus__linked.md"
-        os.symlink(outside, link)
+        try:
+            os.symlink(outside, link)
+        except OSError:
+            pytest.skip("symlinks unavailable on this system")
         regular = inbox / "abacus__ok.md"
         regular.write_text("- Robin decided porch light stays warm white.\n", encoding="utf-8")
 
