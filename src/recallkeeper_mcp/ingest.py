@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -460,9 +461,17 @@ def parse_markdown(text: str, ref_prefix: str, only_decisions: bool = True) -> l
     return items
 
 
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL strictly on LF (stripping optional trailing CR) so U+2028/U+2029 stay intact."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
 def parse_jsonl(text: str) -> list[dict[str, Any]]:
     items = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    for number, line in enumerate(_split_jsonl_lines(text), start=1):
         line = line.strip()
         if not line:
             continue
@@ -482,8 +491,17 @@ def bot_from_filename(path: Path) -> str | None:
     return canonical_bot(stem.split("__")[0])
 
 
-def _load_file_items(path: Path, default_bot: str | None, only_decisions: bool) -> tuple[list[dict[str, Any]], str | None]:
-    text = path.read_text(encoding="utf-8")
+def _read_text_nofollow(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _load_file_items(
+    path: Path, default_bot: str | None, only_decisions: bool, *, nofollow: bool = False
+) -> tuple[list[dict[str, Any]], str | None]:
+    text = _read_text_nofollow(path) if nofollow else path.read_text(encoding="utf-8")
     bot = default_bot or bot_from_filename(path)
     if path.suffix.lower() == ".jsonl":
         return parse_jsonl(text), bot
@@ -566,10 +584,26 @@ def ingest_inbox(store: MemoryStore, inbox: Path, dry_run: bool = False) -> dict
         "files": 0, "imported": 0, "skipped": 0, "errors": 0, "item_errors": [], "details": [],
     }
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    for path in sorted(p for p in inbox.iterdir() if p.is_file() and not p.name.startswith(".")):
+    inbox_resolved = inbox.resolve()
+    candidates: list[Path] = []
+    for p in sorted(inbox.iterdir()):
+        if p.name.startswith("."):
+            continue
+        if p.is_symlink():
+            summary["errors"] += 1
+            summary["details"].append({"file": p.name, "error": "refused symlink in inbox"})
+            continue
+        if not p.is_file():
+            continue
+        if not p.resolve().is_relative_to(inbox_resolved):
+            summary["errors"] += 1
+            summary["details"].append({"file": p.name, "error": "refused path outside inbox"})
+            continue
+        candidates.append(p)
+    for path in candidates:
         summary["files"] += 1
         try:
-            items, bot = _load_file_items(path, None, True)
+            items, bot = _load_file_items(path, None, True, nofollow=True)
             res = _ingest_chunked(store, items, bot, dry_run)
         except sqlite3.OperationalError as exc:
             summary["errors"] += 1

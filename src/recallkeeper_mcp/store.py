@@ -1793,12 +1793,14 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             )
             if new != "normal":
                 # A summary must never keep showing the text of a row that is private now
-                # (R3-d1): take apart the summary that folded it, or the summary itself.
-                from recallkeeper_mcp.summaries import unfold
+                # (R3-d1): take apart the summary that folded it, or the summary itself,
+                # and raise any superseded summary that folded it earlier.
+                from recallkeeper_mcp.summaries import raise_historical_summaries, unfold
 
                 if row["hidden_by"]:
                     unfold(self, row["hidden_by"], reason="private", now=utc_now_iso())
                 self._unfold_if_summary(row, "private")
+                raise_historical_summaries(self, [memory_id])
         return {"id": memory_id, "sensitivity": new, "previous": row["sensitivity"], "by": viewer.bot}
 
     @_locked

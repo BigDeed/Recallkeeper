@@ -71,29 +71,31 @@ def auto_close_cards(
     conn = store._conn
     marks = ",".join("?" * len(AUTO_CLOSE_TYPES))
     if dry_run:
-        flags = conn.execute(
-            f"SELECT * FROM pending_review WHERE status = 'pending' AND flag_type IN ({marks}) ORDER BY id",
-            AUTO_CLOSE_TYPES,
-        ).fetchall()
-        blocked = {
-            r[0] for r in conn.execute(
-                "SELECT scope FROM summary_state WHERE disabled = 1 AND scope LIKE 'autoclose:%'"
-            )
-        }
-        would_close = 0
-        kept_open = 0
-        for f in flags:
-            if not _raised_before(f["created_at"], cutoff):
-                continue
-            if f"autoclose:{f['id']}" in blocked:
-                kept_open += 1
-                continue
-            ids = flag_memory_ids(json.loads(f["memory_ids"]), json.loads(f["detail"]))
-            rows = [conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone() for mid in ids]
-            if not ids or not all(_plain_normal_live(r) for r in rows):
-                kept_open += 1
-                continue
-            would_close += 1
+        with store._read_scope():
+            rconn = store._conn
+            flags = rconn.execute(
+                f"SELECT * FROM pending_review WHERE status = 'pending' AND flag_type IN ({marks}) ORDER BY id",
+                AUTO_CLOSE_TYPES,
+            ).fetchall()
+            blocked = {
+                r[0] for r in rconn.execute(
+                    "SELECT scope FROM summary_state WHERE disabled = 1 AND scope LIKE 'autoclose:%'"
+                )
+            }
+            would_close = 0
+            kept_open = 0
+            for f in flags:
+                if not _raised_before(f["created_at"], cutoff):
+                    continue
+                if f"autoclose:{f['id']}" in blocked:
+                    kept_open += 1
+                    continue
+                ids = flag_memory_ids(json.loads(f["memory_ids"]), json.loads(f["detail"]))
+                rows = [rconn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone() for mid in ids]
+                if not ids or not all(_plain_normal_live(r) for r in rows):
+                    kept_open += 1
+                    continue
+                would_close += 1
         return {"dry_run": True, "would_close": would_close, "kept_open": kept_open}
     with store._write_transaction():
         flags = conn.execute(

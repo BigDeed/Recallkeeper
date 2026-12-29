@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from recallkeeper_mcp.site_profile import ENTITY_TYPES, PROFILE
@@ -158,6 +159,7 @@ def add_entity(
     commit: bool = True,
     visible_sql: str = "",
     visible_params: tuple | list = (),
+    can_view_entity: Callable[[str], bool] | None = None,
 ) -> dict[str, object]:
     if etype not in ENTITY_TYPES:
         raise ValueError(f"type must be one of {', '.join(ENTITY_TYPES)}")
@@ -166,6 +168,8 @@ def add_entity(
         raise ValueError("name must not be empty")
     existing = resolve_entity(conn, name)
     if existing is not None:
+        if can_view_entity is not None and not can_view_entity(existing["id"]):
+            raise ValueError("Entity name is unavailable.")
         raise ValueError(f"Entity already exists: {existing['id']}")
     alias_list = [a.strip() for a in (aliases or []) if a and a.strip()]
     conn.execute(
@@ -373,6 +377,7 @@ def update_entity(
     commit: bool = True,
     visible_sql: str = "",
     visible_params: tuple | list = (),
+    can_view_entity: Callable[[str], bool] | None = None,
 ) -> dict[str, object]:
     row = resolve_entity(conn, entity)
     if row is None:
@@ -408,6 +413,8 @@ def update_entity(
             continue
         other = resolve_entity(conn, a)
         if other is not None and other["id"] != slug:
+            if can_view_entity is not None and not can_view_entity(other["id"]):
+                raise ValueError(f"Alias {a!r} is unavailable.")
             raise ValueError(
                 f"Alias {a!r} already belongs to entity {other['id']!r} ({other['name']})."
             )

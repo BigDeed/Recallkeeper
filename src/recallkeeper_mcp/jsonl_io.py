@@ -78,6 +78,14 @@ def _order_for_supersede(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _dumps_line(record: dict[str, Any]) -> str:
+    return (
+        json.dumps(record, ensure_ascii=False)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def export_lines(store: MemoryStore) -> list[str]:
     """Every memory, forgotten and restricted rows included, as v2 JSON lines."""
     conn = store._conn
@@ -111,7 +119,7 @@ def export_lines(store: MemoryStore) -> list[str]:
         rec["note"] = int(row["note"] or 0)
         rec["entities"] = links.get(row["id"], [])
         records.append(rec)
-    return [json.dumps(r, ensure_ascii=False) for r in _order_for_supersede(records)]
+    return [_dumps_line(r) for r in _order_for_supersede(records)]
 
 
 # ------------------------------------------------------------------ parsing and validation

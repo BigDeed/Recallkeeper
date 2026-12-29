@@ -416,26 +416,186 @@ src, dst, kind = sys.argv[1], sys.argv[2], sys.argv[3]
 SENS = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|WEBHOOK", re.I)
 ASSIGN = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)(.*)$", re.S)
 ENVLINE = re.compile(r"^(\s*Environment\s*=\s*)(.*)$", re.S | re.I)
-QUOTED = re.compile(r"\"([A-Za-z_]\w*)=([^\"]*)\"")
-PLAIN = re.compile(r"(?<![\w\"])([A-Za-z_]\w*)=([^\s\"]+)")
-def q(m):
-    return m.group(0) if not SENS.search(m.group(1)) else "\"%s=<redacted>\"" % m.group(1)
-def p(m):
-    return m.group(0) if not SENS.search(m.group(1)) else "%s=<redacted>" % m.group(1)
-out = []
+SQ = chr(39)
+
+def split_nl(line):
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    return line, ""
+
+def has_continuation(body):
+    bs = 0
+    for ch in reversed(body):
+        if ch == "\\":
+            bs += 1
+        else:
+            break
+    return bs % 2 == 1
+
+def has_unclosed_quote(text):
+    in_q = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_q == "\"":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "\"":
+                in_q = None
+        elif in_q == SQ:
+            if ch == SQ:
+                in_q = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("\"", SQ):
+                in_q = ch
+        i += 1
+    return in_q is not None
+
+def read_logical(lines, i, track_quote=False):
+    body, nl = split_nl(lines[i])
+    parts = [body]
+    continued = has_continuation(body)
+    j = i + 1
+    while j < len(lines) and (continued or (track_quote and has_unclosed_quote("\n".join(parts)))):
+        if continued:
+            parts[-1] = parts[-1][:-1]
+            nxt, nl = split_nl(lines[j])
+            parts.append(" " + nxt)
+            continued = has_continuation(nxt)
+        else:
+            nxt, nl = split_nl(lines[j])
+            parts.append("\n" + nxt)
+            continued = has_continuation(nxt)
+        j += 1
+    return "".join(parts), nl, j
+
+def redact_env_assignments(text):
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            out.append(text[i])
+            i += 1
+            continue
+        if text[i] in ("\"", SQ):
+            q = text[i]
+            j = i + 1
+            while j < n:
+                if q == "\"" and text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == q:
+                    j += 1
+                    break
+                j += 1
+            closed = j > i + 1 and text[j - 1] == q
+            inner = text[i + 1 : j - 1 if closed else j]
+            eq = inner.find("=")
+            if eq > 0 and SENS.search(inner[:eq]):
+                out.append(q + inner[:eq] + "=<redacted>" + (q if closed else ""))
+            else:
+                out.append(text[i:j])
+            i = j
+            continue
+        eq = i
+        while eq < n and text[eq] != "=" and not text[eq].isspace():
+            eq += 1
+        if eq < n and text[eq] == "=" and eq > i:
+            key = text[i:eq]
+            j = eq + 1
+            is_sens = bool(SENS.search(key))
+            if j < n and text[j] in ("\"", SQ):
+                q = text[j]
+                k = j + 1
+                while k < n:
+                    if q == "\"" and text[k] == "\\" and k + 1 < n:
+                        k += 2
+                        continue
+                    if text[k] == q:
+                        k += 1
+                        break
+                    k += 1
+                if k >= n or text[k].isspace():
+                    closed = k > j + 1 and text[k - 1] == q
+                    if is_sens:
+                        out.append(key + "=" + q + "<redacted>" + (q if closed else ""))
+                    else:
+                        out.append(text[i:k])
+                    i = k
+                    continue
+            in_q = None
+            while j < n:
+                ch = text[j]
+                if in_q == "\"":
+                    if ch == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch == "\"":
+                        in_q = None
+                    j += 1
+                elif in_q == SQ:
+                    if ch == SQ:
+                        in_q = None
+                    j += 1
+                else:
+                    if ch.isspace():
+                        break
+                    if ch == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch in ("\"", SQ):
+                        in_q = ch
+                    j += 1
+            if is_sens:
+                out.append(key + "=<redacted>")
+            else:
+                out.append(text[i:j])
+            i = j
+            continue
+        j = i
+        while j < n and not text[j].isspace():
+            j += 1
+        out.append(text[i:j])
+        i = j
+    return "".join(out)
+
 with open(src, encoding="utf-8", errors="replace") as f:
-    for line in f:
-        nl = "\n" if line.endswith("\n") else ""
-        body = line[:-1] if nl else line
-        m = ENVLINE.match(body)
+    lines = f.readlines()
+out = []
+i = 0
+while i < len(lines):
+    body, nl = split_nl(lines[i])
+    m = ENVLINE.match(body)
+    if m:
+        logical, end_nl, nxt = read_logical(lines, i)
+        lm = ENVLINE.match(logical)
+        if lm:
+            out.append(lm.group(1) + redact_env_assignments(lm.group(2)) + end_nl)
+        else:
+            out.append(logical + end_nl)
+        i = nxt
+        continue
+    if kind == "env":
+        m = ASSIGN.match(body)
         if m:
-            rest = PLAIN.sub(p, QUOTED.sub(q, m.group(2)))
-            body = m.group(1) + rest
-        elif kind == "env":
-            m = ASSIGN.match(body)
-            if m and SENS.search(m.group(2)):
-                body = m.group(1) + m.group(2) + m.group(3) + "<redacted>"
-        out.append(body + nl)
+            track_q = m.group(4).lstrip()[:1] in ("\"", SQ)
+            logical, end_nl, nxt = read_logical(lines, i, track_quote=track_q)
+            if SENS.search(m.group(2)):
+                out.append(m.group(1) + m.group(2) + m.group(3) + "<redacted>" + end_nl)
+            else:
+                out.extend(lines[i:nxt])
+            i = nxt
+            continue
+    out.append(lines[i])
+    i += 1
 with open(dst, "w", encoding="utf-8") as f:
     f.writelines(out)
 '

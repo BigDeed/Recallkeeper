@@ -173,6 +173,7 @@ class OAuthService:
         prefixes: list[str],
         passphrase: str | None,
         failure_limit: int,
+        trust_proxy: bool = False,
     ) -> None:
         self.static = static
         self.store = store
@@ -182,6 +183,7 @@ class OAuthService:
         self.discovery_paths = discovery_paths(prefixes)
         self.endpoint_paths = endpoint_paths(prefixes)
         self.passphrase = passphrase or None
+        self.trust_proxy = bool(trust_proxy)
         self.failures = AttemptLimiter(failure_limit)
         self.transactions = AttemptLimiter(30)
 
@@ -408,7 +410,7 @@ class OAuthService:
         scope = query.get("scope")
         if scope is not None and scope != "" and set(scope.split()) != {"mcp"}:
             return fail("invalid_scope", "scope must be mcp")
-        peer = _trusted_client_ip(request)
+        peer = _trusted_client_ip(request, trust_proxy=self.trust_proxy)
         if self.transactions.reached(peer):
             return self._error(429, "temporarily_unavailable", "too many sign-in attempts")
         self.transactions.add(peer)
@@ -436,7 +438,7 @@ class OAuthService:
         csrf = _form_str(form, "csrf")
         bot_name = _form_str(form, "bot")
         proof = _form_str(form, "proof")
-        peer = _trusted_client_ip(request)
+        peer = _trusted_client_ip(request, trust_proxy=self.trust_proxy)
         try:
             txn = self.store.get_transaction(txn_id) if txn_id else None
         except ValueError:
@@ -562,6 +564,7 @@ def build_oauth_service(settings: Settings, static: FileTokenVerifier) -> OAuthS
         prefixes=prefixes,
         passphrase=settings.oauth_owner_passphrase,
         failure_limit=settings.oauth_failure_limit,
+        trust_proxy=settings.trust_proxy,
     )
 
 

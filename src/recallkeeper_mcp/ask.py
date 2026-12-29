@@ -1780,9 +1780,15 @@ def build_ask(
     boost_id: str | None = None
     if entity:
         row = resolve_entity(conn, entity)
+        if row is not None and not store._can_view_entity(row["id"], viewer, client_id):
+            row = None
         entity_name = row["name"] if row else None
     else:
-        cued = [e for e in entity_cues(question, EntityMatcher(conn)) if e not in common]
+        cued = [
+            e
+            for e in entity_cues(question, EntityMatcher(conn))
+            if e not in common and store._can_view_entity(e, viewer, client_id)
+        ]
         if len(cued) == 1:
             boost_id = cued[0]
             row = resolve_entity(conn, boost_id)

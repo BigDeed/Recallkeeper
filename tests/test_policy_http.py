@@ -341,6 +341,10 @@ def test_update_entity_report_omits_hidden_ids(env: Env) -> None:
     )["id"]
     assert env.row(hidden)["sensitivity"] == "medical"
     env.ok("fleet", "add_entity", name="Pharmacy", type="thing")
+    env.ok(
+        "claude-code", "remember", content="Walk to the pharmacy",
+        kind="fact", source_bot="claude-code", entities=["pharmacy"],
+    )
     change = {"add_aliases": ["amoxicillin", "playground"]}
     fleet = env.ok("fleet", "update_entity", entity="pharmacy", dry_run=True, **change)
     assert set(fleet["affected_memory_ids"]) == {hidden, visible}

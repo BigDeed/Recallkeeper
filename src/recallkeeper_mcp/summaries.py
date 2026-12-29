@@ -108,6 +108,111 @@ UNFOLD_SENTENCES = {
 }
 
 
+def raise_historical_summaries(
+    store: MemoryStore,
+    memory_ids: list[str] | None = None,
+    *,
+    fallback_chain_from: list[str] | None = None,
+) -> int:
+    """Raise sensitivity of any summary row (current or superseded) that folded a memory
+    whose sensitivity is now higher than the summary's. Never lowers sensitivity.
+
+    Uses `auto_changes` (`kind = 'summary_built'`) to match exact `ref.folded` membership.
+    For superseded summaries along `fallback_chain_from` (or along a `superseded_by` chain to
+    any non-normal summary) that have no `summary_built` receipt, conservatively propagates
+    sensitivity backward along `superseded_by`. Must run inside `_write_transaction`.
+    Returns how many summary rows were raised."""
+    from recallkeeper_mcp.sensitivity import rank
+
+    if store._tx_depth < 1:
+        raise RuntimeError("raise_historical_summaries must run inside _write_transaction")
+    conn = store._conn
+    target: set[str] | None = set(memory_ids) if memory_ids is not None else None
+    if target is not None and not target:
+        sens_targets: dict[str, str] = {}
+    elif target is not None:
+        marks = ",".join("?" * len(target))
+        sens_targets = {
+            r["id"]: r["sensitivity"]
+            for r in conn.execute(
+                f"SELECT id, sensitivity FROM memories WHERE id IN ({marks}) AND sensitivity != 'normal'",
+                sorted(target),
+            )
+        }
+    else:
+        sens_targets = {
+            r["id"]: r["sensitivity"]
+            for r in conn.execute("SELECT id, sensitivity FROM memories WHERE sensitivity != 'normal'")
+        }
+    needed: dict[str, str] = {}
+    with_receipt: set[str] = set()
+    if sens_targets or fallback_chain_from or memory_ids is None:
+        receipt_rows = conn.execute(
+            "SELECT memory_ids, ref FROM auto_changes WHERE kind = 'summary_built'"
+        ).fetchall()
+        for r in receipt_rows:
+            try:
+                ref = json.loads(r["ref"]) if r["ref"] else {}
+            except (TypeError, ValueError):
+                continue
+            sid = ref.get("summary_id")
+            if not isinstance(sid, str) or not sid:
+                continue
+            with_receipt.add(sid)
+            folded = ref.get("folded")
+            if not isinstance(folded, list):
+                continue
+            for mid in folded:
+                if mid in sens_targets:
+                    cls = sens_targets[mid]
+                    if sid not in needed or rank(cls) > rank(needed[sid]):
+                        needed[sid] = cls
+    # Walk superseded_by backward only when a predecessor summary lacks a summary_built receipt
+    # (so a summary that only folded earlier normal rows is not over-raised when we know its set).
+    seeds: dict[str, str] = dict(needed)
+    chain_roots = list(fallback_chain_from or [])
+    if memory_ids is None:
+        chain_roots.extend(
+            r[0]
+            for r in conn.execute(
+                f"SELECT m.id FROM memories m WHERE {SUMMARY_ROW_SQL} AND m.sensitivity != 'normal'"
+            )
+        )
+    for root in chain_roots:
+        row = conn.execute("SELECT sensitivity FROM memories WHERE id = ?", (root,)).fetchone()
+        if row is not None and row["sensitivity"] != "normal":
+            prev = seeds.get(root)
+            if prev is None or rank(row["sensitivity"]) > rank(prev):
+                seeds[root] = row["sensitivity"]
+    queue = list(seeds.items())
+    visited: dict[str, str] = {}
+    while queue:
+        cur_id, cls = queue.pop()
+        if cur_id in visited and rank(visited[cur_id]) >= rank(cls):
+            continue
+        visited[cur_id] = cls
+        for (prev_id,) in conn.execute(
+            f"SELECT m.id FROM memories m WHERE m.superseded_by = ? AND {SUMMARY_ROW_SQL}",
+            (cur_id,),
+        ).fetchall():
+            if prev_id in with_receipt:
+                continue
+            old_need = needed.get(prev_id)
+            if old_need is None or rank(cls) > rank(old_need):
+                needed[prev_id] = cls
+            queue.append((prev_id, cls))
+    raised = 0
+    for sid, cls in needed.items():
+        srow = conn.execute("SELECT sensitivity FROM memories WHERE id = ?", (sid,)).fetchone()
+        if srow is not None and rank(cls) > rank(srow["sensitivity"]):
+            conn.execute(
+                "UPDATE memories SET sensitivity = ?, sensitivity_source = 'auto' WHERE id = ?",
+                (cls, sid),
+            )
+            raised += 1
+    return raised
+
+
 def unfold(
     store: MemoryStore, summary_id: str, *, reason: str, now: str, extra_ids: list[str] | None = None
 ) -> int:
@@ -115,7 +220,8 @@ def unfold(
     row it folded, retire the summary (forgotten, unless it already is forgotten or replaced)
     and write a summary_unfolded receipt naming the originals and the summary. With reason
     "private" the summary is raised to the highest class of what it folded, so its text is
-    hidden wherever that row is (history included). The scope stays enabled and its signature
+    hidden wherever that row is (history included), and any superseded summary that folded
+    those rows is raised too. The scope stays enabled and its signature
     is cleared, so a later night may fold the rest again. `extra_ids` are more memories the
     receipt names (a private row that caused the unfold, so the receipt is hidden wherever that
     row is). Returns how many rows came back."""
@@ -146,6 +252,8 @@ def unfold(
                 "forget_source_bot_raw = ?, forget_written_by = 'system' WHERE id = ?",
                 (now, "Summary taken apart; the original notes are back.", SUMMARY_BOT, SUMMARY_BOT, summary_id),
             )
+    if reason == "private":
+        raise_historical_summaries(store, ids, fallback_chain_from=[summary_id])
     conn.execute("UPDATE summary_state SET signature = '', summary_id = NULL WHERE summary_id = ?", (summary_id,))
     write_receipt(
         store, "summary_unfolded", UNFOLD_SENTENCES[reason],
@@ -157,7 +265,8 @@ def unfold(
 
 def repair(store: MemoryStore, now: str) -> int:
     """Unfold every summary that holds a row that is not normal, that is not normal itself, or
-    that is gone (forgotten, replaced or deleted) while rows still point to it. Inside the write
+    that is gone (forgotten, replaced or deleted) while rows still point to it, and raise any
+    superseded summary that folded a memory whose sensitivity is now higher. Inside the write
     lock; each summary in its own write transaction. Returns how many summaries were unfolded."""
     conn = store._conn
     bad = conn.execute(
@@ -174,6 +283,8 @@ def repair(store: MemoryStore, now: str) -> int:
     for r in bad:
         with store._write_transaction():
             unfold(store, r["sid"], reason="private" if r["private"] else "retired", now=now)
+    with store._write_transaction():
+        raise_historical_summaries(store)
     return len(bad)
 
 

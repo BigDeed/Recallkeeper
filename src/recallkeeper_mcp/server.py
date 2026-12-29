@@ -349,7 +349,7 @@ def _register_tools(
             policy = get_policy(access.client_id)
         except RuntimeError:
             return JSONResponse(body)
-        if "stats" in policy.tools_denied:
+        if "stats" not in effective_tools(registered, policy):
             return JSONResponse(body)
         # Same data and scope as the stats tool, through _db_read (worker thread, WAL reader).
         data = await _db_read(
@@ -1065,7 +1065,11 @@ def build_http_app(mcp: FastMCP, settings: Settings, store: MemoryStore) -> Any:
     """Build the ASGI app: rate limiting plus a process-level shutdown that checkpoints the WAL
     and closes the store. uvicorn runs the app lifespan shutdown on SIGTERM."""
     app = mcp.streamable_http_app()
-    app.add_middleware(RateLimitMiddleware, max_per_minute=settings.rate_limit_per_minute)
+    app.add_middleware(
+        RateLimitMiddleware,
+        max_per_minute=settings.rate_limit_per_minute,
+        trust_proxy=settings.trust_proxy,
+    )
 
     original = app.router.lifespan_context
 

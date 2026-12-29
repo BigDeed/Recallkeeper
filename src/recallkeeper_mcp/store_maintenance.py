@@ -17,6 +17,7 @@ from recallkeeper_mcp.entities import (
     add_entity as _add_entity,
     entities_of,
     entity_dict,
+    resolve_entity as _resolve_entity,
     update_entity as _update_entity,
 )
 from recallkeeper_mcp.secrets_guard import check_no_secrets
@@ -181,9 +182,14 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             # id rows would let it change what a privileged viewer sees through about and
             # entity-filtered recall.
             visible_sql, visible_params = self._link_scope(viewer, client_id)
+            can_view_entity = None
+            if client_id != "fleet":
+                allowed_entities = self._visible_entities(viewer, client_id)
+                can_view_entity = allowed_entities.__contains__
             out = _add_entity(
                 self._conn, name, etype, aliases, description, commit=False,
                 visible_sql=visible_sql, visible_params=visible_params,
+                can_view_entity=can_view_entity,
             )
             if client_id != "fleet":
                 # Links are made on every matching row; the count only names what the caller sees.
@@ -216,6 +222,7 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             *(remove_aliases or []),
         )
         if dry_run:
+            can_view_entity = self._check_entity_access(entity, viewer, client_id)
             visible_sql, visible_params = self._link_scope(viewer, client_id)
             out = _update_entity(
                 self._conn,
@@ -228,9 +235,11 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                 commit=False,
                 visible_sql=visible_sql,
                 visible_params=visible_params,
+                can_view_entity=can_view_entity,
             )
             return self._filter_link_report(out, viewer, client_id)
         with self._write_transaction():
+            can_view_entity = self._check_entity_access(entity, viewer, client_id)
             visible_sql, visible_params = self._link_scope(viewer, client_id)
             out = _update_entity(
                 self._conn,
@@ -243,8 +252,22 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                 commit=False,
                 visible_sql=visible_sql,
                 visible_params=visible_params,
+                can_view_entity=can_view_entity,
             )
             return self._filter_link_report(out, viewer, client_id)
+
+    def _check_entity_access(
+        self, entity: str, viewer: str | None, client_id: str
+    ) -> Any:
+        """For non-fleet clients, ensure the target entity is visible and return a predicate
+        for redacting unreadable entity ids in alias-collision errors."""
+        if client_id == "fleet":
+            return None
+        allowed = self._visible_entities(viewer, client_id)
+        row = _resolve_entity(self._conn, entity)
+        if row is None or row["id"] not in allowed:
+            raise ValueError(self.unknown_entity_message(entity, viewer, client_id))
+        return allowed.__contains__
 
     def _link_scope(self, viewer: str | None, client_id: str) -> tuple[str, list[Any]]:
         """The rows an entity relink may touch for this client.

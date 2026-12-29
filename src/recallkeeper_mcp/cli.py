@@ -39,8 +39,8 @@ def cmd_import(args: argparse.Namespace) -> int:
         if path.suffix.lower() == ".jsonl":
             from recallkeeper_mcp.jsonl_io import ImportFormatError, import_lines
 
-            with path.open(encoding="utf-8") as fh:
-                lines = fh.read().splitlines()
+            with path.open(encoding="utf-8", newline="\n") as fh:
+                lines = [line.removesuffix("\r") for line in fh.read().split("\n")]
             try:
                 res = import_lines(store, lines)
             except ImportFormatError as exc:
@@ -580,6 +580,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         if not status.exists:
             print("Nothing to roll back: the database does not exist.", file=sys.stderr)
             return 2
+        if status.unknown:
+            print(f"recallkeeper: {status.describe()}", file=sys.stderr)
+            return 2
         if target < 0 or target >= (max(status.applied, default=0)):
             print(
                 f"Nothing to roll back: the schema is at v{status.db_version}, target v{target}.",
@@ -618,21 +621,29 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         return 2
 
     if args.rollback is not None:
-        fd = dblock.acquire_shared(db)
-        conn = sqlite3.connect(str(db), check_same_thread=False)
+        lock = dblock.try_exclusive(db)
+        if lock is None:
+            print(
+                f"Refusing: another process has {db} open. Stop it first before rolling back.",
+                file=sys.stderr,
+            )
+            return 2
         try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.execute("PRAGMA foreign_keys=ON")
-            while True:
-                current = schema_status(db).applied
-                if not current or max(current) <= args.rollback:
-                    break
-                v = max(current)
-                rollback_migration(conn, v, db)
-                print(f"Rolled back v{v} (backup written to {db.parent / 'backups'})")
+            conn = sqlite3.connect(str(db), check_same_thread=False)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
+                while True:
+                    current = schema_status(db).applied
+                    if not current or max(current) <= args.rollback:
+                        break
+                    v = max(current)
+                    rollback_migration(conn, v, db)
+                    print(f"Rolled back v{v} (backup written to {db.parent / 'backups'})")
+            finally:
+                conn.close()
         finally:
-            conn.close()
-            dblock.release(fd)
+            lock.release()
         print(f"Schema is now v{schema_status(db).db_version}.")
         return 0
 

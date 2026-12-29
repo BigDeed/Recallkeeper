@@ -322,6 +322,7 @@ def test_update_entity_report_drops_hidden_ids(
 ) -> None:
     hidden, visible = entity_rows["hidden"], entity_rows["visible"]
     store.add_entity("Pharmacy", "thing")
+    seed = store.remember("Walk to the pharmacy", "fact", "claude-code", entities=["pharmacy"])
     change = {"add_aliases": ["amoxicillin", "playground"]}
     fleet = store.update_entity("pharmacy", dry_run=True, **change)
     assert fleet["links_added_count"] == 2 and fleet["affected_memory_ids"] == sorted([hidden, visible])
@@ -334,14 +335,14 @@ def test_update_entity_report_drops_hidden_ids(
         assert out["links_added_count"] == 1 and out["affected_memory_ids"] == [visible]
         assert hidden not in json.dumps(out)
     # The hidden row was never relinked by the restricted client; the visible one was.
-    assert _links(store, "pharmacy") == {visible}
+    assert _links(store, "pharmacy") == {seed, visible}
     removed = store.update_entity(
         "pharmacy", remove_aliases=["amoxicillin", "playground"],
         viewer="claude-code", client_id="claude-code",
     )
     assert removed["links_removed"] == [{"memory_id": visible, "entity_id": "pharmacy"}]
     assert removed["links_removed_count"] == 1 and hidden not in json.dumps(removed)
-    assert _links(store, "pharmacy") == set()
+    assert _links(store, "pharmacy") == {seed}
 
 
 def test_stats_count_only_visible_rows(store: MemoryStore, entity_rows: dict[str, str]) -> None:

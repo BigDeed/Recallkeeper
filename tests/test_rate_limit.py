@@ -22,9 +22,9 @@ async def unauthorized(_: Request) -> Response:
     return Response("nope", status_code=401)
 
 
-def _app(handler) -> Starlette:
+def _app(handler, *, trust_proxy: bool = False) -> Starlette:
     app = Starlette(routes=[Route("/", handler)])
-    app.add_middleware(RateLimitMiddleware, max_per_minute=3)
+    app.add_middleware(RateLimitMiddleware, max_per_minute=3, trust_proxy=trust_proxy)
     return app
 
 
@@ -68,7 +68,7 @@ def _request(client_host: str, xff: str | None) -> Request:
 
 def test_trusted_proxy_uses_rightmost_xff() -> None:
     req = _request("127.0.0.1", "spoof-a, spoof-b, 203.0.113.9")
-    assert _trusted_client_ip(req) == "203.0.113.9"
+    assert _trusted_client_ip(req, trust_proxy=True) == "203.0.113.9"
 
 
 def test_non_loopback_peer_ignores_xff() -> None:
@@ -77,7 +77,7 @@ def test_non_loopback_peer_ignores_xff() -> None:
 
 
 def test_rotating_spoofed_leftmost_xff_share_one_bucket() -> None:
-    app = _app(ok)
+    app = _app(ok, trust_proxy=True)
     client = TestClient(app, client=("127.0.0.1", 50000))
     real = "203.0.113.55"
     spoofs = ["rotate-1", "rotate-2", "rotate-3", "rotate-4"]

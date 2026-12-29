@@ -136,65 +136,68 @@ def apply_owner_updates(
     from recallkeeper_mcp.receipts import write_receipt
     from recallkeeper_mcp.store import utc_now_iso
 
-    scan = scan_conflicts(store, focus=focus)
     if dry_run:
+        with store._read_scope():
+            scan = scan_conflicts(store, focus=focus)
         return {
             "dry_run": True,
             "would_replace": len({old for old, _new in scan.owner_update_pairs}),
         }
     out: dict[str, Any] = {"replaced": 0, "pairs": []}
-    if not scan.owner_update_pairs:
-        return out
-    now = now or utc_now_iso()
-    conn = store._conn
-    with store._write_transaction():
-        rows = {
-            r["id"]: r
-            for r in conn.execute(
-                "SELECT * FROM memories WHERE id IN ({})".format(
-                    ",".join("?" * len({i for p in scan.owner_update_pairs for i in p}))
-                ),
-                sorted({i for p in scan.owner_update_pairs for i in p}),
+    with store._hold_write_lock():
+        scan = scan_conflicts(store, focus=focus)
+        if not scan.owner_update_pairs:
+            return out
+        now = now or utc_now_iso()
+        conn = store._conn
+        with store._write_transaction():
+            rows = {
+                r["id"]: r
+                for r in conn.execute(
+                    "SELECT * FROM memories WHERE id IN ({})".format(
+                        ",".join("?" * len({i for p in scan.owner_update_pairs for i in p}))
+                    ),
+                    sorted({i for p in scan.owner_update_pairs for i in p}),
+                )
+            }
+            # Oldest replacement first: a rule changed twice becomes a chain old -> middle -> new.
+            pairs = sorted(
+                scan.owner_update_pairs,
+                key=lambda p: (str(rows[p[1]]["created_at"]) if p[1] in rows else "", p),
             )
-        }
-        # Oldest replacement first: a rule changed twice becomes a chain old -> middle -> new.
-        pairs = sorted(
-            scan.owner_update_pairs,
-            key=lambda p: (str(rows[p[1]]["created_at"]) if p[1] in rows else "", p),
-        )
-        done: set[str] = set()
-        for old_id, new_id in pairs:
-            old, new = rows.get(old_id), rows.get(new_id)
-            # The scan ran before this transaction took the write lock; check again.
-            if old_id in done or not _live(old) or not _live(new):
-                continue
-            current = conn.execute(
-                "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (old_id,)
-            ).fetchone()
-            if current is None or current["superseded_by"] or current["forgotten_at"]:
-                continue
-            conn.execute(
-                "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL",
-                (new_id, old_id),
-            )
-            conn.execute(
-                "UPDATE pending_review SET status = 'obsolete', resolved_at = ?, "
-                "resolved_by = 'system', resolution_note = ? "
-                "WHERE status = 'pending' AND fingerprint = ?",
-                (now, RESOLUTION_NOTE, _fingerprint("conflict", [old_id, new_id])),
-            )
-            kind = _owner_kind({**dict(old), "effective_kind": "note" if old["note"] else old["kind"]})
-            write_receipt(
-                store,
-                RECEIPT_KIND,
-                f"Newer words from the owner replaced an older {_KIND_WORDS.get(kind or '', 'note')} "
-                "on the same topic. The older one is kept in history.",
-                memory_ids=[old_id, new_id],
-                ref={"old_id": old_id, "new_id": new_id},
-                now=now,
-            )
-            done.add(old_id)
-            out["pairs"].append((old_id, new_id))
+            done: set[str] = set()
+            for old_id, new_id in pairs:
+                old, new = rows.get(old_id), rows.get(new_id)
+                # The scan ran before this transaction took the write lock; check again.
+                if old_id in done or not _live(old) or not _live(new):
+                    continue
+                current = conn.execute(
+                    "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (old_id,)
+                ).fetchone()
+                if current is None or current["superseded_by"] or current["forgotten_at"]:
+                    continue
+                conn.execute(
+                    "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL",
+                    (new_id, old_id),
+                )
+                conn.execute(
+                    "UPDATE pending_review SET status = 'obsolete', resolved_at = ?, "
+                    "resolved_by = 'system', resolution_note = ? "
+                    "WHERE status = 'pending' AND fingerprint = ?",
+                    (now, RESOLUTION_NOTE, _fingerprint("conflict", [old_id, new_id])),
+                )
+                kind = _owner_kind({**dict(old), "effective_kind": "note" if old["note"] else old["kind"]})
+                write_receipt(
+                    store,
+                    RECEIPT_KIND,
+                    f"Newer words from the owner replaced an older {_KIND_WORDS.get(kind or '', 'note')} "
+                    "on the same topic. The older one is kept in history.",
+                    memory_ids=[old_id, new_id],
+                    ref={"old_id": old_id, "new_id": new_id},
+                    now=now,
+                )
+                done.add(old_id)
+                out["pairs"].append((old_id, new_id))
     out["replaced"] = len(out["pairs"])
     return out
 

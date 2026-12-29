@@ -208,6 +208,31 @@ class OAuthStore:
         data["tokens"] = {
             key: value for key, value in data["tokens"].items() if isinstance(value, dict) and _keep_token(value)
         }
+        referenced = {
+            value.get("grant_id")
+            for bucket in (data["codes"], data["tokens"])
+            for value in bucket.values()
+            if isinstance(value, dict) and value.get("grant_id") is not None
+        }
+
+        def _keep_grant(key: str, grant: dict[str, Any]) -> bool:
+            gid = grant.get("id")
+            if gid in referenced or key in referenced:
+                return True
+            if grant.get("revoked"):
+                revoked_at = grant.get("revoked_at")
+                stamp = float(revoked_at if revoked_at is not None else (grant.get("created_at") or 0))
+                return stamp + self.refresh_ttl > now
+            raw_until = grant.get("tokens_valid_until")
+            if raw_until is not None:
+                return float(raw_until) > now
+            return float(grant.get("created_at") or 0) + self.code_ttl > now
+
+        data["grants"] = {
+            key: grant
+            for key, grant in data["grants"].items()
+            if isinstance(grant, dict) and _keep_grant(key, grant)
+        }
 
     def register_client(self, record: dict[str, Any]) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> dict[str, Any]:
@@ -347,6 +372,7 @@ class OAuthStore:
                 return _err("invalid_grant", "authorization code is not valid")
             if rec.get("used"):
                 grant["revoked"] = True
+                grant["revoked_at"] = int(_now())
                 return _err("invalid_grant", "authorization code has already been used")
             if float(rec.get("expires_at", 0)) <= _now():
                 data["codes"].pop(digest, None)
@@ -381,6 +407,7 @@ class OAuthStore:
                 return _err("invalid_grant", "refresh token is not valid")
             if rec.get("rotated"):
                 grant["revoked"] = True
+                grant["revoked_at"] = int(_now())
                 return _err("invalid_grant", "refresh token has already been used")
             if float(rec.get("expires_at", 0)) <= _now():
                 return _err("invalid_grant", "refresh token is not valid")
@@ -475,6 +502,7 @@ class OAuthStore:
             for grant in chosen:
                 if not grant.get("revoked"):
                     grant["revoked"] = True
+                    grant["revoked_at"] = int(_now())
                     count += 1
 
         if not self._ready and not self.path.is_file():

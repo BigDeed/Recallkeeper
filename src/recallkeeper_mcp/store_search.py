@@ -9,12 +9,12 @@ import os
 import re
 import sqlite3
 from datetime import date, datetime, timezone, tzinfo
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
 from recallkeeper_mcp.config import RecallFloor, parse_min_cosine
-from recallkeeper_mcp.entities import EntityMatcher, require_entities
+from recallkeeper_mcp.entities import EntityMatcher, resolve_entity
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.store_fts import _escape_like
 from recallkeeper_mcp.sensitivity import PRIVILEGED_VIEWERS, resolve_viewer
@@ -26,6 +26,12 @@ log = logging.getLogger("recallkeeper_mcp.store")
 
 class StoreSearchMixin(_StoreMixinHost):
     """Read-only search, Q&A, briefing, history, and timeline queries."""
+
+    if TYPE_CHECKING:
+
+        def unknown_entity_message(
+            self, ref: str, viewer: str | None, client_id: str
+        ) -> str: ...
 
     def ask(
         self,
@@ -338,7 +344,11 @@ class StoreSearchMixin(_StoreMixinHost):
         from recallkeeper_mcp.cues import entity_cues
 
         common = common_entities(self, viewer, client_id)
-        cued = [e for e in entity_cues(question, EntityMatcher(self._conn)) if e not in common]
+        cued = [
+            e
+            for e in entity_cues(question, EntityMatcher(self._conn))
+            if e not in common and self._can_view_entity(e, viewer, client_id)
+        ]
         if len(cued) != 1:
             return candidates
         extra = self.rows_in_range(
@@ -372,7 +382,9 @@ class StoreSearchMixin(_StoreMixinHost):
         from recallkeeper_mcp.ask import row_day
 
         visible_sql, visible_params = self._visible_clause(viewer, client_id)
-        extra_sql, extra_params = self._apply_filters(None, None, None, entity)
+        extra_sql, extra_params = self._apply_filters(
+            None, None, None, entity, viewer=viewer, client_id=client_id
+        )
         cursor = self._conn.execute(
             f"""
             SELECT m.* FROM memories m
@@ -539,7 +551,9 @@ class StoreSearchMixin(_StoreMixinHost):
             self._active_filter(include_superseded, include_hidden) + visible_sql + eligibility_sql
         )
         active_params = [*visible_params, *eligibility_params]
-        extra_sql, extra_params = self._apply_filters(kind, tags, subject, entity)
+        extra_sql, extra_params = self._apply_filters(
+            kind, tags, subject, entity, viewer=viewer, client_id=client_id
+        )
         vis_params = [*active_params, *extra_params]
 
         if not query.strip():
@@ -998,13 +1012,17 @@ class StoreSearchMixin(_StoreMixinHost):
         tags: list[str] | None,
         subject: str | None,
         entity: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if entity:
-            slug = require_entities(self._conn, [entity])[0]
+            ent = resolve_entity(self._conn, entity)
+            if ent is None or not self._can_view_entity(ent["id"], viewer, client_id):
+                raise ValueError(self.unknown_entity_message(entity, viewer, client_id))
             clauses.append("m.id IN (SELECT memory_id FROM memory_entities WHERE entity_id = ?)")
-            params.append(slug)
+            params.append(ent["id"])
         if kind == "note":
             clauses.append("m.note = 1")
         elif kind:

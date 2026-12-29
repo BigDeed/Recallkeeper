@@ -229,6 +229,7 @@ class VectorIndex:
         self._max_rowid = 0
         self._cached_snapshot: VectorSnapshot | None = None
         self._snapshot_shared = False
+        self._shared_len = 0
         self._conn_versions = {}
         self.generation = getattr(self, "generation", 0) + 1
 
@@ -279,6 +280,7 @@ class VectorIndex:
         if self._cached_snapshot is not None:
             return self._cached_snapshot
         self._snapshot_shared = True
+        self._shared_len = max(self._shared_len, len(self._ids))
         view = self._mat[: len(self._ids)].view()
         view.setflags(write=False)
         snap = VectorSnapshot(
@@ -430,6 +432,7 @@ class VectorIndex:
             self._dim = self._preferred_dim or int(vec.shape[0])
             self._mat = np.zeros((64, self._dim), dtype=np.float32)
             self._snapshot_shared = False
+            self._shared_len = 0
         if vec.shape[0] != self._dim:
             if vec.shape[0] not in self._warned_dims:
                 self._warned_dims.add(int(vec.shape[0]))
@@ -448,12 +451,15 @@ class VectorIndex:
                 grown[:pos] = self._mat[:pos]
                 self._mat = grown
                 self._snapshot_shared = False
+                self._shared_len = 0
             self._ids.append(memory_id)
             self._pos[memory_id] = pos
-        elif self._snapshot_shared:
-            # Overwriting an existing active row must not mutate an outstanding snapshot view.
+        if self._snapshot_shared and pos < self._shared_len:
+            # Overwriting any row covered by an outstanding snapshot view (including a slot
+            # vacated by removing the last row) must copy-on-write first.
             self._mat = self._mat.copy()
             self._snapshot_shared = False
+            self._shared_len = 0
         self._mat[pos] = vec
         self.generation += 1
         return True
@@ -469,6 +475,7 @@ class VectorIndex:
                 # Swapping into an active row must not mutate an outstanding snapshot view.
                 self._mat = self._mat.copy()
                 self._snapshot_shared = False
+                self._shared_len = 0
             moved = self._ids[last]
             self._mat[pos] = self._mat[last]
             self._ids[pos] = moved

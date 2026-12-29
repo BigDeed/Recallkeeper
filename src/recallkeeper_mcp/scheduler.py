@@ -91,12 +91,11 @@ class Scheduler:
     def _run_upkeep(self) -> Any:
         from recallkeeper_mcp.upkeep import run_upkeep
 
-        return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
+        with self.store._hold_write_lock():
+            return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
 
     def _run_audit(self) -> Any:
-        from recallkeeper_mcp.audit import run_audit
-
-        return run_audit(self.store, trigger="scheduler")
+        return self.store.run_audit(trigger="timer")
 
     def _run_backup(self) -> Any:
         """Take an online backup into <data dir>/backups and rotate, in pure Python.
