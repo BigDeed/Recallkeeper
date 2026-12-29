@@ -704,12 +704,20 @@ def test_sb12_out_of_range_plain_note_does_not_suppress_in_range_summary(tmp_pat
 
 
 def test_sb13_extreme_boundary_dates_do_not_overflow(store: MemoryStore) -> None:
-    from zoneinfo import ZoneInfo
+    from datetime import timedelta, timezone
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
     from recallkeeper_mcp.dates import local_time
 
-    assert local_time("0001-01-01T00:00:00+00:00", ZoneInfo("America/New_York")) is None
-    assert local_time("9999-12-31T23:00:00+00:00", ZoneInfo("Asia/Tokyo")) is None
+    try:
+        ny: timezone | ZoneInfo = ZoneInfo("America/New_York")
+        tokyo: timezone | ZoneInfo = ZoneInfo("Asia/Tokyo")
+    except ZoneInfoNotFoundError:
+        ny = timezone(timedelta(hours=-5))
+        tokyo = timezone(timedelta(hours=9))
+
+    assert local_time("0001-01-01T00:00:00+00:00", ny) is None
+    assert local_time("9999-12-31T23:00:00+00:00", tokyo) is None
     assert store.rows_in_range(date(1, 1, 1), date(1, 1, 10), viewer="robin", client_id="fleet") == []
     assert store.rows_in_range(date(9999, 12, 20), date(9999, 12, 31), viewer="robin", client_id="fleet") == []
     res = store.ask("What happened this year?", viewer="robin", client_id="fleet", today=date(9999, 6, 1))
