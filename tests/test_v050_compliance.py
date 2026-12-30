@@ -304,3 +304,36 @@ def test_purge_subject_respects_legal_hold_and_anonymizes_audit(tmp_path: Path) 
         assert verify_audit_chain(s)["ok"] is True
     finally:
         s.close()
+
+
+def test_audit_jsonl_sink_handles_partial_os_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sink = tmp_path / "audit_partial.jsonl"
+    monkeypatch.setenv("RECALLKEEPER_AUDIT_JSONL_PATH", str(sink))
+    real_write = os.write
+    chunks: list[int] = []
+
+    def short_write(fd: int, data: bytes | memoryview) -> int:
+        raw = bytes(data)
+        take = min(7, len(raw))
+        chunks.append(take)
+        return real_write(fd, raw[:take])
+
+    s = _make_store(tmp_path / "partial.db")
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "write", short_write)
+            ev = record_audit_event(
+                s,
+                action="remember",
+                tool="remember",
+                client_id="fleet",
+                target_ids=["m1"],
+                detail="partial write check",
+            )
+        assert len(chunks) > 1
+        loaded = json.loads(sink.read_text(encoding="utf-8").strip())
+        assert loaded["entry_hash"] == ev["entry_hash"]
+    finally:
+        s.close()

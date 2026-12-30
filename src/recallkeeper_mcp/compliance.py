@@ -80,6 +80,11 @@ def _compute_entry_hash(
 
 
 def _append_jsonl_sink(event: dict[str, Any]) -> None:
+    """Best-effort append to the optional JSONL SIEM sink (looping on partial os.write).
+
+    Callers that run inside an outer `_write_transaction()` invoke `record_audit_event()` as
+    their final database statement so rolled-back work is not emitted here.
+    """
     raw_path = env("AUDIT_JSONL_PATH")
     if not raw_path:
         return
@@ -90,7 +95,13 @@ def _append_jsonl_sink(event: dict[str, Any]) -> None:
         with _SINK_LOCK:
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
-                os.write(fd, line)
+                view = memoryview(line)
+                sent = 0
+                while sent < len(view):
+                    written = os.write(fd, view[sent:])
+                    if written <= 0:
+                        raise OSError("short write to audit JSONL sink")
+                    sent += written
             finally:
                 os.close(fd)
     except OSError as exc:

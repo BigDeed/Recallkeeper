@@ -39,10 +39,10 @@ _TOKEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 _KEYWORD = re.compile(
-    r"\b(?P<key>passwords?|passwd|pwd|pw|passphrase|passcode|pin|secret|api[ _-]?key|"
+    r"\b(?=(?P<key>passwords?|passwd|pwd|pw|passphrase|passcode|pin|secret|api[ _-]?key|"
     r"access[ _-]?token|auth[ _-]?token|client[ _-]?secret|token)\b"
     r"(?:['\"`]?[ \t]*[:=][ \t\r\n]*|[ \t]+is[ \t\r\n]+)"
-    r"['\"`]?(?P<val>[^\s'\"`,;}]+)",
+    r"['\"`]?(?P<val>[^\s'\"`,;}]+))",
     re.IGNORECASE,
 )
 _CARD = re.compile(r"(?<![\d.\-])\d(?:[ \-.]?\d){12,18}(?![\d.\-])")

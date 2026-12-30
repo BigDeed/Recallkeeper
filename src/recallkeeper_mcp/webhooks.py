@@ -36,7 +36,9 @@ def validate_webhook_url(url: str) -> str:
     """Validate an outbound webhook URL (HTTPS required except loopback HTTP, no userinfo)."""
     if not isinstance(url, str):
         raise ValueError("Webhook URL must be a string")
-    cleaned = url.strip()
+    if any(ch.isspace() for ch in url):
+        raise ValueError("Webhook URL must not contain whitespace")
+    cleaned = url
     if not cleaned:
         raise ValueError("Webhook URL must not be empty")
     if any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in cleaned):

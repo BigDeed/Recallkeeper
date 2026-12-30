@@ -14,7 +14,12 @@ import pytest
 from recallkeeper_mcp.client_policy import FLEET_DEFAULT, ClientPolicy, install_policies
 from recallkeeper_mcp.config import Settings
 from recallkeeper_mcp.embeddings import EmbeddingService
-from recallkeeper_mcp.postgres_backend import POSTGRES_SCHEMA_SQL, PostgresMemoryStore
+from recallkeeper_mcp.postgres_backend import (
+    POSTGRES_SCHEMA_SQL,
+    PostgresMemoryStore,
+    _scrub_dsn,
+    postgres_schema_sql,
+)
 from recallkeeper_mcp.scopes import WriteScope, call_scope
 from recallkeeper_mcp.storage_backend import StorageBackend, open_storage_backend
 from recallkeeper_mcp.store import MemoryStore
@@ -28,7 +33,7 @@ class _FakeCursor:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         self._conn.queries.append((sql, params))
-        if "SELECT %s" in sql or sql.startswith("CREATE EXTENSION"):
+        if "SELECT %s" in sql or sql.lstrip().startswith("CREATE EXTENSION"):
             self._rows = []
             return
         if "FROM memories m WHERE m.content_hash" in sql:
@@ -173,6 +178,11 @@ def _settings(tmp_data: Path, database_url: str | None = None) -> Settings:
 
 def test_schema_sql_contains_pgvector_v11_and_audit_indexes() -> None:
     assert "CREATE EXTENSION IF NOT EXISTS vector" in POSTGRES_SCHEMA_SQL
+    assert POSTGRES_SCHEMA_SQL == postgres_schema_sql(384)
+    assert "embedding vector(768)" in postgres_schema_sql(768)
+    for bad_dim in (0, -1, True, "384"):
+        with pytest.raises(ValueError, match="vector_dim"):
+            postgres_schema_sql(bad_dim)
     for token in (
         "principal TEXT",
         "legal_hold INTEGER NOT NULL DEFAULT 0",
@@ -227,6 +237,25 @@ def test_open_storage_backend_routing_and_dsn_redaction(tmp_data: Path) -> None:
     with pytest.raises(RuntimeError) as exc_info:
         PostgresMemoryStore(dsn, emb, connect_fn=_boom)
     assert secret not in str(exc_info.value)
+
+    # Query-parameter secrets (password, sslpassword, passfile) are also redacted.
+    q_pw = "qp-" + "alpha-111"
+    q_ssl = "ssl-" + "beta-222"
+    q_file = "/etc/secrets/pg-gamma-333.pass"
+    q_dsn = (
+        f"postgresql://appuser@db.example.com:5432/recallkeeper"
+        f"?password={q_pw}&sslpassword={q_ssl}&passfile={q_file}"
+    )
+    scrubbed = _scrub_dsn(f"failed: {q_pw} / {q_ssl} / {q_file}", q_dsn)
+    for s in (q_pw, q_ssl, q_file):
+        assert s not in scrubbed
+    dim_conn = _FakeConn(q_dsn)
+    dim_store = PostgresMemoryStore(q_dsn, emb, connect_fn=lambda _u: dim_conn, init_schema=True, vector_dim=1024)
+    try:
+        assert dim_store.vector_dim == 1024
+        assert any("embedding vector(1024)" in sql for sql, _ in dim_conn.queries)
+    finally:
+        dim_store.close()
 
 
 def test_missing_psycopg_raises_clear_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:

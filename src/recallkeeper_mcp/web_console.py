@@ -16,14 +16,14 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from recallkeeper_mcp.client_policy import ClientPolicy, get_policy, owner_level, pin_policy
-from recallkeeper_mcp.compliance import list_audit_events, verify_audit_chain
+from recallkeeper_mcp.compliance import list_audit_events, record_audit_event, verify_audit_chain
 from recallkeeper_mcp.config import env
 from recallkeeper_mcp.policy_enforcement import (
     effective_tools,
     resolve_as_bot,
     strip_owner_words_if_needed,
 )
-from recallkeeper_mcp.site_profile import PROFILE
+from recallkeeper_mcp.site_profile import current_profile
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
@@ -72,6 +72,7 @@ class _ConsoleSession:
     policy: ClientPolicy
     csrf_token: str
     expires_at: float
+    is_ephemeral: bool = False
 
 
 class _ConsoleSessions:
@@ -88,6 +89,7 @@ class _ConsoleSessions:
             policy=policy,
             csrf_token=secrets.token_urlsafe(32),
             expires_at=now + self._ttl,
+            is_ephemeral=policy.client_id.startswith("oidc:"),
         )
         with self._lock:
             self._purge_locked(now)
@@ -172,8 +174,9 @@ def _https_cookie(settings: Settings) -> bool:
 
 def _console_viewer(policy: ClientPolicy) -> str | None:
     if policy.client_id == "fleet":
-        if PROFILE.owner_id in policy.allowed_bots:
-            return PROFILE.owner_id
+        owner_id = current_profile().owner_id
+        if owner_id in policy.allowed_bots:
+            return owner_id
         return sorted(policy.allowed_bots)[0] if policy.allowed_bots else None
     return resolve_as_bot(policy, None)
 
@@ -182,8 +185,9 @@ def _console_actor(policy: ClientPolicy) -> str:
     viewer = _console_viewer(policy)
     if viewer is not None:
         return viewer
-    if PROFILE.owner_id in policy.allowed_bots:
-        return PROFILE.owner_id
+    owner_id = current_profile().owner_id
+    if owner_id in policy.allowed_bots:
+        return owner_id
     return sorted(policy.allowed_bots)[0]
 
 
@@ -231,7 +235,17 @@ def register_console_routes(
     secure_cookie = _https_cookie(settings)
 
     def _current_session(request: Request) -> _ConsoleSession | None:
-        return sessions.get(request.cookies.get(SESSION_COOKIE))
+        sid = request.cookies.get(SESSION_COOKIE)
+        sess = sessions.get(sid)
+        if sess is None:
+            return None
+        if not sess.is_ephemeral:
+            try:
+                sess.policy = get_policy(sess.policy.client_id)
+            except RuntimeError:
+                sessions.delete(sid)
+                return None
+        return sess
 
     def _login_form(message: str = "", status_code: int = 200) -> HTMLResponse:
         banner = f'<div class="card err">{_esc(message)}</div>' if message else ""
@@ -468,6 +482,17 @@ def register_console_routes(
                     provenance=provenance,
                     client_id=policy.client_id,
                 )
+                await db_write(
+                    record_audit_event,
+                    store,
+                    action="answer_card",
+                    tool="console",
+                    client_id=policy.client_id,
+                    principal=policy.principal,
+                    actor_bot=actor,
+                    target_ids=[card_id],
+                    detail=f"choice={choice}",
+                )
             banner = str(out.get("summary", "Card answered."))
         except ValueError as exc:
             banner = str(exc)
@@ -565,6 +590,17 @@ def register_console_routes(
         try:
             with pin_policy(policy):
                 out = await db_write(store.undo, rid, client_id=policy.client_id, viewer=viewer)
+                await db_write(
+                    record_audit_event,
+                    store,
+                    action="undo",
+                    tool="console",
+                    client_id=policy.client_id,
+                    principal=policy.principal,
+                    actor_bot=viewer,
+                    target_ids=[rid],
+                    detail="receipt undone",
+                )
             banner = str(out.get("summary", "Change undone."))
         except ValueError as exc:
             banner = str(exc)

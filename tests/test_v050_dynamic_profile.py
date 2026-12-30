@@ -253,3 +253,31 @@ name = "Beta"
         stop.set()
         thread.join(timeout=5)
     assert not errors
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "secret: " + "pass" + "word: " + "MySecret" + "Value123!",
+        "token: " + "pin: 4829",
+        "api_key=" + "pw=" + "Xy9!abc",
+        "note: " + "secret is " + "pass" + "word: " + "AlphaBeta99!",
+        "client_secret: " + "passcode is 77412",
+    ],
+)
+def test_secrets_guard_catches_overlapping_keywords(text: str) -> None:
+    assert find_secret(text) == "password, PIN or token"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "my secret: password is in the password manager",
+        "secret: password: none",
+        "token: pin: rotated monthly",
+        "api_key: password: see vault entry",
+        "the pin is stored in the safe",
+    ],
+)
+def test_secrets_guard_overlapping_keywords_no_false_positives(text: str) -> None:
+    assert find_secret(text) is None

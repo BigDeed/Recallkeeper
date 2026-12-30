@@ -5,6 +5,42 @@ sees differently.
 
 ## Unreleased
 
+## 0.5.0
+
+### Enterprise governance, team tenancy, identity, connectors, observability, and cloud packaging
+
+**What and why.**
+Added opt-in enterprise capabilities across four waves on `feat/v0.5.0-enterprise` while
+keeping single-user `stdio` setups, default SQLite storage, the 6-tool `core` MCP
+contract (`8995` bytes), and `server_instructions` (`450` words) unchanged.
+
+- **Wave 1 (`5052071`): dynamic profile, pluggable embeddings, observability, and packaging.**
+  - **Dynamic profile, custom search, and DLP (`site_profile.py`, `bots.py`, `store_fts.py`, `secrets_guard.py`):** Added thread-safe `current_profile()` / `reload_profile()` (keeping the last valid profile on error) with in-place `bots.refresh_registry()`, `[search].keep_words` merged dynamically into FTS keyword retention, and `[[dlp.patterns]]` (rejecting invalid regexes and empty-string matches).
+  - **Pluggable embeddings (`embeddings.py`):** Added `RECALLKEEPER_EMBEDDING_PROVIDER` (`fastembed`, OpenAI-compatible `http`, `disabled`), model/timeout overrides, HTTPS enforcement (loopback allowed unless `RECALLKEEPER_EMBEDDING_ALLOW_HTTP=1`), key-file support without leaking tokens, finite `float32` validation, and `_embed_lock` thread safety.
+  - **Observability and `SIGHUP` reload (`metrics.py`, `server.py`, `config.py`):** Added dependency-free Prometheus `0.0.4` `MetricsRegistry`, unauthenticated `/livez` and `/readyz` probes (no paths, counts, or tracebacks), auth-gated `/metrics` (or `RECALLKEEPER_METRICS_PUBLIC=1`), and `SIGHUP` profile reload hook.
+  - **Packaging and release automation (`Dockerfile`, `.dockerignore`, `docker-compose.yml`, `deploy/helm/recallkeeper/`, `.github/workflows/release.yml`, `scripts/install-windows-tasks.ps1`):** Added hardened multi-stage air-gapped image (UID `10001`, pre-baked `BAAI/bge-small-en-v1.5`, `HF_HUB_OFFLINE=1`), read-only Compose config, Helm v2 chart with non-root `copy-token` initContainer, tag-triggered release workflow with opt-in PyPI Trusted Publishing (`PYPI_PUBLISH_ENABLED`), and Windows Task Scheduler installer with `-RenderOnly`.
+
+- **Wave 2 (`11cfe27`): team tenancy, classifications, audit log, legal hold, retention, and `purge-subject`.**
+  - **Schema migration v11 (`migrations.py`, `store.py`, `jsonl_io.py`):** Added `principal`, `legal_hold`, and `legal_hold_reason` columns on `memories`, indexes, and `access_audit_log`; `_m11_down` retires active `team` and enterprise-sensitivity rows before dropping v11 objects so `11 -> 10` restores exact v10 DDL. Enforced `legal_hold` across `forget()`, `hard_purge()`, `expire_due()`, and `count_expired_due()`.
+  - **Enterprise sensitivity and `team` scopes (`sensitivity.py`, `site_profile.py`, `scopes.py`, `visibility.py`, `ask.py`, `store_bubbles.py`):** Expanded sensitivity tiers to `normal`, `internal`, `confidential`, `restricted`, `medical`, and `id`; added `[classification]`, `[principals]`, and `[teams]` profile sections plus `teams_for_project()`; added `team` scope and `team:<slug>` shorthand so project reads inherit visible owning-team rules.
+  - **Compliance engine (`compliance.py`, `upkeep.py`, `cards.py`):** Added SHA-256 hash-chained `access_audit_log` (with optional mode `0600` `RECALLKEEPER_AUDIT_JSONL_PATH` sink), `verify_audit_chain()`, `set_legal_hold()`, opt-in note/event retention policies (`RECALLKEEPER_RETENTION_NOTE_DAYS` / `RECALLKEEPER_RETENTION_EVENT_DAYS`), anonymized `purge_subject()`, and legal-hold checks in `cards.py`.
+  - **Policy tenancy, audit wiring, and CLI (`client_policy.py`, `policy_enforcement.py`, `token_admin.py`, `server.py`, `cli.py`):** Added `principal`, `teams`, and `role` (`admin`/`approver`/`member`/`service`) to client policies and `token-issue`; wired mutation/denial/secret-block audit events (reads opt-in via `RECALLKEEPER_AUDIT_READS=1`); made `SIGHUP` reload async-signal-safe via a deferred flag; added `audit-log`, `legal-hold`, and dry-run-default `purge-subject` CLI subcommands.
+
+- **Wave 3 (`a1200d7`): OIDC SSO and workload JWT auth, `sync-repo`, web console, webhooks, and Postgres backend.**
+  - **OIDC SSO and CI JWT auth (`oidc_auth.py`, `auth.py`, `oauth_flow.py`, `config.py`):** Added `OidcVerifier` (`RS256`/`ES256`/`EdDSA` only, key-type checks, cached HTTPS JWKS with unknown-`kid` refresh cooldown, strict `iss`/`aud`/`exp`/`nbf` validation, fail-closed claim-to-policy mapping, zero per-JWT disk writes) and optional PKCE `S256` `/oauth/oidc/login` + `/oauth/oidc/callback` routes.
+  - **Repository ADR and rulebook connector (`repo_sync.py`, `cli.py`):** Added `recallkeeper sync-repo` for `docs/adr/*.md`, `docs/decisions/*.md`, `adr/*.md`, `CLAUDE.md`, `AGENTS.md`, and `.cursor/rules/*.mdc` with symlink/escape rejection, 256 KiB cap, `O_NOFOLLOW`, per-piece/per-line secret screening (preventing heading-keyword masking), idempotent `repo:` keys, ADR lifecycle handling, scope flags, `dry_run`, and `--check-conflicts` exit code `1`.
+  - **Governance console and webhooks (`web_console.py`, `webhooks.py`, `scheduler.py`, `server.py`):** Added opt-in `/console` UI (`RECALLKEEPER_CONSOLE=1`) with Bearer sign-in, strict CSP/security headers, constant-time CSRF double-submit tokens, XSS escaping, and policy-scoped cards/receipts/audit pages; added HTTPS-only, no-redirect, counts-only Slack/Teams/generic webhooks (`RECALLKEEPER_WEBHOOK_URL`) wired into scheduled audits.
+  - **Optional Postgres + `pgvector` backend (`storage_backend.py`, `postgres_backend.py`):** Added `StorageBackend` protocol and `open_storage_backend()` routing `postgresql://`/`postgres://` to `PostgresMemoryStore` (optional dynamic `psycopg` import, 100% `%s` parameterization, DSN redaction, hybrid cosine + `tsvector` RRF, `team` visibility, `legal_hold`, and compatible audit hash chain).
+
+- **Wave 4: polish, docs, and version `0.5.0` bump.**
+  - Handled partial writes in `compliance.py::_append_jsonl_sink()`, switched `web_console.py` to dynamic `current_profile()` with per-request session re-validation and console audit logging, rejected whitespace in `webhooks.py::validate_webhook_url()`, fixed overlapping keyword masking in `secrets_guard.py`, added configurable `vector_dim` and tighter query-param DSN scrubbing in `postgres_backend.py`, added `docs/enterprise.md`, updated `README.md` and `CHANGELOG.md`, and bumped package version to `0.5.0`.
+
+**Files.** New modules (`metrics.py`, `compliance.py`, `oidc_auth.py`, `repo_sync.py`, `web_console.py`, `webhooks.py`, `storage_backend.py`, `postgres_backend.py`), updated core/CLI/auth/storage modules, container/Helm/release/Windows packaging files, `docs/enterprise.md`, `README.md`, `CHANGELOG.md`, `pyproject.toml`, `uv.lock`, and `tests/test_v050_*.py`.
+
+**Tests and risks.** Added 13 dedicated `tests/test_v050_*.py` suites covering every capability (verified with `ruff`, 3-OS `mypy`, and full `pytest`). Migration v11 applies additively on SQLite; rolling back `11 -> 10` retires active `team` and enterprise-sensitivity rows (backup written first). Optional Postgres and PyPI publish paths require zero new mandatory dependencies.
+
+**Bot-visible behavior.** Default 6-tool `core` MCP schemas and `server_instructions` are unchanged. New optional features remain off until configured by the operator.
+
 ## 0.4.2
 
 ### Comprehensive `v0.4.1` security, concurrency, data-integrity, and cross-platform bug audit (72 fixes)

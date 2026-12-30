@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 0.4.2.
+Version 0.5.0.
 
 ## Quick start (any OS, about a minute)
 
@@ -85,7 +85,7 @@ If you have [uv](https://docs.astral.sh/uv/) and only need a desktop `stdio` cli
 run Recallkeeper straight from the tagged release without cloning the repository:
 
 ```bash
-uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.2" recallkeeper init --client claude --owner-name "Your Name"
+uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.5.0" recallkeeper init --client claude --owner-name "Your Name"
 ```
 
 ```json
@@ -95,7 +95,7 @@ uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.4.2" recallkeeper ini
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/bigdeed/recallkeeper@v0.4.2",
+        "git+https://github.com/bigdeed/recallkeeper@v0.5.0",
         "recallkeeper-mcp"
       ]
     }
@@ -921,6 +921,28 @@ The four `RECALLKEEPER_RECALL_*` values tune the semantic relevance floor of `re
 Every service unit has `OnFailure=recallkeeper-notify@%n` (the notifier itself has none, so a failing notifier cannot loop). A failure writes to the journal and to `alerts.log` in the data dir, at most once per unit per 12 hours, and optionally runs `RECALLKEEPER_ALERT_CMD` with the message and the last 20 journal lines. The `recallkeeper-healthcheck` timer runs hourly and checks `/health` (`ok` and embeddings), the age of the local and off-device backups, free disk space and optionally the review backlog; it exits 1 and therefore alerts when one of them is wrong.
 
 `scripts/install.sh --strict` (`RECALLKEEPER_SANDBOX_STRICT=1`) renders the second sandbox tier, which `systemd-analyze security` scores at 3.6 instead of 7.1 for the first tier (down from 9.7 with no sandbox). The units run with a read-only filesystem, an empty tmpfs over the home directories and only the data dir writable, a private user namespace, `NoNewPrivileges`, `PrivateTmp` and `PrivateDevices`, a restricted set of address families and namespaces, and the docker sockets, `/run/screen`, the system D-Bus, CUPS administration, `/dev/input` and `/var/log` hidden. The strict tier adds a `@system-service` syscall filter plus protection of kernel tunables, modules, logs, control groups, clock, hostname and `/proc`. What it blocks: a shell in the sandbox cannot read `~/.ssh`, the live data dir, the tailscaled socket, screen sockets, `docker.sock`, the system or user D-Bus, run `sudo` or `systemd-run --user`, write to `/etc`, the repo, `/var/log` or `/dev/input`, open a packet socket or create a new user namespace. Test a sandbox change in a transient `systemd-run --user` unit against a scratch data dir and port before it goes live.
+
+## Enterprise and teams
+
+Recallkeeper v0.5.0 adds opt-in features for shared team and enterprise deployments while
+keeping single-user `stdio` and default SQLite installs unchanged:
+
+- Dynamic `profile.toml` hot-reload (`SIGHUP`), custom `[search].keep_words`, `[[dlp.patterns]]`,
+  `[classification]` keywords, `[principals]`, and `[teams]`.
+- Pluggable embedding providers (`fastembed`, OpenAI-compatible `http`, or `disabled`).
+- Kubernetes-ready `/livez`, `/readyz`, and `/metrics` endpoints.
+- Air-gapped `Dockerfile`, hardened `docker-compose.yml`, Helm chart under
+  `deploy/helm/recallkeeper/`, opt-in PyPI release workflow, and
+  `scripts/install-windows-tasks.ps1`.
+- Multi-principal `team` scopes, enterprise sensitivity tiers (`internal`, `confidential`,
+  `restricted`), hash-chained `access_audit_log` (`recallkeeper audit-log`), `legal-hold`,
+  retention policies, and `purge-subject`.
+- OIDC SSO and CI workload JWT authentication, built-in `/console` governance UI
+  (`RECALLKEEPER_CONSOLE=1`), Slack/Teams review-card webhooks, `recallkeeper sync-repo`,
+  and an optional Postgres + `pgvector` backend (`RECALLKEEPER_DATABASE_URL`).
+
+See [docs/enterprise.md](docs/enterprise.md) for configuration details, migration v11
+rollback notes, and CLI examples.
 
 ## Dependencies (pinned via `uv.lock`)
 

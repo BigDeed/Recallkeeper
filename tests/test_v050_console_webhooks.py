@@ -83,6 +83,9 @@ def test_webhook_url_validation_and_formats() -> None:
         "https://hooks.slack.com/services/a#frag",
         "https://hooks.slack.com:99999/services/a",
         "https://hooks.slack.com/services/a\nX-Inject: 1",
+        "https://hooks.slack.com/services/a b",
+        " https://hooks.slack.com/services/a",
+        "https://hooks.slack.com/services/a\t",
     ):
         with pytest.raises(ValueError):
             validate_webhook_url(bad)
@@ -333,5 +336,90 @@ def test_console_auth_csrf_xss_scoping_cards_receipts_and_audit(tmp_path: Path) 
 
             aud = c_res.get("/console/audit")
             assert aud.status_code == 200 and "Compliance Audit Log" in aud.text
+            assert 'answer_card' in aud.text and 'console' in aud.text and 'undo' in aud.text
+            from recallkeeper_mcp.compliance import list_audit_events
+
+            console_events = [e for e in list_audit_events(s) if e["tool"] == "console"]
+            assert {e["action"] for e in console_events} == {"answer_card", "undo"}
+    finally:
+        s.close()
+
+
+def test_console_dynamic_profile_and_session_revalidation(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from mcp.server.auth.provider import AccessToken
+
+    from recallkeeper_mcp.client_policy import FLEET_DEFAULT, ClientPolicy, install_policies
+    from recallkeeper_mcp.web_console import _console_actor, _console_viewer
+
+    # Dynamic current_profile() lookup (not frozen module-level PROFILE).
+    fleet_pol = ClientPolicy(
+        client_id="fleet",
+        allowed_bots=frozenset({"robin", "newowner"}),
+        owner_words=True,
+        sensitivity_read=frozenset(),
+        write=True,
+        tools_denied=frozenset(),
+    )
+    with patch(
+        "recallkeeper_mcp.web_console.current_profile",
+        return_value=SimpleNamespace(owner_id="newowner"),
+    ):
+        assert _console_viewer(fleet_pol) == "newowner"
+        assert _console_actor(fleet_pol) == "newowner"
+
+    settings = _make_settings(tmp_path, console_enabled=True)
+    issued = issue_token(
+        "abacus",
+        tokens_dir=settings.tokens_dir or (settings.data_dir / "tokens"),
+        bots=["abacus"],
+        toolsets=["all"],
+    )
+    abacus_token = Path(issued["token_file"]).read_text(encoding="utf-8").strip()
+    s = MemoryStore(settings.db_path, EmbeddingService(model_name="unused", enabled=False), allow_create=True)
+    try:
+        base_verifier = FileTokenVerifier(settings.token_file, settings.tokens_dir)
+        oidc_pol = ClientPolicy(
+            client_id="oidc:testsubj00000001",
+            allowed_bots=frozenset({"abacus"}),
+            owner_words=False,
+            sensitivity_read=frozenset(),
+            write=True,
+            tools_denied=frozenset(),
+        )
+
+        class _HybridVerifier:
+            healthy = True
+            policies = base_verifier.policies
+
+            async def verify_token(self, token: str):
+                if token == "oidc-ephemeral-tok":
+                    install_policies({**base_verifier.policies, oidc_pol.client_id: oidc_pol})
+                    return AccessToken(
+                        token=token,
+                        client_id=oidc_pol.client_id,
+                        scopes=[],
+                        expires_at=None,
+                    )
+                return await base_verifier.verify_token(token)
+
+        install_policies(base_verifier.policies)
+        mcp = create_mcp_server(settings, s, verifier=_HybridVerifier())
+        app = build_http_app(mcp, settings, s)
+
+        with TestClient(app) as client:
+            # Static token session is invalidated as soon as its policy is revoked.
+            assert client.post("/console/login", data={"token": abacus_token}, follow_redirects=False).status_code == 303
+            assert client.get("/console").status_code == 200
+            install_policies({"fleet": FLEET_DEFAULT})
+            revoked = client.get("/console", follow_redirects=False)
+            assert revoked.status_code == 303 and revoked.headers["location"] == "/console/login"
+
+            # Ephemeral OIDC session stays valid even after static registry reload.
+            client.cookies.clear()
+            assert client.post("/console/login", data={"token": "oidc-ephemeral-tok"}, follow_redirects=False).status_code == 303
+            install_policies({"fleet": FLEET_DEFAULT})
+            assert client.get("/console").status_code == 200
     finally:
         s.close()

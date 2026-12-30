@@ -45,7 +45,16 @@ log = logging.getLogger(__name__)
 
 _RRF_K = 60
 
-POSTGRES_SCHEMA_SQL = """
+def _validate_vector_dim(vector_dim: int) -> int:
+    if isinstance(vector_dim, bool) or not isinstance(vector_dim, int) or vector_dim <= 0:
+        raise ValueError(f"vector_dim must be a positive integer, got {vector_dim!r}")
+    return vector_dim
+
+
+def postgres_schema_sql(vector_dim: int = 384) -> str:
+    """Build Postgres + pgvector schema DDL for the given embedding dimension."""
+    dim = _validate_vector_dim(vector_dim)
+    return f"""
 CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS memories (
@@ -86,7 +95,7 @@ CREATE TABLE IF NOT EXISTS memories (
             coalesce(content, '') || ' ' || coalesce(subject, '') || ' ' || coalesce(tags::text, '')
         )
     ) STORED,
-    embedding vector(384)
+    embedding vector({dim})
 );
 
 CREATE TABLE IF NOT EXISTS entities (
@@ -142,6 +151,10 @@ CREATE INDEX IF NOT EXISTS idx_access_audit_ts ON access_audit_log (ts);
 """
 
 
+POSTGRES_SCHEMA_SQL = postgres_schema_sql(384)
+_SENSITIVE_DSN_PARAMS = frozenset({"password", "sslpassword", "passfile"})
+
+
 def _redact_dsn(dsn: str) -> str:
     """Format a Postgres DSN without credentials or query parameters for logs/errors/repr."""
     try:
@@ -164,6 +177,10 @@ def _scrub_dsn(message: str, dsn: str) -> str:
         if parts.password:
             out = out.replace(parts.password, "<redacted>")
             out = out.replace(urllib.parse.unquote(parts.password), "<redacted>")
+        for key, val in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
+            if key.lower() in _SENSITIVE_DSN_PARAMS and val:
+                out = out.replace(val, "<redacted>")
+                out = out.replace(urllib.parse.quote(val, safe=""), "<redacted>")
     except ValueError:
         pass
     return out
@@ -257,7 +274,9 @@ class PostgresMemoryStore:
         *,
         connect_fn: Callable[[str], Any] | None = None,
         init_schema: bool = False,
+        vector_dim: int = 384,
     ) -> None:
+        self.vector_dim = _validate_vector_dim(vector_dim)
         validated = _validate_postgres_dsn(dsn)
         self._dsn = validated
         self._safe_dsn = _redact_dsn(validated)
@@ -321,7 +340,7 @@ class PostgresMemoryStore:
     def init_schema(self) -> None:
         with self._lock:
             try:
-                self._execute(POSTGRES_SCHEMA_SQL)
+                self._execute(postgres_schema_sql(self.vector_dim))
                 self._commit()
             except Exception:
                 self._rollback()
