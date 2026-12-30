@@ -608,6 +608,47 @@ def cmd_purge_subject(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_repo(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.repo_sync import sync_repo
+
+    if args.project and args.team:
+        print("recallkeeper: pass either --project or --team, not both.", file=sys.stderr)
+        return 2
+    settings = load_settings()
+    emb = _E(model_name="unused", enabled=False) if args.dry_run else EmbeddingService.create()
+    store = MemoryStore(settings.db_path, emb, recall_floor=settings.recall_floor, migrate=False)
+    try:
+        try:
+            res = sync_repo(
+                store,
+                args.path,
+                project=args.project,
+                team=args.team,
+                approve_decisions=bool(args.approve_decisions),
+                dry_run=bool(args.dry_run),
+                check_conflicts=bool(args.check_conflicts),
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        prefix = "Dry run: " if args.dry_run else ""
+        print(
+            f"{prefix}scanned {res['files_scanned']} file(s) from {res['repo']}: "
+            f"imported {res['imported']}, superseded {res['superseded']}, "
+            f"retired {res['retired']}, skipped {res['skipped']}, "
+            f"secrets_blocked {res['secrets_blocked']}, conflicts {len(res['conflicts'])}"
+        )
+    if args.check_conflicts and res["conflicts"]:
+        return 1
+    return 0
+
+
 # Commands that open the database. Each one is refused before it loads anything when the
 # database file is missing in a used folder (dbguard); MemoryStore checks again when it opens.
 # restore may create the file on purpose and is not listed; migrate checks the guard itself
@@ -615,7 +656,7 @@ def cmd_purge_subject(args: argparse.Namespace) -> int:
 DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
     "ingest-inbox", "export", "purge", "upkeep", "rejected",
-    "audit-log", "legal-hold", "purge-subject",
+    "audit-log", "legal-hold", "purge-subject", "sync-repo",
 }
 
 # Commands that must not be stopped by the schema gate.
@@ -986,6 +1027,27 @@ def main() -> None:
     psub.add_argument("--yes", action="store_true", help="Actually delete matching memories")
     psub.add_argument("--json", action="store_true", help="Print JSON output")
     psub.set_defaults(func=cmd_purge_subject)
+
+    srep = sub.add_parser(
+        "sync-repo",
+        help="Sync ADRs and agent rulebooks from a local repository checkout",
+    )
+    srep.add_argument("path", help="Path to the repository directory")
+    srep.add_argument("--project", default=None, help="Target project scope slug")
+    srep.add_argument("--team", default=None, help="Target team scope slug")
+    srep.add_argument(
+        "--approve-decisions",
+        action="store_true",
+        help="Store accepted ADRs and rules with owner_words provenance",
+    )
+    srep.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
+    srep.add_argument(
+        "--check-conflicts",
+        action="store_true",
+        help="Check target scope for contradictions and exit 1 if any are found",
+    )
+    srep.add_argument("--json", action="store_true", help="Print JSON output")
+    srep.set_defaults(func=cmd_sync_repo)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")

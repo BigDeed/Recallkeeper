@@ -1,0 +1,420 @@
+"""Enterprise OIDC SSO and CI workload JWT authentication (optional, fail-closed)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+
+import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+from mcp.server.auth.provider import AccessToken
+
+from recallkeeper_mcp.client_policy import ClientPolicy, _parse_policy_body
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_ALGS: tuple[str, ...] = ("RS256", "ES256", "EdDSA")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_JWT_BYTES = 16384
+_MAX_JWKS_BYTES = 262_144
+_JWKS_TIMEOUT_S = 5.0
+_JWKS_REFRESH_COOLDOWN_S = 10.0
+
+
+def looks_like_jwt(token: str) -> bool:
+    """Quick structural check for a compact 3-part JWS before attempting JWT parsing."""
+    if not token or len(token) > _MAX_JWT_BYTES:
+        return False
+    parts = token.split(".")
+    return len(parts) == 3 and all(bool(p) for p in parts)
+
+
+def _validate_endpoint_url(url: str, *, what: str) -> str:
+    raw = (url or "").strip()
+    if not raw or any(ord(c) <= 0x1F or ord(c) == 0x7F or c in " \\" for c in raw):
+        raise ValueError(f"{what} must be a valid https URL")
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower()
+    if not host or parts.username or parts.password or parts.fragment:
+        raise ValueError(f"{what} must not include userinfo or fragment")
+    if parts.scheme != "https" and not (parts.scheme == "http" and host in _LOOPBACK_HOSTS):
+        raise ValueError(f"{what} must use https (http allowed only for loopback)")
+    return raw
+
+
+def _key_matches_alg(public_key: Any, jwk: dict[str, Any], alg: str) -> bool:
+    if jwk.get("use") not in (None, "sig"):
+        return False
+    kty = jwk.get("kty")
+    if alg == "RS256":
+        return kty == "RSA" and isinstance(public_key, rsa.RSAPublicKey)
+    if alg == "ES256":
+        return (
+            kty == "EC"
+            and jwk.get("crv") == "P-256"
+            and isinstance(public_key, ec.EllipticCurvePublicKey)
+            and isinstance(public_key.curve, ec.SECP256R1)
+        )
+    if alg == "EdDSA":
+        return (
+            kty == "OKP"
+            and jwk.get("crv") in ("Ed25519", "Ed448")
+            and isinstance(public_key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey))
+        )
+    return False
+
+
+def _jwk_to_public_key(jwk: dict[str, Any], alg: str) -> Any | None:
+    if not isinstance(jwk, dict):
+        return None
+    jwk_alg = jwk.get("alg")
+    if jwk_alg is not None and jwk_alg != alg:
+        return None
+    try:
+        if alg == "RS256":
+            key = jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk))
+        elif alg == "ES256":
+            key = jwt.algorithms.ECAlgorithm.from_jwk(json.dumps(jwk))
+        elif alg == "EdDSA":
+            key = jwt.algorithms.OKPAlgorithm.from_jwk(json.dumps(jwk))
+        else:
+            return None
+    except Exception:
+        return None
+    return key if _key_matches_alg(key, jwk, alg) else None
+
+
+def _sanitize_principal(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 128:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return None
+    return cleaned
+
+
+def _claim_matches(claims: dict[str, Any], key: str, expected: Any) -> bool:
+    if key not in claims:
+        return False
+    actual = claims[key]
+    wanted = [expected] if isinstance(expected, str) else expected
+    if not isinstance(wanted, list) or not all(isinstance(v, str) for v in wanted) or not wanted:
+        return False
+    if isinstance(actual, str):
+        return actual in wanted
+    if isinstance(actual, list):
+        return any(isinstance(item, str) and item in wanted for item in actual)
+    return False
+
+
+def _fetch_jwks_http(url: str) -> dict[str, Any]:
+    checked = _validate_endpoint_url(url, what="oidc_jwks_url")
+    with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
+        with client.stream("GET", checked) as resp:
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > _MAX_JWKS_BYTES:
+                    raise ValueError("JWKS response exceeds size limit")
+                chunks.append(chunk)
+    data = json.loads(b"".join(chunks))
+    if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+        raise ValueError("JWKS document must contain a keys array")
+    return data
+
+
+class OidcVerifier:
+    """Verify OIDC / CI workload JWTs and map claims strictly to ClientPolicy."""
+
+    def __init__(
+        self,
+        *,
+        issuer: str,
+        audience: str,
+        jwks_url: str | None = None,
+        jwks_file: Path | None = None,
+        claim_map: dict[str, Any] | None = None,
+        claim_map_file: Path | None = None,
+        jwks_ttl: float = 300.0,
+        leeway: int = 30,
+        jwks_fetcher: Callable[[str], dict[str, Any]] | None = None,
+    ) -> None:
+        if not issuer or not issuer.strip():
+            raise ValueError("OIDC issuer is required")
+        if not audience or not audience.strip():
+            raise ValueError("OIDC audience is required")
+        if not jwks_url and not jwks_file:
+            raise ValueError("OIDC requires either jwks_url or jwks_file")
+        self.issuer = issuer.strip().rstrip("/")
+        self.audience = audience.strip()
+        self.jwks_url = _validate_endpoint_url(jwks_url, what="oidc_jwks_url") if jwks_url else None
+        self.jwks_file = jwks_file
+        self.jwks_ttl = max(1.0, float(jwks_ttl))
+        self.leeway = max(0, int(leeway))
+        self._jwks_fetcher = jwks_fetcher or _fetch_jwks_http
+        self._claim_map = self._load_claim_map(claim_map, claim_map_file)
+        self._lock = threading.Lock()
+        self._jwks_keys: list[dict[str, Any]] = []
+        self._jwks_expires_at = 0.0
+        self._last_force_refresh = 0.0
+
+    @staticmethod
+    def _load_claim_map(
+        claim_map: dict[str, Any] | None, claim_map_file: Path | None
+    ) -> dict[str, Any]:
+        if claim_map is not None:
+            data = claim_map
+        elif claim_map_file is not None:
+            raw = json.loads(claim_map_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("OIDC claim map file must be a JSON object")
+            data = raw
+        else:
+            return {"rules": []}
+        rules = data.get("rules", [])
+        if not isinstance(rules, list):
+            raise ValueError("OIDC claim map 'rules' must be a list")
+        return data
+
+    def _get_jwks(self, *, force: bool = False) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._jwks_keys and now < self._jwks_expires_at:
+                return list(self._jwks_keys)
+            if force and (now - self._last_force_refresh) < _JWKS_REFRESH_COOLDOWN_S and self._jwks_keys:
+                return list(self._jwks_keys)
+            if force:
+                self._last_force_refresh = now
+        loaded = self._load_jwks_raw()
+        keys = [k for k in loaded.get("keys", []) if isinstance(k, dict)]
+        with self._lock:
+            self._jwks_keys = keys
+            self._jwks_expires_at = time.monotonic() + self.jwks_ttl
+        return list(keys)
+
+    def _load_jwks_raw(self) -> dict[str, Any]:
+        if self.jwks_file is not None:
+            if self.jwks_file.is_symlink() or not self.jwks_file.is_file():
+                raise ValueError("OIDC JWKS file is unavailable")
+            data = json.loads(self.jwks_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+                raise ValueError("OIDC JWKS file must contain a keys array")
+            return data
+        assert self.jwks_url is not None
+        return self._jwks_fetcher(self.jwks_url)
+
+    def _candidate_keys(self, kid: str | None, alg: str) -> list[Any]:
+        keys = self._get_jwks(force=False)
+        matched = [k for k in keys if kid is None or k.get("kid") == kid]
+        if kid is not None and not matched:
+            keys = self._get_jwks(force=True)
+            matched = [k for k in keys if k.get("kid") == kid]
+        out: list[Any] = []
+        for jwk in matched:
+            pub = _jwk_to_public_key(jwk, alg)
+            if pub is not None:
+                out.append(pub)
+        return out
+
+    def map_claims_to_policy(self, claims: dict[str, Any], client_id: str) -> ClientPolicy | None:
+        """Map verified JWT claims to a ClientPolicy; returns None (fail closed) if unmapped."""
+        rules = self._claim_map.get("rules", [])
+        principal_claim = str(self._claim_map.get("principal_claim") or "email")
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            match = rule.get("match")
+            pol_raw = rule.get("policy")
+            if not isinstance(match, dict) or not match or not isinstance(pol_raw, dict):
+                continue
+            if not all(_claim_matches(claims, str(k), v) for k, v in match.items()):
+                continue
+            pol_data = dict(pol_raw)
+            if "principal" not in pol_data:
+                princ = _sanitize_principal(claims.get(principal_claim)) or _sanitize_principal(claims.get("sub"))
+                if princ is not None:
+                    pol_data["principal"] = princ
+            try:
+                return _parse_policy_body(client_id, pol_data)
+            except ValueError:
+                logger.warning("OIDC claim-map rule matched but produced an invalid policy")
+                return None
+        return None
+
+    def verify_jwt_with_claims(
+        self, raw_jwt: str
+    ) -> tuple[AccessToken, ClientPolicy, dict[str, Any]] | None:
+        """Verify JWT signature/claims and return (AccessToken, ClientPolicy, claims) or None."""
+        if not looks_like_jwt(raw_jwt):
+            return None
+        try:
+            header = jwt.get_unverified_header(raw_jwt)
+        except jwt.PyJWTError:
+            return None
+        alg = header.get("alg")
+        if not isinstance(alg, str) or alg not in ALLOWED_ALGS:
+            return None
+        kid = header.get("kid")
+        if kid is not None and not isinstance(kid, str):
+            return None
+        try:
+            candidates = self._candidate_keys(kid, alg)
+        except Exception:
+            logger.warning("OIDC JWKS load failed")
+            return None
+        claims: dict[str, Any] | None = None
+        for pub in candidates:
+            try:
+                claims = jwt.decode(
+                    raw_jwt,
+                    pub,
+                    algorithms=[alg],
+                    issuer=self.issuer,
+                    audience=self.audience,
+                    leeway=self.leeway,
+                    options={"require": ["iss", "aud", "exp", "sub"]},
+                )
+                break
+            except jwt.PyJWTError:
+                continue
+        if claims is None:
+            return None
+        sub = _sanitize_principal(claims.get("sub"))
+        exp = claims.get("exp")
+        if sub is None or not isinstance(exp, (int, float)) or isinstance(exp, bool):
+            return None
+        digest = hashlib.sha256(f"{self.issuer}|{sub}".encode("utf-8")).hexdigest()[:16]
+        client_id = f"oidc:{digest}"
+        policy = self.map_claims_to_policy(claims, client_id)
+        if policy is None:
+            return None
+        access = AccessToken(
+            token=raw_jwt,
+            client_id=client_id,
+            scopes=["mcp"],
+            expires_at=int(exp),
+            resource=self.audience,
+        )
+        return access, policy, claims
+
+    def verify_jwt(self, raw_jwt: str) -> tuple[AccessToken, ClientPolicy] | None:
+        """Verify a JWT bearer token and return (AccessToken, ClientPolicy) or None."""
+        found = self.verify_jwt_with_claims(raw_jwt)
+        if found is None:
+            return None
+        return found[0], found[1]
+
+
+def generate_pkce_pair() -> tuple[str, str]:
+    """Return a fresh RFC 7636 S256 (code_verifier, code_challenge) pair."""
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def build_oidc_login_url(
+    *,
+    authorization_endpoint: str,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    nonce: str,
+    code_challenge: str,
+    scope: str = "openid profile email",
+) -> str:
+    """Build an Authorization Code + PKCE S256 redirect URL for an upstream OIDC IdP."""
+    endpoint = _validate_endpoint_url(authorization_endpoint, what="oidc_authorization_endpoint")
+    checked_redirect = _validate_endpoint_url(redirect_uri, what="oidc_redirect_uri")
+    params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": checked_redirect,
+        "scope": scope,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    }
+    sep = "&" if urlsplit(endpoint).query else "?"
+    return f"{endpoint}{sep}{urlencode(params)}"
+
+
+def validate_oidc_callback(*, returned_state: str, expected_state: str, code: str) -> str:
+    """Validate callback state in constant time and return the non-empty authorization code."""
+    if (
+        not returned_state
+        or not expected_state
+        or len(returned_state) != len(expected_state)
+        or not hmac.compare_digest(returned_state, expected_state)
+    ):
+        raise ValueError("OIDC state mismatch")
+    if not code or len(code) > 2048:
+        raise ValueError("OIDC authorization code is missing or invalid")
+    return code
+
+
+def exchange_oidc_code(
+    *,
+    token_endpoint: str,
+    client_id: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+    verifier: OidcVerifier,
+    expected_nonce: str,
+    client_secret: str | None = None,
+    http_post: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+) -> tuple[AccessToken, ClientPolicy]:
+    """Exchange an authorization code with PKCE and verify the returned id_token and nonce."""
+    endpoint = _validate_endpoint_url(token_endpoint, what="oidc_token_endpoint")
+    checked_redirect = _validate_endpoint_url(redirect_uri, what="oidc_redirect_uri")
+    form: dict[str, str] = {
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "code": code,
+        "redirect_uri": checked_redirect,
+        "code_verifier": code_verifier,
+    }
+    if client_secret:
+        form["client_secret"] = client_secret
+    if http_post is not None:
+        payload = http_post(endpoint, form)
+    else:
+        with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
+            resp = client.post(endpoint, data=form)
+            resp.raise_for_status()
+            payload = resp.json()
+    if not isinstance(payload, dict):
+        raise ValueError("OIDC token response must be a JSON object")
+    id_token = payload.get("id_token")
+    if not isinstance(id_token, str) or not id_token:
+        raise ValueError("OIDC token response missing id_token")
+    verified = verifier.verify_jwt_with_claims(id_token)
+    if verified is None:
+        raise ValueError("OIDC id_token verification failed")
+    access, policy, claims = verified
+    nonce = claims.get("nonce")
+    if (
+        not isinstance(nonce, str)
+        or not expected_nonce
+        or len(nonce) != len(expected_nonce)
+        or not hmac.compare_digest(nonce, expected_nonce)
+    ):
+        raise ValueError("OIDC id_token nonce mismatch")
+    return access, policy

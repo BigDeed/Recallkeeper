@@ -95,7 +95,27 @@ class Scheduler:
             return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
 
     def _run_audit(self) -> Any:
-        return self.store.run_audit(trigger="timer")
+        out = self.store.run_audit(trigger="timer")
+        try:
+            from recallkeeper_mcp.config import env
+
+            webhook_url = (env("WEBHOOK_URL") or "").strip()
+            if webhook_url:
+                from recallkeeper_mcp.webhooks import send_review_card_webhook
+
+                pending = int(
+                    self.store.review_cards(limit=1, with_last_run=False)["pending_cards"]
+                )
+                if pending > 0:
+                    console_url = None
+                    if (env("CONSOLE") or "").strip().lower() in ("1", "true", "yes", "on"):
+                        base = (env("PUBLIC_URL") or "").strip().rstrip("/")
+                        if base:
+                            console_url = f"{base}/console/cards"
+                    send_review_card_webhook(webhook_url, pending, console_url=console_url)
+        except Exception as exc:  # noqa: BLE001 - webhook delivery must never fail the audit job
+            log.warning("review webhook delivery skipped (%s)", type(exc).__name__)
+        return out
 
     def _run_backup(self) -> Any:
         """Take an online backup into <data dir>/backups and rotate, in pure Python.

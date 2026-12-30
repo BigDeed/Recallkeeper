@@ -674,6 +674,18 @@ def _register_tools(
         mcp.custom_route("/livez", methods=["GET"])(livez)
         mcp.custom_route("/readyz", methods=["GET"])(readyz)
         mcp.custom_route("/metrics", methods=["GET"])(metrics_endpoint)
+        if getattr(settings, "console_enabled", False):
+            from recallkeeper_mcp.web_console import register_console_routes
+
+            register_console_routes(
+                mcp,
+                settings,
+                store,
+                verifier,
+                registered=registered,
+                db_read=_db_read,
+                db_write=_db_write,
+            )
 
     @tool()
     async def remember(
