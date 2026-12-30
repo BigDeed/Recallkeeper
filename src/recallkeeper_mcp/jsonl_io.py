@@ -23,7 +23,13 @@ from recallkeeper_mcp.dates import parse_created_at, parse_iso_date
 from recallkeeper_mcp.entities import ENTITY_TYPES, resolve_entity
 from recallkeeper_mcp.kinds import MEMORY_KINDS
 from recallkeeper_mcp.provenance import PROVENANCES, normalize_provenance
-from recallkeeper_mcp.scopes import ScopeError, WriteScope, parse_project, parse_session
+from recallkeeper_mcp.scopes import (
+    ScopeError,
+    WriteScope,
+    parse_project,
+    parse_session,
+    parse_team,
+)
 from recallkeeper_mcp.secrets_guard import check_no_secrets
 from recallkeeper_mcp.sensitivity import SENSITIVITIES, classify, rank
 from recallkeeper_mcp.store import MemoryStore, content_hash, utc_now_iso
@@ -32,7 +38,7 @@ EXPORT_VERSION = 2
 
 # Keys of a v2 line that are not memories columns.
 _META_KEYS = {"export_version", "entities", "orphan_entities", "record_type"}
-_INT_COLUMNS = {"note"}
+_INT_COLUMNS = {"note", "legal_hold"}
 _REQUIRED = ("id", "content", "kind", "source_bot", "created_at")
 
 
@@ -136,6 +142,8 @@ def export_lines(store: MemoryStore) -> list[str]:
             rec[col] = row[col]
         rec["tags"] = json.loads(row["tags"]) if row["tags"] else []
         rec["note"] = int(row["note"] or 0)
+        if "legal_hold" in cols:
+            rec["legal_hold"] = int(row["legal_hold"] or 0)
         rec["entities"] = links.get(row["id"], [])
         records.append(rec)
     ordered = _order_for_supersede(records)
@@ -209,6 +217,8 @@ def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
         raise ImportFormatError(line, f"invalid provenance {rec['provenance']!r}")
     if "note" in rec and rec["note"] not in (0, 1, True, False):
         raise ImportFormatError(line, "note must be 0 or 1")
+    if "legal_hold" in rec and rec["legal_hold"] not in (0, 1, True, False):
+        raise ImportFormatError(line, "legal_hold must be 0 or 1")
     if rec.get("event_date"):
         try:
             parse_iso_date(rec["event_date"])
@@ -228,6 +238,8 @@ def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
             parse_project(ws.key)
         elif ws.scope == "session":
             parse_session(ws.key)
+        elif ws.scope == "team":
+            parse_team(ws.key)
         if expires_at:
             parse_created_at(expires_at)
     except (ScopeError, ValueError) as exc:
@@ -385,6 +397,9 @@ def _insert_v2(
     values: dict[str, Any] = {k: v for k, v in rec.items() if k not in _META_KEYS}
     values["tags"] = json.dumps(rec.get("tags", []))
     values["note"] = int(rec.get("note") or 0)
+    values["legal_hold"] = int(rec.get("legal_hold") or 0)
+    values.setdefault("principal", None)
+    values.setdefault("legal_hold_reason", None)
     values["content_hash"] = rec.get("content_hash") or content_hash(rec["content"])
     values["superseded_by"] = superseded_by
     # Never trust a lower class than the text earns.

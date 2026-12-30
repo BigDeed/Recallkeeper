@@ -368,7 +368,7 @@ def test_backup_to_waits_for_other_thread_write(store, tmp_path: Path) -> None:
 
 
 def _v5_template(path: Path, rows: int) -> None:
-    from recallkeeper_mcp.migrations import rollback_migration
+    from recallkeeper_mcp.migrations import applied_versions, rollback_migration
 
     s = MemoryStore(path, _emb())
     with s._write_transaction():
@@ -377,11 +377,10 @@ def _v5_template(path: Path, rows: int) -> None:
             "VALUES (?, ?, 'fact', 'claude-code', '[]', ?, '2026-01-01T00:00:00+00:00')",
             [(f"id{i}", f"Row {i}: dentist visit about bill {i}", f"h{i}") for i in range(rows)],
         )
-    rollback_migration(s._conn, 10)
-    rollback_migration(s._conn, 9)
-    rollback_migration(s._conn, 8)
-    rollback_migration(s._conn, 7)
-    rollback_migration(s._conn, 6)
+    for v in sorted(applied_versions(s._conn), reverse=True):
+        if v <= 5:
+            break
+        rollback_migration(s._conn, v)
     s.close()
 
 
@@ -412,9 +411,12 @@ def test_concurrent_migration_makes_one_clean_backup_per_version(tmp_path: Path)
         for p in procs:
             p.join(60)
         assert results == ["ok", "ok"], results
+        from recallkeeper_mcp.migrations import MIGRATIONS
+
         backups = sorted((d / "backups").glob("pre-migration-*.db"))
         labels = sorted(int(b.stem.rsplit("-v", 1)[1]) for b in backups)
-        assert labels == [6, 7, 8, 9, 10], [b.name for b in backups]
+        expected = list(range(6, max(m[0] for m in MIGRATIONS) + 1))
+        assert labels == expected, [b.name for b in backups]
         for b in backups:
             label = int(b.stem.rsplit("-v", 1)[1])
             con = sqlite3.connect(b.resolve().as_uri() + "?mode=ro", uri=True)

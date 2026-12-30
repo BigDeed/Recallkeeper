@@ -17,7 +17,13 @@ from recallkeeper_mcp.config import Settings, load_settings
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.metrics import MetricsRegistry, escape_label_value
 from recallkeeper_mcp.policy_enforcement import policy_test_override
-from recallkeeper_mcp.server import build_http_app, create_mcp_server, install_sighup_reload
+from recallkeeper_mcp.server import (
+    build_http_app,
+    consume_pending_profile_reload,
+    create_mcp_server,
+    install_sighup_reload,
+    request_profile_reload,
+)
 from recallkeeper_mcp.store import MemoryStore
 from recallkeeper_mcp.token_admin import issue_token
 
@@ -197,14 +203,14 @@ def test_sighup_reloads_tokens_and_profile(tmp_path: Path) -> None:
         handler(signal.SIGHUP, None)
 
     assert verifier._force is True
-    reload_mock.assert_called_once_with(force=True)
+    reload_mock.assert_not_called()
+    with patch.object(site_profile, "reload_profile", reload_mock, create=True):
+        assert consume_pending_profile_reload() is True
+        reload_mock.assert_called_once_with(force=True)
+        assert consume_pending_profile_reload() is False
+        reload_mock.assert_called_once_with(force=True)
 
-    # A failing profile reload must be caught and never crash the server.
-    with (
-        patch("recallkeeper_mcp.server.signal.signal", side_effect=fake_signal),
-        patch.object(site_profile, "reload_profile", side_effect=ValueError("bad toml"), create=True),
-    ):
-        assert install_sighup_reload(verifier) is True
-        handler = captured["handler"]
-        assert callable(handler)
-        handler(signal.SIGHUP, None)
+    # A failing deferred profile reload must be caught and never crash the server.
+    request_profile_reload()
+    with patch.object(site_profile, "reload_profile", side_effect=ValueError("bad toml"), create=True):
+        assert consume_pending_profile_reload() is False

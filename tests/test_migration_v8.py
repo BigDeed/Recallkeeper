@@ -89,6 +89,7 @@ def _v7_store(db: Path, emb: EmbeddingService) -> None:
     store = MemoryStore(db, emb, allow_create=True)
     try:
         _seed(store)
+        rollback_migration(store._conn, 11)
         rollback_migration(store._conn, 10)
         rollback_migration(store._conn, 9)
         rollback_migration(store._conn, 8)
@@ -103,6 +104,7 @@ def _v7_projection(conn: sqlite3.Connection, v7_tables: list[str]) -> dict[str, 
     """The rows of the v7 tables, v7 columns only, read from a v8 file."""
     v8_cols = {(t, c) for t, c, _ddl in migrations.M8_COLUMNS}
     v8_cols |= {("memories", c) for c, _ddl in migrations.M10_COLUMNS}
+    v8_cols |= {("memories", c) for c, _ddl in migrations.M11_COLUMNS}
     out = {}
     for table in v7_tables:
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if (table, r[1]) not in v8_cols]
@@ -129,7 +131,7 @@ def test_m8_up_down_up_restores_v7_exactly(
     db = tmp_data / "v8.db"
     store = MemoryStore(db, disabled_embeddings, allow_create=True)
     conn = store._conn
-    assert applied_versions(conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert applied_versions(conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     _seed(store)
     # v8 data of every kind, so the down has something to remove.
     some = conn.execute("SELECT id FROM memories LIMIT 1").fetchone()[0]
@@ -145,6 +147,7 @@ def test_m8_up_down_up_restores_v7_exactly(
         conn.execute("INSERT INTO auto_changes (key, created_at, kind, description) VALUES ('k2', 'now', 'x', 'y')")
         conn.execute("INSERT INTO summary_state (scope, signature, built_at) VALUES ('s', 'g', 'now')")
         conn.execute("UPDATE entities SET source = 'auto' WHERE id = 'router'")
+    rollback_migration(conn, 11)
     rollback_migration(conn, 10)
     rollback_migration(conn, 9)  # newest first; it only renames a value, see test_migration_v9.py
     expected = _v7_projection(conn, v7_tables)
@@ -158,7 +161,7 @@ def test_m8_up_down_up_restores_v7_exactly(
 
     again = MemoryStore(db, disabled_embeddings)
     try:
-        assert applied_versions(again._conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert applied_versions(again._conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         assert _integrity(again._conn) == "ok"
         # Up after down: the same v7 values; old rows carry no v8 value; v8 tables are empty.
         assert {k: v for k, v in _v7_projection(again._conn, v7_tables).items() if k != "schema_migrations"} == {
@@ -216,10 +219,10 @@ def test_restore_checks_accept_v7_and_refuse_newer(
     assert summary.schema_version == 7
     out = io.StringIO()
     restore_mod._print_comparison(old, summary, tmp_data / "none.db", None, out)
-    assert "will apply migrations v8 to v10 on its next start" in out.getvalue()
+    assert "will apply migrations v8 to v11 on its next start" in out.getvalue()
     store = MemoryStore(old, disabled_embeddings)
     try:
-        assert applied_versions(store._conn)[-1] == 10
+        assert applied_versions(store._conn)[-1] == 11
     finally:
         store.close()
 

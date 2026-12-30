@@ -8,6 +8,7 @@ import pytest
 
 from recallkeeper_mcp.auth import FileTokenVerifier, read_token_file, read_tokens
 from recallkeeper_mcp.client_policy import fleet_policy_marker_path
+from recallkeeper_mcp.sensitivity import RESTRICTED as SENS_RESTRICTED
 from tests.test_token_reload import Clock
 
 
@@ -100,7 +101,7 @@ def _fleet_install(tmp_path: Path) -> tuple[Path, Path]:
 RESTRICTED = {
     "allowed_bots": ["claude-code"],
     "owner_words": False,
-    "sensitivity_read": ["medical", "id"],  # fleet may not narrow these
+    "sensitivity_read": list(SENS_RESTRICTED),  # fleet may not narrow these
     "write": False,
     "tools_denied": ["undo"],
 }

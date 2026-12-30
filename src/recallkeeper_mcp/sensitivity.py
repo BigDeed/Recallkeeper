@@ -19,20 +19,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from recallkeeper_mcp.site_profile import PROFILE, SERVER_BOT
+from recallkeeper_mcp.site_profile import PROFILE, SERVER_BOT, current_profile
 
-SENSITIVITIES = ("normal", "medical", "id")
-RESTRICTED = ("medical", "id")
+SENSITIVITIES = ("normal", "internal", "confidential", "restricted", "medical", "id")
+RESTRICTED = ("internal", "confidential", "restricted", "medical", "id")
 PRIVILEGED_VIEWERS = PROFILE.privileged_viewers()
 
 
 def privileged_listing(conjunction: str | None = "and", *, include_server: bool = True) -> str:
     """The privileged viewers as words for a message: profile bots, the server, the owner.
     With conjunction None the ids are joined by commas only."""
-    names = [b.slug for b in PROFILE.bots if b.privileged]
+    profile = current_profile()
+    names = [b.slug for b in profile.bots if b.privileged]
     if include_server:
         names.append(SERVER_BOT)
-    names.append(PROFILE.owner_id)
+    names.append(profile.owner_id)
     if len(names) == 1 or conjunction is None:
         return ", ".join(names)
     return f"{', '.join(names[:-1])} {conjunction} {names[-1]}"
@@ -60,6 +61,22 @@ _ID_WORDS = [
 _MEDICAL = re.compile(r"(?<![a-z])(?:" + "|".join(_MEDICAL_WORDS) + r")(?![a-z])", re.IGNORECASE)
 _ID = re.compile(r"(?<![a-z])(?:" + "|".join(_ID_WORDS) + r")(?![a-z])", re.IGNORECASE)
 
+_CLASS_CACHE_MAP: dict[str, tuple[tuple[str, ...], re.Pattern[str] | None]] = {}
+
+
+def _word_regex(tier: str, words: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not words:
+        return None
+    cached = _CLASS_CACHE_MAP.get(tier)
+    if cached is not None and cached[0] == words:
+        return cached[1]
+    pat = re.compile(
+        r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in words) + r")(?![a-z0-9])",
+        re.IGNORECASE,
+    )
+    _CLASS_CACHE_MAP[tier] = (words, pat)
+    return pat
+
 
 def parse_sensitivity(value: str) -> str:
     v = (value or "").strip().lower()
@@ -69,12 +86,21 @@ def parse_sensitivity(value: str) -> str:
 
 
 def classify(content: str, subject: str | None = None, tags: list[str] | None = None) -> str:
-    """normal, medical or id. id wins when both match."""
+    """Classify into normal, internal, confidential, restricted, medical, or id."""
     hay = " ".join([content, subject or "", *(tags or [])])
     if _ID.search(hay):
         return "id"
     if _MEDICAL.search(hay):
         return "medical"
+    profile = current_profile()
+    for tier, words in (
+        ("restricted", profile.restricted_words),
+        ("confidential", profile.confidential_words),
+        ("internal", profile.internal_words),
+    ):
+        pat = _word_regex(tier, words)
+        if pat is not None and pat.search(hay):
+            return tier
     return "normal"
 
 

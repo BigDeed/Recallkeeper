@@ -651,6 +651,17 @@ def _clean_warnings(warnings: list[str]) -> list[str]:
     return out
 
 
+def _require_no_legal_hold(retired_rows: list[Any]) -> None:
+    """Refuse retiring any memory currently under legal hold."""
+    for r in retired_rows:
+        try:
+            held = bool(r["legal_hold"])
+        except (KeyError, IndexError):
+            held = False
+        if held:
+            raise ValueError("This card cannot retire a memory that is under legal hold.")
+
+
 def _require_owner_for_retired(retired_rows: list[Any], client_id: str) -> None:
     """Prevent non-owner tokens from retiring owner_words rules, decisions or preferences."""
     from recallkeeper_mcp.client_policy import may_replace_owner_rules
@@ -695,13 +706,17 @@ def answer_card(
     kind = _effective_kind(rows[-1])
     if choice.startswith("pick_"):
         keep = rows[int(choice[5:]) - 1]
-        _require_owner_for_retired([r for r in rows if r["id"] != keep["id"]], client_id)
+        retired = [r for r in rows if r["id"] != keep["id"]]
+        _require_no_legal_hold(retired)
+        _require_owner_for_retired(retired, client_id)
         _supersede_others(store, rows, keep["id"], by, client_id)
         summary = f"Answer {choice[5:]} is now the current note. The others are kept in history."
     elif choice == "keep_newest":
         newest_id = built["detail"].get("newest_id")
         keep_id = newest_id if any(r["id"] == newest_id for r in rows) else rows[-1]["id"]
-        _require_owner_for_retired([r for r in rows if r["id"] != keep_id], client_id)
+        retired = [r for r in rows if r["id"] != keep_id]
+        _require_no_legal_hold(retired)
+        _require_owner_for_retired(retired, client_id)
         _supersede_others(store, rows, keep_id, by, client_id)
         summary = "The newest entry is now the current one. The older entries are kept in history."
     elif choice == "keep_all":
@@ -714,11 +729,13 @@ def answer_card(
         status = "dismissed"
         summary = f"Nothing changed. Recallkeeper stops asking about this {kind}."
     elif choice in ("outdated", "forget"):
+        _require_no_legal_hold(rows)
         _require_owner_for_retired(rows, client_id)
         for r in rows:
             store.forget(r["id"], f"Answered on a review card: {choice}.", by, client_id)
         summary = f"Recallkeeper forgot the {kind}. It is still in history."
     else:  # replace
+        _require_no_legal_hold(rows)
         _require_owner_for_retired(rows, client_id)
         summary, extra = _replace(store, built, new_text or "", by, provenance, client_id, vector)
     replaced = sum(
