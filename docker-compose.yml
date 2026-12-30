@@ -1,0 +1,45 @@
+services:
+  recallkeeper:
+    build:
+      context: .
+      args:
+        PREBAKE_EMBEDDINGS: "1"
+    image: recallkeeper:0.5.0
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:47840:47840"
+    volumes:
+      - recallkeeper-data:/data
+    environment:
+      RECALLKEEPER_DATA_DIR: /data
+      RECALLKEEPER_HOST: 0.0.0.0
+      RECALLKEEPER_PORT: "47840"
+      FASTEMBED_CACHE_PATH: /opt/fastembed_cache
+      HF_HUB_OFFLINE: "1"
+      # Comma-separated proxy/tunnel hostnames allowed in Host headers:
+      # RECALLKEEPER_ALLOWED_HOSTS: "memory.example.com"
+      # Offered MCP toolsets (core, review, browse, admin, bubbles, or all):
+      # RECALLKEEPER_TOOLSETS: "core"
+      # Optional external OpenAI-compatible embedding provider:
+      # RECALLKEEPER_EMBEDDING_PROVIDER: "fastembed"
+      # RECALLKEEPER_EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5"
+      # RECALLKEEPER_EMBEDDING_URL: "http://127.0.0.1:11434/v1/embeddings"
+      # RECALLKEEPER_EMBEDDING_API_KEY_FILE: "/run/secrets/embedding_key"
+      # Set to 1 to allow unauthenticated GET /metrics scrapes (default requires stats toolset):
+      # RECALLKEEPER_METRICS_PUBLIC: "0"
+      # Set to 1 only when running behind a trusted loopback reverse proxy:
+      # RECALLKEEPER_TRUST_PROXY: "0"
+      # Optional OAuth 2.1 authorization server:
+      # RECALLKEEPER_OAUTH: "1"
+      # RECALLKEEPER_OAUTH_ISSUER: "https://memory.example.com/mcp"
+
+volumes:
+  recallkeeper-data:

@@ -277,6 +277,8 @@ class Settings:
     allowed_origins: tuple[str, ...] = ()
     # Trust the rightmost X-Forwarded-For entry from a loopback peer (opt-in behind a reverse proxy).
     trust_proxy: bool = False
+    # Expose /metrics without a Bearer token (off by default; requires stats access otherwise).
+    metrics_public: bool = False
     # Lifetimes and the consent failure cap. Not environment variables: the HTTP server uses
     # these defaults, and tests pass shorter values on the Settings they build.
     oauth_access_ttl: int = 3600
@@ -375,6 +377,7 @@ def load_settings() -> Settings:
         oauth_owner_passphrase=env("OAUTH_OWNER_PASSPHRASE"),
         allowed_origins=_csv("ALLOWED_ORIGINS"),
         trust_proxy=_flag_on("TRUST_PROXY"),
+        metrics_public=_flag_on("METRICS_PUBLIC"),
     )
 
 

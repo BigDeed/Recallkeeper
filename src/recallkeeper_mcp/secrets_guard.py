@@ -84,6 +84,11 @@ def find_secret(text: str, *, cards: bool = True) -> str | None:
     for label, pattern in _TOKEN_PATTERNS:
         if pattern.search(text):
             return label
+    from recallkeeper_mcp.site_profile import current_profile
+
+    for label, pattern in current_profile().dlp_patterns:
+        if pattern.search(text):
+            return label
     for m in _KEYWORD.finditer(text):
         if _keyword_value_is_secret(m["key"], m["val"]):
             return "password, PIN or token"

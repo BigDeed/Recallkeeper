@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
+import time
 import anyio
 import anyio.to_thread
 from contextlib import asynccontextmanager
@@ -15,7 +18,7 @@ import sys
 from pathlib import Path
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from recallkeeper_mcp import __version__, dbguard
 from recallkeeper_mcp.ask import ANSWER_TAG
@@ -50,6 +53,7 @@ from recallkeeper_mcp.policy_enforcement import (
 )
 from recallkeeper_mcp.config import Settings, env, load_settings, owner_name
 from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.metrics import MetricsRegistry
 from recallkeeper_mcp.rate_limit import RateLimitMiddleware
 from recallkeeper_mcp.scheduler import start_scheduler
 from recallkeeper_mcp.migrations import SchemaVersionError
@@ -286,21 +290,52 @@ def _register_tools(
 
     chosen = settings.tools
     registered = chosen if chosen is not None else ALL_TOOLS
+    metrics = MetricsRegistry()
+    setattr(mcp, "_recallkeeper_metrics", metrics)
 
     def tool() -> Any:
         """Register a tool with its annotations, or leave it out when its toolset is off."""
 
         def decorate(fn: Any) -> Any:
-            if fn.__name__ not in registered:
+            tool_name = fn.__name__
+            if tool_name not in registered:
                 return fn
-            read_only, destructive, idempotent = TOOL_HINTS[fn.__name__]
+            read_only, destructive, idempotent = TOOL_HINTS[tool_name]
             hints = ToolAnnotations(
                 readOnlyHint=read_only,
                 destructiveHint=None if read_only else destructive,
                 idempotentHint=idempotent,
                 openWorldHint=False,
             )
-            return mcp.tool(annotations=hints)(fn)
+            if inspect.iscoroutinefunction(fn):
+
+                @functools.wraps(fn)
+                async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
+                    start = time.monotonic()
+                    status = "ok"
+                    try:
+                        return await fn(*args, **kwargs)
+                    except BaseException:
+                        status = "error"
+                        raise
+                    finally:
+                        metrics.record_tool_call(tool_name, status, time.monotonic() - start)
+
+                return mcp.tool(annotations=hints)(wrapped_async)
+
+            @functools.wraps(fn)
+            def wrapped_sync(*args: Any, **kwargs: Any) -> Any:
+                start = time.monotonic()
+                status = "ok"
+                try:
+                    return fn(*args, **kwargs)
+                except BaseException:
+                    status = "error"
+                    raise
+                finally:
+                    metrics.record_tool_call(tool_name, status, time.monotonic() - start)
+
+            return mcp.tool(annotations=hints)(wrapped_sync)
 
         return decorate
 
@@ -374,8 +409,75 @@ def _register_tools(
         data["database_present"] = body["database_present"]
         return JSONResponse(data)
 
+    async def livez(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "version": __version__})
+
+    def _probe_db() -> bool:
+        with store._read_scope():
+            row = store._conn.execute("SELECT 1").fetchone()
+        return row is not None and int(row[0]) == 1
+
+    async def readyz(_request: Request) -> JSONResponse:
+        assert verifier is not None
+        ready = False
+        if bool(verifier.healthy) and not dbguard.database_missing(store.db_path):
+            try:
+                ready = bool(await _db_read(_probe_db))
+            except Exception:
+                ready = False
+        return JSONResponse(
+            {"ok": ready, "ready": ready, "version": __version__},
+            status_code=200 if ready else 503,
+        )
+
+    def _read_metrics_gauges() -> tuple[int, int]:
+        with store._read_scope():
+            row = store._conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE forgotten_at IS NULL"
+            ).fetchone()
+            total = int(row[0]) if row is not None else 0
+            missing = store._count_missing_embeddings()
+        return total, missing
+
+    async def metrics_endpoint(request: Request) -> Response:
+        assert verifier is not None
+        if not settings.metrics_public:
+            header = request.headers.get("authorization", "")
+            scheme, _, bearer = header.partition(" ")
+            bearer = bearer.strip()
+            if scheme.lower() != "bearer" or not bearer:
+                metrics.record_auth_failure()
+                return JSONResponse({"error": "Authentication required"}, status_code=401)
+            access = await verifier.verify_token(bearer)
+            if access is None:
+                metrics.record_auth_failure()
+                return JSONResponse({"error": "Authentication required"}, status_code=401)
+            try:
+                policy = get_policy(access.client_id)
+            except RuntimeError:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            if "stats" not in effective_tools(registered, policy):
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+        memories_total: int | None = None
+        embeddings_missing: int | None = None
+        if not dbguard.database_missing(store.db_path):
+            try:
+                memories_total, embeddings_missing = await _db_read(_read_metrics_gauges)
+            except Exception:
+                memories_total = None
+                embeddings_missing = None
+        payload = metrics.render_prometheus(
+            memories_total=memories_total,
+            embeddings_enabled=store.embeddings.enabled,
+            embeddings_missing=embeddings_missing,
+        )
+        return Response(payload, media_type="text/plain; version=0.0.4; charset=utf-8")
+
     if verifier is not None:
         mcp.custom_route("/health", methods=["GET"])(health)
+        mcp.custom_route("/livez", methods=["GET"])(livez)
+        mcp.custom_route("/readyz", methods=["GET"])(readyz)
+        mcp.custom_route("/metrics", methods=["GET"])(metrics_endpoint)
 
     @tool()
     async def remember(
@@ -1118,6 +1220,14 @@ def install_sighup_reload(verifier: FileTokenVerifier) -> bool:
 
     def _on_sighup(_signum: int, _frame: Any) -> None:
         verifier.request_reload()
+        try:
+            from recallkeeper_mcp import site_profile
+
+            reload_fn = getattr(site_profile, "reload_profile", None)
+            if callable(reload_fn):
+                reload_fn(force=True)
+        except Exception:
+            logger.exception("Could not reload site profile on SIGHUP")
 
     try:
         signal.signal(signal.SIGHUP, _on_sighup)
