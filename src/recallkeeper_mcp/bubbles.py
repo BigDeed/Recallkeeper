@@ -53,7 +53,10 @@ DEFAULT_BUDGET = 4096
 # Tags that mark a project row as recorded resumption evidence, in the
 # order a resuming agent needs them.
 PRIORITY_TAGS = ("goal", "blocker", "failed-attempt", "rejected-path", "next-step")
-_HIGHER_PRIORITY_TAGS = frozenset({"goal", "blocker", "failed-attempt", "rejected-path"})
+# Bubble details also treat a current-state note as resumption evidence, right
+# after the goal. Kept separate from PRIORITY_TAGS so project brief is unchanged.
+BUBBLE_PRIORITY_TAGS = ("goal", "current-state", "blocker", "failed-attempt", "rejected-path", "next-step")
+_HIGHER_PRIORITY_TAGS = frozenset({"goal", "current-state", "blocker", "failed-attempt", "rejected-path"})
 # Cap pure next-step breadcrumbs (unless part of an active conflict) so old
 # unfinished steps cannot crowd out current project evidence.
 MAX_ACTIVE_NEXT_STEPS = 3
@@ -268,7 +271,11 @@ def pack_bubble(
     client_id: str = "",
     has_review_card: bool = False,
 ) -> BubbleV1:
-    """Pack whole items, core first, while the compact JSON fits.
+    """Pack whole items, core shown first, while the compact JSON fits.
+
+    Details are reserved about half the budget: details are offered up to
+    half first, core then takes what they left, and details take anything
+    core left unused. Either side may use space the other leaves empty.
 
     Each candidate is its memory id beside its item; an item whose id is
     in `unresolved_ids` is packed already marked, so the flag's size is
@@ -287,22 +294,53 @@ def pack_bubble(
         min_hint = "Run recall." if "recall" not in denied else None
     packed_core: list[BubbleItem] = []
     packed_details: list[BubbleItem] = []
-    for is_core, group in ((True, core), (False, details)):
+
+    def attempt(core_items: list[BubbleItem], detail_items: list[BubbleItem]) -> BubbleV1:
+        return {
+            "version": 1, "status": "partial",
+            "core": core_items, "details": detail_items, "follow_up": min_hint,
+            "mode": "full", "cursor": _CURSOR_PLACEHOLDER,
+        }
+
+    def fits(core_items: list[BubbleItem], detail_items: list[BubbleItem]) -> bool:
+        return compact_size(attempt(core_items, detail_items)) <= budget
+
+    # Details are promised about half the budget. The line is halfway between
+    # the empty envelope and the budget, measured on the response that holds
+    # only that side, so the shared envelope is not counted twice.
+    half_line = (compact_size(attempt([], [])) + budget) / 2
+
+    def greedy(
+        group: list[tuple[str, BubbleItem]],
+        packed: list[BubbleItem],
+        other: list[BubbleItem],
+        *,
+        is_core: bool,
+        cap_half: bool,
+    ) -> list[BubbleItem]:
+        # Whole items only; a later, smaller item may still fit after a
+        # larger one was skipped, as before.
         for cid, item in group:
+            if any(item is done for done in packed):
+                continue
             item["unresolved"] = cid in unresolved_ids
-            trial_core = [*packed_core, item] if is_core else packed_core
-            trial_details = packed_details if is_core else [*packed_details, item]
-            # Packing reserves the partial status and minimum hint space,
-            # so a later overflow never evicts the hint for an item that fit.
-            attempt: BubbleV1 = {
-                "version": 1, "status": "partial",
-                "core": trial_core, "details": trial_details, "follow_up": min_hint,
-                "mode": "full", "cursor": _CURSOR_PLACEHOLDER,
-            }
-            if compact_size(attempt) <= budget:
-                (packed_core if is_core else packed_details).append(item)
-            else:
-                incomplete = True
+            trial = [*packed, item]
+            core_t, detail_t = (trial, other) if is_core else (other, trial)
+            if not fits(core_t, detail_t):
+                continue
+            if cap_half and compact_size(attempt(trial, []) if is_core else attempt([], trial)) > half_line:
+                continue
+            packed = trial
+        return packed
+
+    # 1. Details take up to their half first, so a long core cannot crowd them out.
+    packed_details = greedy(details, [], [], is_core=False, cap_half=bool(core))
+    # 2. Core takes whatever details left, which is all of it when details are small.
+    packed_core = greedy(core, [], packed_details, is_core=True, cap_half=False)
+    # 3. Details take anything core left unused.
+    packed_details = greedy(details, packed_details, packed_core, is_core=False, cap_half=False)
+    if len(packed_core) < len(core) or len(packed_details) < len(details):
+        incomplete = True
 
     def status_now() -> BubbleStatus:
         if not packed_core and not packed_details:

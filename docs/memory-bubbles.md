@@ -20,16 +20,20 @@ Keep `brief` when there is no project, when you need recency or open review card
 
 `bubble` is not recency-first. Its **core** is current owner rules and decisions for that
 project, permitted foreign-project owner rules and decisions tagged `applies-to-<project>`,
-plus shared owner rules and decisions that apply (an unscoped rule, a subject equal to the
-project or topic, or a tag `global` or the project name), chosen independently of recency.
-Its **details** are normal project rows: tags `goal`, `blocker`, `failed-attempt`,
-`rejected-path`, `next-step` first, permitted foreign-project rows tagged
+plus shared owner rules and decisions that apply (a subject equal to the project or topic,
+or a tag `global` or the project name), chosen independently of recency. A shared rule with
+no subject is not treated as applying everywhere: it joins only through that subject or tag
+match. Its **details** are normal project rows: tags `goal`, `current-state`, `blocker`,
+`failed-attempt`, `rejected-path`, `next-step` first, permitted foreign-project rows tagged
 `applies-to-<project>` (even without a separate priority tag), priority-tagged rows from
 permitted projects linked by an `applies-to-<other>` tag on this project, then the same
 keyword and embedding ranking as `recall` (LIKE fallback if neither hits). Private, session,
 medical and id rows, untagged foreign sibling rows, and shared notes, never enter.
 Eligibility is decided in SQL before ranking, so a hidden row cannot change order, coverage
-or statistics. Items pack whole, core first.
+or statistics. Items pack whole, and core is listed first. Details are reserved about half
+the budget: details are offered up to half first, core then takes what they left, and details
+take anything core left unused, so either side may use space the other leaves empty. When
+details are denied or absent, core may use the whole budget.
 
 ## Opt-in
 
@@ -287,7 +291,7 @@ others still run.
 
 - **Write-side tag guidance:** When `bubble` is offered, `server_instructions` and
   `remember`'s docstring tell agents to tag project state with `goal`, `blocker`,
-  `failed-attempt`, `rejected-path`, `next-step`, or `applies-to-<project>`.
+  `failed-attempt`, `rejected-path`, `next-step`, `current-state`, or `applies-to-<project>`.
 - **Legacy shared-project bridge:** Normal non-governed `scope="shared"` rows whose exact
   `subject` or exact tag equals the requested project enter `details` behind native
   `scope="project"` rows. Untagged shared chatter still never enters.
