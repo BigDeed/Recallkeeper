@@ -25,7 +25,7 @@ from recallkeeper_mcp.bubbles import (
 from recallkeeper_mcp.scopes import ScopeError, call_scope, parse_project
 from recallkeeper_mcp.store_fts import _escape_like
 from recallkeeper_mcp.store_locks import _StoreMixinHost, normalize_content
-from recallkeeper_mcp.visibility import _projects_of, scope_for
+from recallkeeper_mcp.visibility import _projects_of, _teams_of, scope_for
 
 if TYPE_CHECKING:
     from recallkeeper_mcp.vector_index import VectorSnapshot
@@ -150,21 +150,40 @@ class StoreBubblesMixin(_StoreMixinHost):
         # delivered after its expires_at. The per-query statistics caches
         # are ephemeral inside the read snapshot, so this ever-changing
         # parameter cannot grow or poison them.
+        from recallkeeper_mcp.site_profile import current_profile
         from recallkeeper_mcp.store import datetime as _datetime
 
         now = _datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        allowed_teams = _teams_of(client_id)
+        owning_teams = tuple(
+            t
+            for t in current_profile().teams_for_project(project)
+            if allowed_teams is None or t in allowed_teams
+        )
+        team_clause = ""
+        team_params: list[Any] = []
+        if owning_teams:
+            t_marks = ",".join("?" * len(owning_teams))
+            team_clause = (
+                f" OR (m.scope = 'team' AND m.scope_key IN ({t_marks})"
+                " AND m.provenance = 'owner_words'"
+                " AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0)"
+            )
+            team_params = list(owning_teams)
         # The candidate gate, in SQL: fresh visibility and state (from the
         # two calls above), normal sensitivity, current expiry, and only a
-        # project row of this project or a shared owner rule or decision.
+        # project row of this project, a permitted owning-team owner rule or
+        # decision, or a shared owner rule or decision.
         eligible_sql = (
             " AND m.sensitivity = 'normal'"
             " AND ((m.scope = 'shared' AND m.provenance = 'owner_words'"
             " AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0)"
+            f"{team_clause}"
             " OR (m.scope = 'project' AND m.scope_key = ?))"
             " AND (m.expires_at IS NULL OR m.expires_at > ?)"
         )
         base_where = f"{active}{visible_sql}{eligible_sql}"
-        base_params: list[Any] = [*visible_params, project, now]
+        base_params: list[Any] = [*visible_params, *team_params, project, now]
         incoming_where = ""
         incoming_params: list[Any] = []
         if foreign_permitted:
@@ -209,6 +228,13 @@ class StoreBubblesMixin(_StoreMixinHost):
                 " AND m.scope = 'project'" + order,
                 (*base_params, _BUBBLE_CORE_LIMIT + 1),
             ).fetchall()
+            team_rows: list[Any] = []
+            if owning_teams:
+                team_rows = self._conn.execute(
+                    f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
+                    " AND m.scope = 'team'" + order,
+                    (*base_params, _BUBBLE_CORE_LIMIT + 1),
+                ).fetchall()
             in_core_rows: list[Any] = []
             if foreign_permitted:
                 in_core_rows = self._conn.execute(
@@ -234,6 +260,7 @@ class StoreBubblesMixin(_StoreMixinHost):
             ).fetchall()
             incomplete = (
                 len(project_rows) > _BUBBLE_CORE_LIMIT
+                or len(team_rows) > _BUBBLE_CORE_LIMIT
                 or len(in_core_rows) > _BUBBLE_CORE_LIMIT
                 or len(shared_rows) > _BUBBLE_CORE_LIMIT
             )
@@ -241,6 +268,7 @@ class StoreBubblesMixin(_StoreMixinHost):
             seen: set[str] = set()
             for row in (
                 *project_rows[:_BUBBLE_CORE_LIMIT],
+                *team_rows[:_BUBBLE_CORE_LIMIT],
                 *in_core_rows[:_BUBBLE_CORE_LIMIT],
                 *shared_rows[:_BUBBLE_CORE_LIMIT],
             ):

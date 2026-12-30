@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from recallkeeper_mcp.bots import REGISTRY, valid_ids
-from recallkeeper_mcp.client_policy import FLEET_CLIENT_ID, load_policy_json
+from recallkeeper_mcp.client_policy import FLEET_CLIENT_ID, VALID_ROLES, load_policy_json
 from recallkeeper_mcp.oauth_store import revoke_bot_if_present
 
 log = logging.getLogger(__name__)
@@ -72,6 +72,9 @@ def issue_token(
     owner_quotes: bool = False,
     quotes_replace_rules: bool = False,
     toolsets: list[str] | None = None,
+    principal: str | None = None,
+    teams: list[str] | None = None,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """Create NAME and NAME.policy.json under `tokens_dir`.
 
@@ -129,6 +132,29 @@ def issue_token(
         except ToolsetError as exc:
             raise TokenError(str(exc)) from None
         policy["toolsets"] = toolsets_of(resolved)
+    if principal is not None:
+        cleaned_principal = principal.strip()
+        if not cleaned_principal or any(ord(c) < 32 or ord(c) == 127 for c in cleaned_principal):
+            raise TokenError("--principal needs a non-empty principal id.")
+        policy["principal"] = cleaned_principal
+    if teams is not None:
+        from recallkeeper_mcp.scopes import ScopeError, parse_team
+
+        if not teams or any(not t.strip() for t in teams):
+            raise TokenError("--team needs a team name.")
+        try:
+            policy["teams"] = sorted({parse_team(t, "team") or "" for t in teams} - {""})
+        except ScopeError as exc:
+            raise TokenError(str(exc)) from None
+        if not policy["teams"]:
+            raise TokenError("--team needs a team name.")
+    if role is not None:
+        cleaned_role = role.strip().lower()
+        if cleaned_role not in VALID_ROLES:
+            raise TokenError(
+                f"Invalid role {role!r}: use one of {', '.join(VALID_ROLES)}."
+            )
+        policy["role"] = cleaned_role
 
     # Everything above validates without touching the filesystem, so a bad request leaves the
     # tokens directory exactly as it was.

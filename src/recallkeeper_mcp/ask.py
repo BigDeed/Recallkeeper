@@ -2010,27 +2010,40 @@ def build_brief(
                 (*visible_params, BRIEF_RULES),
             ).fetchall()
         else:
+            from recallkeeper_mcp.site_profile import current_profile
+
             topic_norm = " ".join((topic or "").lower().split())
+            owning_teams = current_profile().teams_for_project(active_project)
+            case_parts = ["WHEN m.scope = 'project' AND m.scope_key = ? THEN 0"]
+            case_params: list[Any] = [active_project]
+            next_tier = 1
+            if owning_teams:
+                t_marks = ",".join("?" * len(owning_teams))
+                case_parts.append(
+                    f"WHEN m.scope = 'team' AND m.scope_key IN ({t_marks}) THEN {next_tier}"
+                )
+                case_params.extend(owning_teams)
+                next_tier += 1
             if topic_norm:
                 match_sql = "LOWER(TRIM(m.subject)) IN (?, ?)"
-                match_params: tuple[Any, ...] = (
-                    active_project, active_project, topic_norm, active_project, BRIEF_RULES,
-                )
+                case_params.extend((active_project, topic_norm))
             else:
                 match_sql = "LOWER(TRIM(m.subject)) = ?"
-                match_params = (active_project, active_project, active_project, BRIEF_RULES)
+                case_params.append(active_project)
+            case_parts.append(
+                f"WHEN {match_sql} "
+                "OR EXISTS (SELECT 1 FROM json_each(m.tags) je "
+                f"WHERE LOWER(CAST(je.value AS TEXT)) IN (?, 'global')) THEN {next_tier}"
+            )
+            case_params.append(active_project)
+            else_tier = next_tier + 1
             rules_rows = conn.execute(
                 f"SELECT m.* FROM memories m WHERE {current} AND {governed} "
                 f"AND m.provenance = 'owner_words'{visible_sql} "
-                "ORDER BY CASE "
-                "WHEN m.scope = 'project' AND m.scope_key = ? THEN 0 "
-                f"WHEN {match_sql} "
-                "OR EXISTS (SELECT 1 FROM json_each(m.tags) je "
-                "WHERE LOWER(CAST(je.value AS TEXT)) IN (?, 'global')) THEN 1 "
-                "ELSE 2 END, "
+                f"ORDER BY CASE {' '.join(case_parts)} ELSE {else_tier} END, "
                 "CASE WHEN m.kind = 'rule' THEN 0 ELSE 1 END, "
                 "m.created_at DESC, m.id DESC LIMIT ?",
-                (*visible_params, *match_params),
+                (*visible_params, *case_params, BRIEF_RULES),
             ).fetchall()
         rules = [_governed_item(r, RULE_CHARS, tz) for r in rules_rows]
         rule_lines = [_text_line(r, RULE_CHARS, tz) for r in rules_rows]

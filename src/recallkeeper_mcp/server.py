@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
+import time
 import anyio
 import anyio.to_thread
 from contextlib import asynccontextmanager
@@ -15,7 +18,7 @@ import sys
 from pathlib import Path
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from recallkeeper_mcp import __version__, dbguard
 from recallkeeper_mcp.ask import ANSWER_TAG
@@ -38,9 +41,11 @@ from recallkeeper_mcp.client_policy import (
     policy_for_token_file,
 )
 from recallkeeper_mcp.policy_enforcement import (
+    MUTATOR_TOOLS,
     begin_tool,
     effective_tools,
     enforce_allowed_bot,
+    enforce_team_access,
     enforce_tool_denied,
     resolve_as_bot,
     resolve_project,
@@ -48,8 +53,10 @@ from recallkeeper_mcp.policy_enforcement import (
     strip_owner_words_if_needed,
     try_current_policy,
 )
+from recallkeeper_mcp.secrets_guard import SecretFound
 from recallkeeper_mcp.config import Settings, env, load_settings, owner_name
 from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.metrics import MetricsRegistry
 from recallkeeper_mcp.rate_limit import RateLimitMiddleware
 from recallkeeper_mcp.scheduler import start_scheduler
 from recallkeeper_mcp.migrations import SchemaVersionError
@@ -63,6 +70,31 @@ logger = logging.getLogger(__name__)
 _store: MemoryStore | None = None
 _settings: Settings | None = None
 _verifier: FileTokenVerifier | None = None
+_profile_reload_pending = False
+
+
+def request_profile_reload() -> None:
+    """Flag a profile reload to run outside signal handler context."""
+    global _profile_reload_pending
+    _profile_reload_pending = True
+
+
+def consume_pending_profile_reload() -> bool:
+    """Perform a deferred site profile reload if SIGHUP requested one."""
+    global _profile_reload_pending
+    if not _profile_reload_pending:
+        return False
+    _profile_reload_pending = False
+    try:
+        from recallkeeper_mcp import site_profile
+
+        reload_fn = getattr(site_profile, "reload_profile", None)
+        if callable(reload_fn):
+            reload_fn(force=True)
+        return True
+    except Exception:
+        logger.exception("Could not reload site profile after SIGHUP")
+        return False
 
 
 def get_store() -> MemoryStore:
@@ -286,21 +318,216 @@ def _register_tools(
 
     chosen = settings.tools
     registered = chosen if chosen is not None else ALL_TOOLS
+    metrics = MetricsRegistry()
+    setattr(mcp, "_recallkeeper_metrics", metrics)
+
+    def _audit_target_ids(tool_name: str, out: Any) -> list[str]:
+        if not isinstance(out, dict):
+            return []
+        if isinstance(out.get("id"), str) and out["id"]:
+            return [out["id"]]
+        if tool_name == "recall" and isinstance(out.get("results"), list):
+            return [
+                str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
+            ][:50]
+        return []
+
+    def _audit_actor(kwargs: dict[str, Any]) -> str | None:
+        for key in ("source_bot", "as_bot", "answered_by", "resolved_by"):
+            val = kwargs.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+
+    def _is_policy_denial(exc: BaseException) -> bool:
+        return isinstance(exc, PermissionError) or (
+            isinstance(exc, ValueError) and str(exc).startswith("Token client ")
+        )
+
+    def _write_audit_sync(
+        *,
+        action: str,
+        tool_name: str,
+        policy: ClientPolicy | None,
+        actor_bot: str | None = None,
+        scope_name: str | None = None,
+        scope_key: str | None = None,
+        sensitivity: str | None = None,
+        target_ids: list[str] | tuple[str, ...] = (),
+        detail: str = "",
+        best_effort: bool = False,
+    ) -> None:
+        try:
+            from recallkeeper_mcp.compliance import record_audit_event
+
+            record_audit_event(
+                store,
+                action=action,
+                tool=tool_name,
+                client_id=policy.client_id if policy is not None else "unknown",
+                principal=policy.principal if policy is not None else None,
+                actor_bot=actor_bot,
+                scope=scope_name,
+                scope_key=scope_key,
+                sensitivity=sensitivity,
+                target_ids=target_ids,
+                detail=detail,
+            )
+        except Exception:
+            if best_effort:
+                logger.debug("Could not record audit event for %s", tool_name, exc_info=True)
+                return
+            raise
+
+    async def _record_audit(
+        *,
+        action: str,
+        tool_name: str,
+        policy: ClientPolicy | None,
+        actor_bot: str | None = None,
+        scope_name: str | None = None,
+        scope_key: str | None = None,
+        sensitivity: str | None = None,
+        target_ids: list[str] | tuple[str, ...] = (),
+        detail: str = "",
+        best_effort: bool = False,
+    ) -> None:
+        await anyio.to_thread.run_sync(
+            functools.partial(
+                _write_audit_sync,
+                action=action,
+                tool_name=tool_name,
+                policy=policy,
+                actor_bot=actor_bot,
+                scope_name=scope_name,
+                scope_key=scope_key,
+                sensitivity=sensitivity,
+                target_ids=target_ids,
+                detail=detail,
+                best_effort=best_effort,
+            ),
+            limiter=write_limiter,
+        )
 
     def tool() -> Any:
         """Register a tool with its annotations, or leave it out when its toolset is off."""
 
         def decorate(fn: Any) -> Any:
-            if fn.__name__ not in registered:
+            tool_name = fn.__name__
+            if tool_name not in registered:
                 return fn
-            read_only, destructive, idempotent = TOOL_HINTS[fn.__name__]
+            read_only, destructive, idempotent = TOOL_HINTS[tool_name]
             hints = ToolAnnotations(
                 readOnlyHint=read_only,
                 destructiveHint=None if read_only else destructive,
                 idempotentHint=idempotent,
                 openWorldHint=False,
             )
-            return mcp.tool(annotations=hints)(fn)
+            is_mutator = tool_name in MUTATOR_TOOLS
+            if inspect.iscoroutinefunction(fn):
+
+                @functools.wraps(fn)
+                async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
+                    consume_pending_profile_reload()
+                    start = time.monotonic()
+                    status = "ok"
+                    policy_snap = try_current_policy()
+                    actor = _audit_actor(kwargs)
+                    try:
+                        out = await fn(*args, **kwargs)
+                    except SecretFound:
+                        status = "error"
+                        await _record_audit(
+                            action="secret_blocked",
+                            tool_name=tool_name,
+                            policy=policy_snap,
+                            actor_bot=actor,
+                            detail="SecretFound",
+                            best_effort=not is_mutator,
+                        )
+                        raise
+                    except BaseException as exc:
+                        status = "error"
+                        if _is_policy_denial(exc):
+                            await _record_audit(
+                                action="policy_denied",
+                                tool_name=tool_name,
+                                policy=policy_snap,
+                                actor_bot=actor,
+                                detail=str(exc)[:200],
+                                best_effort=not is_mutator,
+                            )
+                        raise
+                    else:
+                        if is_mutator or env("AUDIT_READS") == "1":
+                            out_scope = out.get("scope") if isinstance(out, dict) else None
+                            out_sens = out.get("sensitivity") if isinstance(out, dict) else None
+                            raw_proj = kwargs.get("project")
+                            scope_key = raw_proj if isinstance(raw_proj, str) and raw_proj.strip() else None
+                            await _record_audit(
+                                action="mutate" if is_mutator else "read",
+                                tool_name=tool_name,
+                                policy=policy_snap,
+                                actor_bot=actor,
+                                scope_name=out_scope if isinstance(out_scope, str) else None,
+                                scope_key=scope_key,
+                                sensitivity=out_sens if isinstance(out_sens, str) else None,
+                                target_ids=_audit_target_ids(tool_name, out),
+                                detail="dry_run" if kwargs.get("dry_run") else "",
+                                best_effort=not is_mutator,
+                            )
+                        return out
+                    finally:
+                        metrics.record_tool_call(tool_name, status, time.monotonic() - start)
+
+                return mcp.tool(annotations=hints)(wrapped_async)
+
+            @functools.wraps(fn)
+            def wrapped_sync(*args: Any, **kwargs: Any) -> Any:
+                consume_pending_profile_reload()
+                start = time.monotonic()
+                status = "ok"
+                policy_snap = try_current_policy()
+                actor = _audit_actor(kwargs)
+                try:
+                    out = fn(*args, **kwargs)
+                except SecretFound:
+                    status = "error"
+                    _write_audit_sync(
+                        action="secret_blocked",
+                        tool_name=tool_name,
+                        policy=policy_snap,
+                        actor_bot=actor,
+                        detail="SecretFound",
+                        best_effort=True,
+                    )
+                    raise
+                except BaseException as exc:
+                    status = "error"
+                    if _is_policy_denial(exc):
+                        _write_audit_sync(
+                            action="policy_denied",
+                            tool_name=tool_name,
+                            policy=policy_snap,
+                            actor_bot=actor,
+                            detail=str(exc)[:200],
+                            best_effort=True,
+                        )
+                    raise
+                else:
+                    if env("AUDIT_READS") == "1":
+                        _write_audit_sync(
+                            action="read",
+                            tool_name=tool_name,
+                            policy=policy_snap,
+                            actor_bot=actor,
+                            best_effort=True,
+                        )
+                    return out
+                finally:
+                    metrics.record_tool_call(tool_name, status, time.monotonic() - start)
+
+            return mcp.tool(annotations=hints)(wrapped_sync)
 
         return decorate
 
@@ -340,6 +567,7 @@ def _register_tools(
 
     async def health(request: Request) -> JSONResponse:
         assert verifier is not None  # registered for HTTP only, see below
+        consume_pending_profile_reload()
         # Without a valid Bearer token: liveness only (no counts by bot, sensitivity or queue).
         # ok is false when auth is degraded (for example the primary token is unreadable).
         body: dict[str, Any] = {
@@ -374,8 +602,90 @@ def _register_tools(
         data["database_present"] = body["database_present"]
         return JSONResponse(data)
 
+    async def livez(_request: Request) -> JSONResponse:
+        consume_pending_profile_reload()
+        return JSONResponse({"ok": True, "version": __version__})
+
+    def _probe_db() -> bool:
+        with store._read_scope():
+            row = store._conn.execute("SELECT 1").fetchone()
+        return row is not None and int(row[0]) == 1
+
+    async def readyz(_request: Request) -> JSONResponse:
+        assert verifier is not None
+        consume_pending_profile_reload()
+        ready = False
+        if bool(verifier.healthy) and not dbguard.database_missing(store.db_path):
+            try:
+                ready = bool(await _db_read(_probe_db))
+            except Exception:
+                ready = False
+        return JSONResponse(
+            {"ok": ready, "ready": ready, "version": __version__},
+            status_code=200 if ready else 503,
+        )
+
+    def _read_metrics_gauges() -> tuple[int, int]:
+        with store._read_scope():
+            row = store._conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE forgotten_at IS NULL"
+            ).fetchone()
+            total = int(row[0]) if row is not None else 0
+            missing = store._count_missing_embeddings()
+        return total, missing
+
+    async def metrics_endpoint(request: Request) -> Response:
+        assert verifier is not None
+        consume_pending_profile_reload()
+        if not settings.metrics_public:
+            header = request.headers.get("authorization", "")
+            scheme, _, bearer = header.partition(" ")
+            bearer = bearer.strip()
+            if scheme.lower() != "bearer" or not bearer:
+                metrics.record_auth_failure()
+                return JSONResponse({"error": "Authentication required"}, status_code=401)
+            access = await verifier.verify_token(bearer)
+            if access is None:
+                metrics.record_auth_failure()
+                return JSONResponse({"error": "Authentication required"}, status_code=401)
+            try:
+                policy = get_policy(access.client_id)
+            except RuntimeError:
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            if "stats" not in effective_tools(registered, policy):
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+        memories_total: int | None = None
+        embeddings_missing: int | None = None
+        if not dbguard.database_missing(store.db_path):
+            try:
+                memories_total, embeddings_missing = await _db_read(_read_metrics_gauges)
+            except Exception:
+                memories_total = None
+                embeddings_missing = None
+        payload = metrics.render_prometheus(
+            memories_total=memories_total,
+            embeddings_enabled=store.embeddings.enabled,
+            embeddings_missing=embeddings_missing,
+        )
+        return Response(payload, media_type="text/plain; version=0.0.4; charset=utf-8")
+
     if verifier is not None:
         mcp.custom_route("/health", methods=["GET"])(health)
+        mcp.custom_route("/livez", methods=["GET"])(livez)
+        mcp.custom_route("/readyz", methods=["GET"])(readyz)
+        mcp.custom_route("/metrics", methods=["GET"])(metrics_endpoint)
+        if getattr(settings, "console_enabled", False):
+            from recallkeeper_mcp.web_console import register_console_routes
+
+            register_console_routes(
+                mcp,
+                settings,
+                store,
+                verifier,
+                registered=registered,
+                db_read=_db_read,
+                db_write=_db_write,
+            )
 
     @tool()
     async def remember(
@@ -401,11 +711,18 @@ def _register_tools(
         provenance = strip_owner_words_if_needed(policy, provenance, source_bot, source_ref)
         _validate_content(content, settings)
         named = project is not None and bool(str(project).strip())
-        project = resolve_project(policy, project)
+        chosen_scope = (scope or "").strip().lower()
+        if chosen_scope == "team":
+            team_slug = enforce_team_access(policy, project)
+            project = f"team:{team_slug}" if team_slug is not None else None
+        else:
+            project = resolve_project(policy, project)
+            if chosen_scope == "project" and project is not None and project.startswith("team:"):
+                raise ScopeError("Use scope 'team' (not 'project') for team:<slug>.")
         session = parse_session(session)
         where = resolve_write_scope(
             scope,
-            project=project if named or (scope or "").strip().lower() == "project" else None,
+            project=project if named or chosen_scope in ("project", "team") else None,
             session=session,
             ttl_hours=ttl_hours,
             session_ttl_hours=settings.session_ttl_hours,
@@ -426,6 +743,7 @@ def _register_tools(
                 sensitivity=sensitivity,
                 client_id=policy.client_id,
                 write_scope=where,
+                principal=policy.principal,
             )
         return _flat(out)
 
@@ -597,6 +915,7 @@ def _register_tools(
             provenance=provenance,
             source_ref=source_ref,
             client_id=policy.client_id,
+            principal=policy.principal,
         )
         return _flat(out)
 
@@ -1117,7 +1436,9 @@ def install_sighup_reload(verifier: FileTokenVerifier) -> bool:
         return False
 
     def _on_sighup(_signum: int, _frame: Any) -> None:
+        # Async-signal-safe: only set flags; reloads run outside signal context.
         verifier.request_reload()
+        request_profile_reload()
 
     try:
         signal.signal(signal.SIGHUP, _on_sighup)

@@ -79,6 +79,25 @@ def run_upkeep(
                 store, today, now, dry_run=env("ENTITY_LEARNING") != "1"
             )),
         ]
+    retention_note_raw = env("RETENTION_NOTE_DAYS")
+    retention_event_raw = env("RETENTION_EVENT_DAYS")
+    has_retention = bool(
+        (retention_note_raw and retention_note_raw.strip())
+        or (retention_event_raw and retention_event_raw.strip())
+    )
+    if has_retention:
+        from recallkeeper_mcp.compliance import apply_retention_policy
+
+        jobs.append((
+            "retention",
+            lambda: apply_retention_policy(
+                store,
+                note_max_days=_parse_retention_days("RETENTION_NOTE_DAYS"),
+                event_max_days=_parse_retention_days("RETENTION_EVENT_DAYS"),
+                dry_run=dry_run,
+                today=today,
+            ),
+        ))
     for name, job in jobs:
         try:
             out[name] = job()
@@ -86,6 +105,16 @@ def run_upkeep(
             log.error("upkeep job %s failed (%s)", name, type(exc).__name__)
             out[name] = {"error": type(exc).__name__}
     return out
+
+
+def _parse_retention_days(name: str) -> int | None:
+    raw = env(name)
+    if raw is None or not raw.strip():
+        return None
+    days = int(raw.strip())
+    if days <= 0:
+        raise ValueError(f"RECALLKEEPER_{name} must be a positive integer")
+    return days
 
 
 def _owner_updates(store: MemoryStore, now: str | None) -> dict[str, Any]:

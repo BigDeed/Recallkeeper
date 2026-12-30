@@ -142,6 +142,16 @@ def _blank(value: str | None) -> bool:
     return not (value and value.strip())
 
 
+def _policy_principal(client_id: str) -> str | None:
+    from recallkeeper_mcp.client_policy import get_policy
+
+    try:
+        val = getattr(get_policy(client_id), "principal", None)
+    except Exception:  # noqa: BLE001 - unconfigured policy defaults to None
+        return None
+    return val if isinstance(val, str) and val.strip() else None
+
+
 class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaintenanceMixin):
     """The memory database with concurrent WAL readers and one serialized writer.
 
@@ -712,9 +722,6 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         else:
             apply_migrations(self._conn, self.db_path)
 
-
-
-
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         tags = json.loads(row["tags"]) if row["tags"] else []
         superseded = row["superseded_by"] is not None
@@ -793,6 +800,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         written_by: str | None = None,
         entity_link_source: str = "manual",
         write_scope: WriteScope | None = None,
+        principal: str | None = None,
     ) -> dict[str, Any]:
         """Store a memory and report what was actually stored.
 
@@ -814,25 +822,11 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             near_duplicate = self._near_duplicate_hint(content, vector, source_bot, client_id)
         with self._write_transaction():
             out = self._remember_detailed_in_tx(
-                content,
-                kind,
-                source_bot,
-                tags=tags,
-                subject=subject,
-                supersedes_id=supersedes_id,
-                created_at=created_at,
-                entities=entities,
-                provenance=provenance,
-                source_ref=source_ref,
-                enforce=enforce,
-                event_date=event_date,
-                sensitivity=sensitivity,
-                client_id=client_id,
-                vector=vector,
-                written_by=written_by,
-                entity_link_source=entity_link_source,
-                near_duplicate=near_duplicate,
-                write_scope=write_scope,
+                content, kind, source_bot, tags=tags, subject=subject, supersedes_id=supersedes_id,
+                created_at=created_at, entities=entities, provenance=provenance, source_ref=source_ref,
+                enforce=enforce, event_date=event_date, sensitivity=sensitivity, client_id=client_id,
+                vector=vector, written_by=written_by, entity_link_source=entity_link_source,
+                near_duplicate=near_duplicate, write_scope=write_scope, principal=principal,
             )
         return self._after_owner_write(out, source_bot, client_id)
 
@@ -914,6 +908,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         entity_link_source: str = "manual",
         near_duplicate: tuple[str, float] | None = None,
         write_scope: WriteScope | None = None,
+        principal: str | None = None,
     ) -> dict[str, Any]:
         if kind != "note":
             parse_kind(kind)
@@ -1083,6 +1078,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             # The token client that wrote the row (R3-b). Never shown to bots, only in history
             # for an owner-level viewer.
             "written_by": written_by or client_id,
+            "principal": principal if principal is not None else _policy_principal(client_id),
             "scope": where.scope,
             "scope_key": where.key,
             "expires_at": where.expires_at,
@@ -1144,19 +1140,14 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 if stag not in lowered_tags:
                     continue
                 if stag == "goal" and sens == "normal" and where.expires_at is None:
-                    # Strict subject match: blank matches only blank/NULL, non-blank matches exact normalized.
-                    goal_subj_filter = " AND LOWER(TRIM(COALESCE(m.subject, ''))) = ?"
                     prior = self._conn.execute(
-                        f"""
-                        SELECT m.id, m.kind, m.note, m.provenance, m.created_at FROM memories m
-                        WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL
-                          AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ?
-                          AND m.sensitivity = 'normal' AND m.expires_at IS NULL{goal_subj_filter}
-                          AND EXISTS (SELECT 1 FROM json_each(m.tags) je
-                                      WHERE LOWER(CAST(je.value AS TEXT)) = 'goal')
-                        ORDER BY m.created_at DESC, m.rowid DESC
-                        LIMIT 1
-                        """,
+                        "SELECT m.id, m.kind, m.note, m.provenance, m.created_at FROM memories m "
+                        "WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL "
+                        "AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ? "
+                        "AND m.sensitivity = 'normal' AND m.expires_at IS NULL "
+                        "AND LOWER(TRIM(COALESCE(m.subject, ''))) = ? "
+                        "AND EXISTS (SELECT 1 FROM json_each(m.tags) je WHERE LOWER(CAST(je.value AS TEXT)) = 'goal') "
+                        "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
                         (memory_id, where.key, subj_norm),
                     ).fetchone()
                     if prior is not None:
@@ -1169,10 +1160,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                         can_replace_governed = (not prior_governed) or (
                             decision.provenance == "owner_words" and may_replace_owner_rules(client_id)
                         )
-                        ts_dt = datetime.fromisoformat(ts)
-                        prior_dt = datetime.fromisoformat(prior["created_at"])
-                        # Live writes without created_at share 1s resolution (utc_now_iso), so
-                        # allow >= when created_at was omitted; explicit backfills require >.
+                        ts_dt, prior_dt = datetime.fromisoformat(ts), datetime.fromisoformat(prior["created_at"])
+                        # Live writes share 1s resolution (utc_now_iso), so allow >= when omitted; explicit backfills require >.
                         is_newer = ts_dt > prior_dt if explicit_created_at else ts_dt >= prior_dt
                         blocked = (
                             self._conn.execute(
@@ -1184,22 +1173,18 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                         if can_replace_governed and is_newer and not blocked:
                             self._mark_superseded(prior["id"], memory_id, bot, client_id)
                             write_receipt(
-                                self,
-                                "goal_superseded",
-                                f"A newer project goal in {where.key} replaced the previous active goal. "
-                                "The older goal is kept in history.",
+                                self, "goal_superseded",
+                                f"A newer project goal in {where.key} replaced the previous active goal. The older goal is kept in history.",
                                 memory_ids=[prior["id"], memory_id],
                                 ref={"old_id": prior["id"], "new_id": memory_id, "project": where.key},
                                 now=utc_now_iso(),
                             )
                             warnings.append(
-                                f"superseded prior active goal {prior['id']} in project {where.key!r} "
-                                "(undoable via receipts)"
+                                f"superseded prior active goal {prior['id']} in project {where.key!r} (undoable via receipts)"
                             )
                         else:
                             warnings.append(
-                                f"project {where.key!r} already has an active goal ({prior['id']}); "
-                                "call supersede if this replaces it"
+                                f"project {where.key!r} already has an active goal ({prior['id']}); call supersede if this replaces it"
                             )
                     continue
                 prior = self._conn.execute(
@@ -1472,6 +1457,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         provenance: str | None = None,
         source_ref: str | None = None,
         client_id: str = "fleet",
+        *,
+        principal: str | None = None,
     ) -> dict[str, Any]:
         old = self._conn.execute("SELECT * FROM memories WHERE id = ?", (old_id,)).fetchone()
         require_bot(source_bot)  # validates the id; the slug is not needed here
@@ -1484,24 +1471,18 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         check_no_secrets(new_content, use_subject, " ".join(parse_tags(use_tags)))
         check_no_secrets(source_ref, cards=False)
         vector = self._embed_foreground(new_content)  # before BEGIN IMMEDIATE
+        use_principal = (
+            principal
+            if principal is not None
+            else (_policy_principal(client_id) or old["principal"])
+        )
         with self._write_transaction():
             out = self._remember_detailed_in_tx(
-                new_content,
-                use_kind,
-                source_bot,
-                tags=use_tags,
-                subject=use_subject,
-                provenance=provenance,
-                source_ref=source_ref,
-                sensitivity=old["sensitivity"],
-                supersedes_id=old_id,
-                client_id=client_id,
-                skip_secret_check=True,
-                # Linked inside the write, so a merge reports the inherited links it adds.
-                inherit_entities_from=old_id,
-                vector=vector,
-                # The new version stays where the old one was (and expires when it would have).
-                write_scope=WriteScope.from_row(old),
+                new_content, use_kind, source_bot, tags=use_tags, subject=use_subject,
+                provenance=provenance, source_ref=source_ref, sensitivity=old["sensitivity"],
+                supersedes_id=old_id, client_id=client_id, skip_secret_check=True,
+                inherit_entities_from=old_id, vector=vector,
+                write_scope=WriteScope.from_row(old), principal=use_principal,
             )
         return self._after_owner_write(out, source_bot, client_id)
 
@@ -1527,12 +1508,14 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         may_reject = rejected and owner_level(client_id)
         with self._write_transaction():
             row = self._conn.execute(
-                "SELECT id, sensitivity, source_bot, content, subject, content_hash, forgotten_at, tags "
+                "SELECT id, sensitivity, source_bot, content, subject, content_hash, forgotten_at, tags, legal_hold "
                 "FROM memories WHERE id = ?",
                 (memory_id,),
             ).fetchone()
             if not row or not self._can_view(row, source_bot, client_id):
                 raise ValueError(f"Memory not found: {memory_id}")
+            if row["legal_hold"]:
+                raise ValueError(f"Memory {memory_id} is under legal hold and cannot be deleted")
             now = utc_now_iso()
             if may_reject:
                 from recallkeeper_mcp.rejections import reject
@@ -1574,8 +1557,12 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             try:
                 with self._write_transaction():
                     row = self._conn.execute(
-                        "SELECT superseded_by FROM memories WHERE id = ?", (memory_id,)
+                        "SELECT superseded_by, legal_hold FROM memories WHERE id = ?", (memory_id,)
                     ).fetchone()
+                    if row is not None and row["legal_hold"]:
+                        raise ValueError(
+                            f"Memory {memory_id} is under legal hold and cannot be deleted"
+                        )
                     successor = row["superseded_by"] if row else None
                     if successor == memory_id:
                         successor = None
@@ -1705,7 +1692,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             if key == cc.get("scoped_key"):
                 return bool(cc["scoped_value"])
         row = self._conn.execute(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE scope IN ('private', 'project', 'session'))"
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE scope IN ('team', 'private', 'project', 'session'))"
             " OR EXISTS(SELECT 1 FROM memories WHERE expires_at IS NOT NULL)"
         ).fetchone()
         value = bool(row[0])
@@ -1715,15 +1702,16 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
 
     @contextmanager
     def _narrowed_to(self, where: WriteScope | None) -> Iterator[None]:
-        """Read in the project or session a write goes to, so its duplicate checks see the
-        rows of that scope even when the caller set no call scope."""
-        if where is None or where.scope not in ("project", "session"):
+        """Read in the team, project or session a write goes to, so its duplicate checks see
+        the rows of that scope even when the caller set no call scope."""
+        if where is None or where.scope not in ("team", "project", "session"):
             yield
             return
         now = current_call_scope()
         project = where.key if where.scope == "project" else now.project
         session = where.key if where.scope == "session" else now.session
-        with call_scope(project, session):
+        team = where.key if where.scope == "team" else now.team
+        with call_scope(project, session, team):
             yield
 
     def _same_scope_sql(self, where: WriteScope, bot: str) -> tuple[str, list[Any]]:
@@ -1738,14 +1726,19 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         return sql, params
 
     def _check_write_scope(self, where: WriteScope, client_id: str) -> None:
-        """A project write needs a token allowed that project (the tool checks this first)."""
-        if where.scope != "project":
-            return
-        from recallkeeper_mcp.visibility import _projects_of
+        """A project or team write needs a token allowed that scope (the tool checks this first)."""
+        if where.scope == "project":
+            from recallkeeper_mcp.visibility import _projects_of
 
-        allowed = _projects_of(client_id)
-        if allowed is not None and where.key not in allowed:
-            raise ScopeError(f"This token may not write to project {where.key!r}.")
+            allowed = _projects_of(client_id)
+            if allowed is not None and where.key not in allowed:
+                raise ScopeError(f"This token may not write to project {where.key!r}.")
+        elif where.scope == "team":
+            from recallkeeper_mcp.visibility import _teams_of
+
+            allowed_teams = _teams_of(client_id)
+            if allowed_teams is not None and where.key not in allowed_teams:
+                raise ScopeError(f"This token may not write to team {where.key!r}.")
 
     @_read_locked
     def count_expired_due(self, now: str | None = None) -> int:
@@ -1753,7 +1746,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         stamp = now or utc_now_iso()
         row = self._conn.execute(
             "SELECT COUNT(*) FROM memories "
-            "WHERE forgotten_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?",
+            "WHERE forgotten_at IS NULL AND legal_hold = 0 AND expires_at IS NOT NULL AND expires_at <= ?",
             (stamp,),
         ).fetchone()
         return int(row[0] or 0) if row is not None else 0
@@ -1766,7 +1759,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             cur = self._conn.execute(
                 "UPDATE memories SET forgotten_at = ?, forget_reason = 'expired', "
                 "forget_source_bot = 'system' "
-                "WHERE forgotten_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?",
+                "WHERE forgotten_at IS NULL AND legal_hold = 0 AND expires_at IS NOT NULL AND expires_at <= ?",
                 (stamp, stamp),
             )
             return int(cur.rowcount or 0)

@@ -118,14 +118,15 @@ def test_snapshot_cow_via_two_conn_refresh_sync(tmp_path: Path) -> None:
 
 
 def test_store_init_migrate_true_refuses_newer_schema_without_mutation(tmp_path: Path) -> None:
-    """SL-2: opening a v11 DB with migrate=True must not switch to WAL or create objects."""
-    db = tmp_path / "v11.db"
+    """SL-2: opening a future-schema DB with migrate=True must not switch to WAL or create objects."""
+    future_ver = max(m[0] for m in migrations.MIGRATIONS) + 1
+    db = tmp_path / f"v{future_ver}.db"
     conn = sqlite3.connect(str(db))
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)"
     )
-    for v in range(1, 12):
+    for v in range(1, future_ver + 1):
         conn.execute(
             "INSERT INTO schema_migrations VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
             (v, f"m{v}"),

@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Mapping
 
-SCOPES = ("shared", "private", "project", "session")
+SCOPES = ("shared", "team", "private", "project", "session")
 SHARED = "shared"
 
 # Session memory expires this many hours after it is written unless the write says otherwise
@@ -72,6 +72,23 @@ def parse_project(value: str | None, field: str = "project") -> str | None:
     if value is None or not str(value).strip():
         return None
     name = str(value).strip().lower()
+    if not _PROJECT_RE.fullmatch(name):
+        raise ScopeError(
+            f"Invalid {field} {value!r}: use lowercase letters, digits, '.', '-' and '_', "
+            "1 to 64 characters, starting with a letter or digit."
+        )
+    return name
+
+
+def parse_team(value: str | None, field: str = "team") -> str | None:
+    """A team name: lowercase letters, digits, dot, dash and underscore, up to 64."""
+    if value is None or not str(value).strip():
+        return None
+    name = str(value).strip().lower()
+    if name == "team:":
+        raise ScopeError(
+            f"Invalid {field} {value!r}: team name after 'team:' must not be empty."
+        )
     if not _PROJECT_RE.fullmatch(name):
         raise ScopeError(
             f"Invalid {field} {value!r}: use lowercase letters, digits, '.', '-' and '_', "
@@ -132,7 +149,7 @@ class WriteScope:
     def __post_init__(self) -> None:
         if self.scope not in SCOPES:
             raise ScopeError(f"Unknown scope {self.scope!r}.")
-        if self.scope in ("project", "session") and not self.key:
+        if self.scope in ("team", "project", "session") and not self.key:
             raise ScopeError(f"scope {self.scope} needs a {self.scope} name.")
         if self.scope in (SHARED, "private") and self.key is not None:
             raise ScopeError(f"scope {self.scope} takes no project or session name.")
@@ -157,13 +174,28 @@ def resolve_write_scope(
     expires after `ttl_hours` (default `session_ttl_hours`); any other write expires only when
     it asks to.
     """
-    chosen = parse_scope(scope) or ("project" if project else SHARED)
+    raw_scope = parse_scope(scope)
+    proj_text = project.strip() if isinstance(project, str) else None
+    is_team_shorthand = proj_text is not None and proj_text.lower().startswith("team:")
+    chosen = raw_scope or ("team" if is_team_shorthand else ("project" if project else SHARED))
     hours = parse_ttl_hours(ttl_hours)
     if chosen == "session" and hours is None:
         hours = session_ttl_hours
-    key = {"project": project, "session": session}.get(chosen)
-    if chosen in ("project", "session") and not key:
-        raise ScopeError(f"scope {chosen} needs the {chosen} argument.")
+    if chosen == "team":
+        if is_team_shorthand and proj_text is not None:
+            suffix = proj_text[5:]
+            if not suffix.strip():
+                raise ScopeError(
+                    "Invalid team 'team:': team name after 'team:' must not be empty."
+                )
+            key = parse_team(suffix)
+        else:
+            key = parse_team(project)
+    else:
+        key = {"project": project, "session": session}.get(chosen)
+    if chosen in ("team", "project", "session") and not key:
+        arg = "project" if chosen == "team" else chosen
+        raise ScopeError(f"scope {chosen} needs the {arg} argument.")
     expires = expiry_after(hours, now) if hours is not None else None
     return WriteScope(chosen, key, expires)
 
@@ -173,10 +205,11 @@ def resolve_write_scope(
 
 @dataclass(frozen=True)
 class CallScope:
-    """The project and session a tool call works in (None: not in one)."""
+    """The project, session and team a tool call works in (None: not in one)."""
 
     project: str | None = None
     session: str | None = None
+    team: str | None = None
 
 
 _call_scope: contextvars.ContextVar[CallScope] = contextvars.ContextVar(
@@ -189,9 +222,29 @@ def current_call_scope() -> CallScope:
 
 
 @contextmanager
-def call_scope(project: str | None = None, session: str | None = None) -> Iterator[CallScope]:
-    """Run reads in a project and session. The MCP wrappers set it; tests may too."""
-    value = CallScope(parse_project(project), parse_session(session))
+def call_scope(
+    project: str | None = None,
+    session: str | None = None,
+    team: str | None = None,
+) -> Iterator[CallScope]:
+    """Run reads in a project, session and/or team. The MCP wrappers set it; tests may too."""
+    parsed_project: str | None = None
+    parsed_team = parse_team(team)
+    proj_text = project.strip() if isinstance(project, str) else None
+    if proj_text is not None and proj_text.lower().startswith("team:"):
+        if parsed_team is not None:
+            raise ScopeError(
+                "Cannot combine 'team:' project shorthand with an explicit team argument."
+            )
+        suffix = proj_text[5:]
+        if not suffix.strip():
+            raise ScopeError(
+                "Invalid team 'team:': team name after 'team:' must not be empty."
+            )
+        parsed_team = parse_team(suffix)
+    else:
+        parsed_project = parse_project(project)
+    value = CallScope(parsed_project, parse_session(session), parsed_team)
     token = _call_scope.set(value)
     try:
         yield value
@@ -228,9 +281,13 @@ class ScopeRule:
     owner: bool = False
     projects: frozenset[str] | None = None
     call: CallScope = CallScope()
+    teams: frozenset[str] | None = None
 
     def _project_allowed(self, key: str | None) -> bool:
         return key is not None and (self.projects is None or key in self.projects)
+
+    def _team_allowed(self, key: str | None) -> bool:
+        return key is not None and (self.teams is None or key in self.teams)
 
     def allows(self, row: Mapping[str, Any], now: str) -> bool:
         """Access for one row (lookups by id). Narrowing is for listings only."""
@@ -240,6 +297,8 @@ class ScopeRule:
         scope = scope_of(row)
         if scope == SHARED:
             return True
+        if scope == "team":
+            return self._team_allowed(row_get(row, "scope_key"))
         author = row_get(row, "source_bot")
         mine = self.owner or (author is not None and author in self.readers)
         if scope in ("private", "session"):
@@ -263,6 +322,20 @@ class ScopeRule:
         if project is not None and self._project_allowed(project):
             parts.append(f"({a}.scope = 'project' AND {a}.scope_key = ?)")
             params.append(project)
+        allowed_teams: set[str] = set()
+        if self.call.team is not None and self._team_allowed(self.call.team):
+            allowed_teams.add(self.call.team)
+        if project is not None and self._project_allowed(project):
+            from recallkeeper_mcp.site_profile import current_profile
+
+            for team_slug in current_profile().teams_for_project(project):
+                if self._team_allowed(team_slug):
+                    allowed_teams.add(team_slug)
+        if allowed_teams:
+            ordered_teams = sorted(allowed_teams)
+            marks = ",".join("?" * len(ordered_teams))
+            parts.append(f"({a}.scope = 'team' AND {a}.scope_key IN ({marks}))")
+            params.extend(ordered_teams)
         session = self.call.session
         if session is not None and (self.owner or self.readers):
             if self.owner:

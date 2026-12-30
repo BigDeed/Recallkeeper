@@ -12,36 +12,62 @@ where `recallkeeper bot-add` and `recallkeeper init` write them.
 from __future__ import annotations
 
 import re
+import threading
 
-from recallkeeper_mcp.site_profile import PROFILE
+from recallkeeper_mcp.site_profile import SiteProfile, current_profile
+
+_LOCK = threading.RLock()
 
 # slug -> (display name, extra aliases). The slug and the display name are always aliases.
-REGISTRY: dict[str, tuple[str, tuple[str, ...]]] = PROFILE.registry()
+REGISTRY: dict[str, tuple[str, tuple[str, ...]]] = current_profile().registry()
 
 
 def _norm(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", value.strip().lower()).strip("-")
 
 
-_ALIASES: dict[str, str] = {}
-for _slug, (_display, _extra) in REGISTRY.items():
-    for _name in (_slug, _display, *_extra):
-        _ALIASES[_norm(_name)] = _slug
+def _build_aliases(reg: dict[str, tuple[str, tuple[str, ...]]]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for slug, (display, extra) in reg.items():
+        for name in (slug, display, *extra):
+            aliases[_norm(name)] = slug
+    return aliases
+
+
+_ALIASES: dict[str, str] = _build_aliases(REGISTRY)
 
 # Slugs this bot was stored under before the rename. Read paths match these as well as the
 # current slug, so old rows stay visible to their author and to a privileged viewer.
 LEGACY_AUTHOR_ALIASES: dict[str, tuple[str, ...]] = {"recallkeeper": ("neuralink",)}
 
 
+def refresh_registry(profile: SiteProfile) -> None:
+    """Update REGISTRY and alias lookup in place from `profile` without emptying REGISTRY."""
+    new_reg = profile.registry()
+    new_aliases = _build_aliases(new_reg)
+    with _LOCK:
+        stale = [k for k in REGISTRY if k not in new_reg]
+        REGISTRY.update(new_reg)
+        for k in stale:
+            del REGISTRY[k]
+        stale_aliases = [k for k in _ALIASES if k not in new_aliases]
+        _ALIASES.update(new_aliases)
+        for k in stale_aliases:
+            del _ALIASES[k]
+
+
 def valid_ids() -> list[str]:
-    return sorted(REGISTRY)
+    with _LOCK:
+        return sorted(REGISTRY)
 
 
 def canonical_bot(value: str | None) -> str | None:
     """Return the canonical slug for a known id or alias, else None."""
     if value is None:
         return None
-    return _ALIASES.get(_norm(value))
+    key = _norm(value)
+    with _LOCK:
+        return _ALIASES.get(key)
 
 
 def require_bot(value: str | None, field: str = "source_bot") -> str:
@@ -70,7 +96,9 @@ def author_match_slugs(bot: str) -> list[str]:
 
 
 def registry_listing() -> list[dict[str, object]]:
-    privileged = PROFILE.privileged_viewers()
+    privileged = current_profile().privileged_viewers()
+    with _LOCK:
+        items = sorted(REGISTRY.items())
     return [
         {
             "id": slug,
@@ -78,5 +106,5 @@ def registry_listing() -> list[dict[str, object]]:
             "aliases": sorted({_norm(a) for a in (display, *extra)} - {slug}),
             "privileged": slug in privileged,
         }
-        for slug, (display, extra) in sorted(REGISTRY.items())
+        for slug, (display, extra) in items
     ]

@@ -39,10 +39,10 @@ _TOKEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 _KEYWORD = re.compile(
-    r"\b(?P<key>passwords?|passwd|pwd|pw|passphrase|passcode|pin|secret|api[ _-]?key|"
+    r"\b(?=(?P<key>passwords?|passwd|pwd|pw|passphrase|passcode|pin|secret|api[ _-]?key|"
     r"access[ _-]?token|auth[ _-]?token|client[ _-]?secret|token)\b"
     r"(?:['\"`]?[ \t]*[:=][ \t\r\n]*|[ \t]+is[ \t\r\n]+)"
-    r"['\"`]?(?P<val>[^\s'\"`,;}]+)",
+    r"['\"`]?(?P<val>[^\s'\"`,;}]+))",
     re.IGNORECASE,
 )
 _CARD = re.compile(r"(?<![\d.\-])\d(?:[ \-.]?\d){12,18}(?![\d.\-])")
@@ -82,6 +82,11 @@ def find_secret(text: str, *, cards: bool = True) -> str | None:
     card numbers are still rejected.
     """
     for label, pattern in _TOKEN_PATTERNS:
+        if pattern.search(text):
+            return label
+    from recallkeeper_mcp.site_profile import current_profile
+
+    for label, pattern in current_profile().dlp_patterns:
         if pattern.search(text):
             return label
     for m in _KEYWORD.finditer(text):

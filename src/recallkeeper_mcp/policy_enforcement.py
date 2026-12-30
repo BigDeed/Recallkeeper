@@ -148,16 +148,18 @@ def strip_owner_words_if_needed(
     source_ref: str | None = None,
 ) -> str | None:
     """The provenance a write keeps under the token's policy. owner_words needs a token that
-    may write the owner's words (owner_words), or one that may quote the owner (owner_quotes)
-    together with a non-blank source_ref. Anything else is stored as bot_inferred."""
+    may write the owner's words (owner_words, or role admin/approver with write), or one that
+    may quote the owner (owner_quotes) together with a non-blank source_ref. Anything else is
+    stored as bot_inferred."""
+    may_owner = bool(policy.owner_words or (policy.write and policy.role in ("admin", "approver")))
     provenance = normalize_provenance(provenance)
     if provenance is None or not str(provenance).strip():
         if source_bot is not None:
             bot = require_bot(source_bot, "source_bot")
-            if default_provenance(bot) == "owner_words" and not policy.owner_words:
+            if default_provenance(bot) == "owner_words" and not may_owner:
                 return "bot_inferred"
         return None
-    if provenance == "owner_words" and not policy.owner_words:
+    if provenance == "owner_words" and not may_owner:
         if policy.owner_quotes and isinstance(source_ref, str) and source_ref.strip():
             return provenance
         return "bot_inferred"
@@ -172,14 +174,40 @@ def begin_tool(tool_name: str, *, write: bool = False) -> ClientPolicy:
         enforce_write(policy, tool_name)
     return policy
 
+def enforce_team_access(policy: ClientPolicy, team: str | None) -> str | None:
+    """Validate `team` slug and enforce `policy.teams` when restricted."""
+    from recallkeeper_mcp.scopes import ScopeError, parse_team
+
+    if team is None or not str(team).strip():
+        return None
+    raw = str(team).strip().lower()
+    if raw.startswith("team:"):
+        raw = raw[5:]
+    if not raw:
+        raise ScopeError("Team name must not be empty.")
+    slug = parse_team(raw, "team")
+    if slug is not None and policy.teams is not None and slug not in policy.teams:
+        allowed = ", ".join(sorted(policy.teams)) or "none"
+        raise ValueError(
+            f"Token client {policy.client_id!r} may not use team {slug!r}; "
+            f"allowed teams: {allowed}."
+        )
+    return slug
+
+
 def resolve_project(policy: ClientPolicy, project: str | None) -> str | None:
     """The project a call works in: the one it names, else the token's only project.
 
-    A token limited to projects (its policy's `projects`) may only name those. Fails before
-    any read or write, so a refused project never shows whether it has memories.
+    Values starting with ``team:`` validate against ``policy.teams`` instead of
+    ``policy.projects``. A token limited to projects (its policy's `projects`) may only
+    name those. Fails before any read or write, so a refused project or team never shows
+    whether it has memories.
     """
     from recallkeeper_mcp.scopes import parse_project
 
+    if project is not None and str(project).strip().lower().startswith("team:"):
+        slug = enforce_team_access(policy, project)
+        return f"team:{slug}" if slug is not None else None
     name = parse_project(project) or policy.default_project
     if name is not None and policy.projects is not None and name not in policy.projects:
         allowed = ", ".join(sorted(policy.projects)) or "none"

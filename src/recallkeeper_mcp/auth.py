@@ -5,11 +5,17 @@ import logging
 import os
 import secrets
 import stat
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import anyio.to_thread
 from mcp.server.auth.provider import AccessToken
+
+if TYPE_CHECKING:
+    from recallkeeper_mcp.oidc_auth import OidcVerifier
 
 from recallkeeper_mcp.client_policy import (
     ClientPolicy,
@@ -148,9 +154,18 @@ class FileTokenVerifier:
     assignment, so a request sees either the old or the new state, never a mix.
     """
 
-    def __init__(self, token_file: Path, tokens_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        token_file: Path,
+        tokens_dir: Path | None = None,
+        *,
+        oidc_verifier: OidcVerifier | None = None,
+    ) -> None:
         self.token_file = token_file
         self.tokens_dir = tokens_dir
+        self._oidc_verifier = oidc_verifier
+        self._oidc_lock = threading.Lock()
+        self._oidc_policies: dict[str, tuple[ClientPolicy, float]] = {}
         self._force = False
         self._state = self._load()
         self._next_check = _now() + RELOAD_INTERVAL_SECONDS
@@ -316,11 +331,38 @@ class FileTokenVerifier:
         # Store worker threads do call get_policy(), so server.py pins each call's policy
         # snapshot via client_policy.pin_policy() to avoid mid-flight removals or policy flips.
         self._state = new_state  # atomic swap
-        install_policies(new_state.policies)
+        install_policies(self._merged_policies(new_state.policies))
         logger.info(
             "Token files reloaded: %d client(s), healthy=%s", len(new_state.policies), new_state.healthy
         )
         return True
+
+    def _merged_policies(self, static_policies: dict[str, ClientPolicy]) -> dict[str, ClientPolicy]:
+        now = time.time()
+        with self._oidc_lock:
+            expired = [cid for cid, (_pol, exp) in self._oidc_policies.items() if exp <= now]
+            for cid in expired:
+                del self._oidc_policies[cid]
+            if not self._oidc_policies:
+                return static_policies
+            merged = dict(static_policies)
+            for cid, (pol, _exp) in self._oidc_policies.items():
+                if cid not in merged:
+                    merged[cid] = pol
+            return merged
+
+    def _remember_oidc_policy(self, policy: ClientPolicy, expires_at: int | None) -> None:
+        exp = float(expires_at) if expires_at is not None else time.time() + 300.0
+        now = time.time()
+        with self._oidc_lock:
+            expired = [cid for cid, (_pol, ts) in self._oidc_policies.items() if ts <= now]
+            for cid in expired:
+                del self._oidc_policies[cid]
+            while len(self._oidc_policies) >= 1024 and policy.client_id not in self._oidc_policies:
+                oldest = min(self._oidc_policies, key=lambda cid: self._oidc_policies[cid][1])
+                del self._oidc_policies[oldest]
+            self._oidc_policies[policy.client_id] = (policy, exp)
+        install_policies(self._merged_policies(self._state.policies))
 
     @property
     def healthy(self) -> bool:
@@ -377,6 +419,15 @@ class FileTokenVerifier:
                     client_id=client_id,
                     scopes=[],
                 )
+        if self._oidc_verifier is not None:
+            from recallkeeper_mcp.oidc_auth import looks_like_jwt
+
+            if looks_like_jwt(token):
+                verified = await anyio.to_thread.run_sync(self._oidc_verifier.verify_jwt, token)
+                if verified is not None:
+                    access, policy = verified
+                    self._remember_oidc_policy(policy, access.expires_at)
+                    return access
         return None
 
 

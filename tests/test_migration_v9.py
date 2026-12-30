@@ -34,6 +34,7 @@ def _v8_file_with_old_spelling(db: Path, emb: EmbeddingService) -> dict[str, str
                 source_ref="file:/notes/home.md",
             ),
         }
+        rollback_migration(store._conn, 11)
         rollback_migration(store._conn, 10)
         rollback_migration(store._conn, 9)
         with store._write_transaction():
@@ -58,7 +59,7 @@ def test_up_renames_the_old_spelling_and_down_restores_it(
     store = MemoryStore(db, disabled_embeddings)
     try:
         conn = store._conn
-        assert applied_versions(conn)[-1] == 10
+        assert applied_versions(conn)[-1] == 11
         after_up = _provenances(conn)
         assert after_up[ids["rule"]] == "owner_words"
         assert after_up[ids["note"]] == "bot_inferred"
@@ -69,6 +70,7 @@ def test_up_renames_the_old_spelling_and_down_restores_it(
         assert [r["id"] for r in rules] == [ids["rule"]]
         assert rules[0]["provenance"] == "owner_words"
 
+        rollback_migration(conn, 11)
         rollback_migration(conn, 10)
 
         rollback_migration(conn, 9)
@@ -94,6 +96,7 @@ def test_a_new_database_has_nothing_to_rename(store: MemoryStore) -> None:
     conn = store._conn
     assert conn.execute("SELECT COUNT(*) FROM legacy_provenance").fetchone()[0] == 0
     before = _provenances(conn)
+    rollback_migration(conn, 11)
     rollback_migration(conn, 10)
     rollback_migration(conn, 9)
     assert _provenances(conn) == before  # no old spelling was recorded, so nothing is put back
@@ -108,6 +111,7 @@ def test_up_refuses_to_guess(
     try:
         conn = store._conn
         ids = [store.remember(f"Fact number {i} about the shed", "fact", "juno") for i in range(len(values))]
+        rollback_migration(conn, 11)
         rollback_migration(conn, 10)
         rollback_migration(conn, 9)
         with store._write_transaction():

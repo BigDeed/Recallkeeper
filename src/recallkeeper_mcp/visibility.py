@@ -107,6 +107,18 @@ def _projects_of(client_id: str) -> frozenset[str] | None:
         raise
 
 
+def _teams_of(client_id: str) -> frozenset[str] | None:
+    """The teams a token may read (None: any). Fleet without an installed policy: any."""
+    from recallkeeper_mcp.client_policy import get_policy
+
+    try:
+        return getattr(get_policy(client_id), "teams", None)
+    except RuntimeError:
+        if client_id == FLEET_CLIENT_ID:
+            return None
+        raise
+
+
 def _rule_for(bot: str | None, client_id: str) -> ScopeRule:
     readers = tuple(author_match_slugs(bot)) if bot is not None else ()
     return ScopeRule(
@@ -114,6 +126,7 @@ def _rule_for(bot: str | None, client_id: str) -> ScopeRule:
         owner=bot is not None and bot == PROFILE.owner_id,
         projects=_projects_of(client_id),
         call=current_call_scope(),
+        teams=_teams_of(client_id),
     )
 
 

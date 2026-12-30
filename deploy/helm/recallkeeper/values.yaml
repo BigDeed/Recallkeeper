@@ -1,0 +1,74 @@
+# Single-replica default because SQLite allows one active writer per volume.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/bigdeed/recallkeeper
+  tag: ""
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 47840
+
+persistence:
+  enabled: true
+  accessModes:
+    - ReadWriteOnce
+  size: 5Gi
+  storageClassName: ""
+  mountPath: /data
+
+# Optional existing Kubernetes Secret containing the primary bearer token.
+existingSecret: ""
+tokenSecretKey: token
+tokenMountPath: /run/secrets/recallkeeper/token
+
+# Set createSecret=true only if you want Helm to manage the Secret from tokenValue.
+createSecret: false
+tokenValue: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+env:
+  RECALLKEEPER_HOST: "0.0.0.0"
+  RECALLKEEPER_PORT: "47840"
+  RECALLKEEPER_TOOLSETS: "core"
+  FASTEMBED_CACHE_PATH: "/opt/fastembed_cache"
+  HF_HUB_OFFLINE: "1"
+
+livenessProbe:
+  initialDelaySeconds: 10
+  periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

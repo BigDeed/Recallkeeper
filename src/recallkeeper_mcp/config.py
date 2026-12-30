@@ -277,6 +277,19 @@ class Settings:
     allowed_origins: tuple[str, ...] = ()
     # Trust the rightmost X-Forwarded-For entry from a loopback peer (opt-in behind a reverse proxy).
     trust_proxy: bool = False
+    # Expose /metrics without a Bearer token (off by default; requires stats access otherwise).
+    metrics_public: bool = False
+    # Optional v0.5.0 Wave 3 settings (console UI, Postgres URL, webhook sink, OIDC SSO / CI JWT).
+    console_enabled: bool = False
+    database_url: str | None = None
+    webhook_url: str | None = None
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_jwks_file: Path | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret_file: Path | None = None
+    oidc_claim_map_file: Path | None = None
     # Lifetimes and the consent failure cap. Not environment variables: the HTTP server uses
     # these defaults, and tests pass shorter values on the Settings they build.
     oauth_access_ttl: int = 3600
@@ -375,7 +388,23 @@ def load_settings() -> Settings:
         oauth_owner_passphrase=env("OAUTH_OWNER_PASSPHRASE"),
         allowed_origins=_csv("ALLOWED_ORIGINS"),
         trust_proxy=_flag_on("TRUST_PROXY"),
+        metrics_public=_flag_on("METRICS_PUBLIC"),
+        console_enabled=_flag_on("CONSOLE"),
+        database_url=(env("DATABASE_URL") or "").strip() or None,
+        webhook_url=(env("WEBHOOK_URL") or "").strip() or None,
+        oidc_issuer=(env("OIDC_ISSUER") or "").strip() or None,
+        oidc_audience=(env("OIDC_AUDIENCE") or "").strip() or None,
+        oidc_jwks_url=(env("OIDC_JWKS_URL") or "").strip() or None,
+        oidc_jwks_file=_opt_path("OIDC_JWKS_FILE"),
+        oidc_client_id=(env("OIDC_CLIENT_ID") or "").strip() or None,
+        oidc_client_secret_file=_opt_path("OIDC_CLIENT_SECRET_FILE"),
+        oidc_claim_map_file=_opt_path("OIDC_CLAIM_MAP_FILE"),
     )
+
+
+def _opt_path(name: str) -> Path | None:
+    raw = (env(name) or "").strip()
+    return Path(raw).expanduser() if raw else None
 
 
 def _flag_on(name: str) -> bool:

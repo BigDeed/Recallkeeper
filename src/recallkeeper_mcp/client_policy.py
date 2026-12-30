@@ -18,8 +18,11 @@ _POLICY_KEYS = frozenset(
     {
         "allowed_bots", "owner_words", "owner_quotes", "quotes_replace_rules",
         "sensitivity_read", "write", "tools_denied", "projects", "toolsets",
+        "principal", "teams", "role",
     }
 )
+
+VALID_ROLES = ("admin", "approver", "member", "service")
 
 FLEET_CLIENT_ID = "fleet"
 
@@ -64,6 +67,10 @@ class ClientPolicy:
     # Toolset groups this token may see and call. None (key absent) inherits whatever the
     # server registered. A token can only narrow the server's registered tools, never expand them.
     toolsets: frozenset[str] | None = None
+    # Optional enterprise tenancy metadata: acting principal, allowed teams, and role.
+    principal: str | None = None
+    teams: frozenset[str] | None = None
+    role: str | None = None
 
     @property
     def allowed_tools(self) -> frozenset[str] | None:
@@ -134,7 +141,7 @@ def owner_level(client_id: str) -> bool:
         if client_id != FLEET_CLIENT_ID:
             return False
         policy = FLEET_DEFAULT
-    return bool(policy.owner_words and policy.write)
+    return bool(policy.write and (policy.owner_words or policy.role in ("admin", "approver")))
 
 
 def may_replace_owner_rules(client_id: str | None) -> bool:
@@ -260,6 +267,35 @@ def _parse_policy_body(
         toolsets: frozenset[str] | None = frozenset(toolsets_of(resolved))
     else:
         toolsets = base.toolsets if base is not None else None
+    if "principal" in data:
+        raw_principal = data["principal"]
+        if not isinstance(raw_principal, str) or not raw_principal.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_principal):
+            raise ValueError(f"Policy field 'principal' must be a non-empty string, got {raw_principal!r}")
+        principal: str | None = raw_principal.strip()
+    else:
+        principal = base.principal if base is not None else None
+    if "teams" in data:
+        from recallkeeper_mcp.scopes import ScopeError, parse_team
+
+        team_names = _str_list("teams", data["teams"])
+        try:
+            parsed_teams = frozenset(parse_team(n, "teams entry") or "" for n in team_names)
+        except ScopeError as exc:
+            raise ValueError(str(exc)) from None
+        if "" in parsed_teams:
+            raise ValueError("teams entries must not be blank")
+        teams: frozenset[str] | None = parsed_teams
+    else:
+        teams = base.teams if base is not None else None
+    if "role" in data:
+        raw_role = data["role"]
+        if not isinstance(raw_role, str) or raw_role.strip().lower() not in VALID_ROLES:
+            raise ValueError(
+                f"Policy field 'role' must be one of {', '.join(VALID_ROLES)}, got {raw_role!r}"
+            )
+        role: str | None = raw_role.strip().lower()
+    else:
+        role = base.role if base is not None else None
     return ClientPolicy(
         client_id=client_id,
         allowed_bots=allowed_bots,
@@ -271,6 +307,9 @@ def _parse_policy_body(
         owner_quotes=owner_quotes,
         quotes_replace_rules=quotes_replace_rules,
         toolsets=toolsets,
+        principal=principal,
+        teams=teams,
+        role=role,
     )
 
 
@@ -399,6 +438,9 @@ def policy_for_token_file(
                 owner_quotes=overlay.owner_quotes,
                 quotes_replace_rules=overlay.quotes_replace_rules,
                 toolsets=overlay.toolsets,
+                principal=overlay.principal,
+                teams=overlay.teams,
+                role=overlay.role,
             )
         return base
     if not sidecar.is_file():

@@ -42,6 +42,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,8 +61,10 @@ SERVER_BOT = "recallkeeper"
 GENERIC_BOT = "assistant"
 RESERVED_BOT_IDS = frozenset({SYSTEM_BOT, SERVER_BOT})
 ENTITY_TYPES = ("person", "thing", "org")
+PRINCIPAL_ROLES = ("admin", "approver", "member", "service")
 
 _SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_PROJECT_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 class ProfileError(ValueError):
@@ -86,6 +89,23 @@ class EntitySpec:
 
 
 @dataclass(frozen=True)
+class PrincipalSpec:
+    slug: str
+    name: str
+    role: str = "member"
+    teams: tuple[str, ...] = ()
+    projects: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TeamSpec:
+    slug: str
+    name: str
+    projects: tuple[str, ...] = ()
+    approvers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SiteProfile:
     owner_id: str = DEFAULT_OWNER_ID
     owner_name: str = DEFAULT_OWNER_NAME
@@ -94,7 +114,21 @@ class SiteProfile:
     bots: tuple[BotSpec, ...] = ()
     entities: tuple[EntitySpec, ...] = ()
     owner_words_aliases: tuple[str, ...] = ()
+    keep_words: tuple[str, ...] = ()
+    dlp_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
+    principals: tuple[PrincipalSpec, ...] = ()
+    teams: tuple[TeamSpec, ...] = ()
+    internal_words: tuple[str, ...] = ()
+    confidential_words: tuple[str, ...] = ()
+    restricted_words: tuple[str, ...] = ()
     path: Path | None = field(default=None, compare=False)
+
+    def teams_for_project(self, project: str) -> tuple[str, ...]:
+        """Sorted team slugs that list `project`."""
+        target = project.strip().lower()
+        if not target:
+            return ()
+        return tuple(sorted(t.slug for t in self.teams if target in t.projects))
 
     def registry(self) -> dict[str, tuple[str, tuple[str, ...]]]:
         """slug -> (display name, extra aliases) for every valid author id."""
@@ -157,9 +191,95 @@ def _unknown(table: str, data: dict[str, Any], allowed: set[str]) -> None:
         raise ProfileError(f"{table}: unknown keys {extra}")
 
 
+def _keep_words(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ProfileError("search.keep_words must be a list of lowercase word tokens")
+    words: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or not item
+            or any(ch.isspace() for ch in item)
+            or item != item.lower()
+            or not re.fullmatch(r"\w+", item)
+        ):
+            raise ProfileError(
+                "search.keep_words must be a list of non-empty lowercase word tokens"
+            )
+        words.append(item)
+    return tuple(dict.fromkeys(words))
+
+
+def _dlp_patterns(value: Any) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ProfileError("dlp.patterns must be a list of tables")
+    out: list[tuple[str, re.Pattern[str]]] = []
+    for i, entry in enumerate(value):
+        table = f"dlp.patterns[{i}]"
+        if not isinstance(entry, dict):
+            raise ProfileError(f"[{table}] must be a table")
+        _unknown(table, entry, {"label", "regex"})
+        label = _str(table, "label", entry.get("label"))
+        raw_regex = entry.get("regex")
+        if not isinstance(raw_regex, str) or not raw_regex:
+            raise ProfileError(f"{table}.regex must be a non-empty string")
+        try:
+            compiled = re.compile(raw_regex)
+        except re.error as exc:
+            raise ProfileError(f"{table}.regex is not a valid regex: {exc}") from None
+        if compiled.search("") is not None:
+            raise ProfileError(f"{table}.regex must not match an empty string")
+        out.append((label, compiled))
+    return tuple(out)
+
+
+def _project_tuple(table: str, key: str, value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ProfileError(f"{table}.{key} must be a list of project slugs")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not _PROJECT_SLUG.fullmatch(item.strip().lower()):
+            raise ProfileError(
+                f"{table}.{key}: invalid project {item!r}"
+            )
+        out.append(item.strip().lower())
+    return tuple(dict.fromkeys(out))
+
+
+def _slug_tuple(table: str, key: str, value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ProfileError(f"{table}.{key} must be a list of slugs")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ProfileError(f"{table}.{key} must be a list of slugs")
+        out.append(_slug(f"{table}.{key}", item.strip()))
+    return tuple(dict.fromkeys(out))
+
+
+def _classification_words(key: str, value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise ProfileError(f"classification.{key} must be a list of non-empty strings")
+    return tuple(dict.fromkeys(v.strip().lower() for v in value))
+
+
 def parse_profile(data: dict[str, Any], path: Path | None = None) -> SiteProfile:
     """Strictly turn parsed TOML into a profile. Unknown keys are errors, not ignored."""
-    _unknown("profile", data, {"owner", "bots", "entities", "compat"})
+    _unknown(
+        "profile",
+        data,
+        {"owner", "bots", "entities", "compat", "search", "dlp", "principals", "teams", "classification"},
+    )
 
     compat = data.get("compat", {})
     if not isinstance(compat, dict):
@@ -169,6 +289,30 @@ def parse_profile(data: dict[str, Any], path: Path | None = None) -> SiteProfile
     for alias in owner_words_aliases:
         if alias in ("owner_words", "bot_inferred", "imported"):
             raise ProfileError(f"compat.owner_words_aliases: {alias!r} is a current provenance value")
+
+    search = data.get("search", {})
+    if not isinstance(search, dict):
+        raise ProfileError("[search] must be a table")
+    _unknown("search", search, {"keep_words"})
+    keep_words = _keep_words(search.get("keep_words"))
+
+    dlp = data.get("dlp", {})
+    if not isinstance(dlp, dict):
+        raise ProfileError("[dlp] must be a table")
+    _unknown("dlp", dlp, {"patterns"})
+    dlp_patterns = _dlp_patterns(dlp.get("patterns"))
+
+    classification = data.get("classification", {})
+    if not isinstance(classification, dict):
+        raise ProfileError("[classification] must be a table")
+    _unknown("classification", classification, {"internal_words", "confidential_words", "restricted_words"})
+    internal_words = _classification_words("internal_words", classification.get("internal_words"))
+    confidential_words = _classification_words(
+        "confidential_words", classification.get("confidential_words")
+    )
+    restricted_words = _classification_words(
+        "restricted_words", classification.get("restricted_words")
+    )
 
     owner = data.get("owner", {})
     if not isinstance(owner, dict):
@@ -232,6 +376,48 @@ def parse_profile(data: dict[str, Any], path: Path | None = None) -> SiteProfile
             )
         )
 
+    principals_raw = data.get("principals", {})
+    if not isinstance(principals_raw, dict):
+        raise ProfileError("[principals] must be a table of tables")
+    principals: list[PrincipalSpec] = []
+    for slug, body in principals_raw.items():
+        table = f"principals.{slug}"
+        _slug(table, slug)
+        if not isinstance(body, dict):
+            raise ProfileError(f"[{table}] must be a table")
+        _unknown(table, body, {"name", "role", "teams", "projects"})
+        role = _str(table, "role", body.get("role", "member"))
+        if role not in PRINCIPAL_ROLES:
+            raise ProfileError(f"{table}.role must be one of {', '.join(PRINCIPAL_ROLES)}")
+        principals.append(
+            PrincipalSpec(
+                slug=slug,
+                name=_str(table, "name", body["name"]) if "name" in body else slug,
+                role=role,
+                teams=_slug_tuple(table, "teams", body.get("teams")),
+                projects=_project_tuple(table, "projects", body.get("projects")),
+            )
+        )
+
+    teams_raw = data.get("teams", {})
+    if not isinstance(teams_raw, dict):
+        raise ProfileError("[teams] must be a table of tables")
+    teams: list[TeamSpec] = []
+    for slug, body in teams_raw.items():
+        table = f"teams.{slug}"
+        _slug(table, slug)
+        if not isinstance(body, dict):
+            raise ProfileError(f"[{table}] must be a table")
+        _unknown(table, body, {"name", "projects", "approvers"})
+        teams.append(
+            TeamSpec(
+                slug=slug,
+                name=_str(table, "name", body["name"]) if "name" in body else slug,
+                projects=_project_tuple(table, "projects", body.get("projects")),
+                approvers=_str_tuple(table, "approvers", body.get("approvers")),
+            )
+        )
+
     profile = SiteProfile(
         owner_id=owner_id,
         owner_name=owner_name,
@@ -240,6 +426,13 @@ def parse_profile(data: dict[str, Any], path: Path | None = None) -> SiteProfile
         bots=tuple(bots),
         entities=tuple(entities),
         owner_words_aliases=owner_words_aliases,
+        keep_words=keep_words,
+        dlp_patterns=dlp_patterns,
+        principals=tuple(principals),
+        teams=tuple(teams),
+        internal_words=internal_words,
+        confidential_words=confidential_words,
+        restricted_words=restricted_words,
         path=path,
     )
     _check_aliases(profile)
@@ -391,6 +584,37 @@ def render_profile(profile: SiteProfile) -> str:
             lines.append(f"description = {_toml_str(ent.description)}")
     if profile.owner_words_aliases:
         lines += ["", "[compat]", f"owner_words_aliases = {_toml_list(profile.owner_words_aliases)}"]
+    if profile.keep_words:
+        lines += ["", "[search]", f"keep_words = {_toml_list(profile.keep_words)}"]
+    for label, pattern in profile.dlp_patterns:
+        lines += [
+            "",
+            "[[dlp.patterns]]",
+            f"label = {_toml_str(label)}",
+            f"regex = {_toml_str(pattern.pattern)}",
+        ]
+    for principal in profile.principals:
+        lines += ["", f"[principals.{principal.slug}]", f"name = {_toml_str(principal.name)}"]
+        if principal.role != "member":
+            lines.append(f"role = {_toml_str(principal.role)}")
+        if principal.teams:
+            lines.append(f"teams = {_toml_list(principal.teams)}")
+        if principal.projects:
+            lines.append(f"projects = {_toml_list(principal.projects)}")
+    for team in profile.teams:
+        lines += ["", f"[teams.{team.slug}]", f"name = {_toml_str(team.name)}"]
+        if team.projects:
+            lines.append(f"projects = {_toml_list(team.projects)}")
+        if team.approvers:
+            lines.append(f"approvers = {_toml_list(team.approvers)}")
+    if profile.internal_words or profile.confidential_words or profile.restricted_words:
+        lines += ["", "[classification]"]
+        if profile.internal_words:
+            lines.append(f"internal_words = {_toml_list(profile.internal_words)}")
+        if profile.confidential_words:
+            lines.append(f"confidential_words = {_toml_list(profile.confidential_words)}")
+        if profile.restricted_words:
+            lines.append(f"restricted_words = {_toml_list(profile.restricted_words)}")
     return "\n".join(lines) + "\n"
 
 
@@ -421,8 +645,53 @@ def with_bot(
     return updated
 
 
-# Read once at import. Every module that needs the owner, the bot registry, the privileged
-# viewers or the seed entities derives them from this one object.
+def _stat_key(path: Path) -> tuple[Path, int, int] | None:
+    resolved = path.resolve()
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (resolved, st.st_mtime_ns, st.st_size)
+
+
+_PROFILE_LOCK = threading.RLock()
+
+# Read at import, and atomically swappable via reload_profile().
 PROFILE: SiteProfile = load_profile()
 OWNER_ID: str = PROFILE.owner_id
 OWNER_ENTITY: str = PROFILE.owner_entity
+_PROFILE_STAT: tuple[Path, int, int] | None = (
+    _stat_key(PROFILE.path) if PROFILE.path is not None else None
+)
+
+
+def current_profile() -> SiteProfile:
+    """Return the currently active SiteProfile snapshot."""
+    with _PROFILE_LOCK:
+        return PROFILE
+
+
+def reload_profile(path: Path | None = None, *, force: bool = False) -> SiteProfile:
+    """Reload the profile if changed on disk (or when force=True), keeping last good on error."""
+    global PROFILE, OWNER_ID, OWNER_ENTITY, _PROFILE_STAT
+    target = path if path is not None else profile_path()
+    with _PROFILE_LOCK:
+        stat_now = _stat_key(target)
+        if not force and stat_now is not None and stat_now == _PROFILE_STAT:
+            return PROFILE
+        if stat_now is None:
+            if PROFILE.path is not None:
+                raise ProfileError(f"Profile file is missing: {target}")
+            if not force and _PROFILE_STAT is None:
+                return PROFILE
+        updated = load_profile(target)
+        if updated.path is None and PROFILE.path is not None:
+            raise ProfileError(f"Profile file is missing: {target}")
+        from recallkeeper_mcp import bots
+
+        bots.refresh_registry(updated)
+        PROFILE = updated
+        OWNER_ID = updated.owner_id
+        OWNER_ENTITY = updated.owner_entity
+        _PROFILE_STAT = stat_now
+        return PROFILE

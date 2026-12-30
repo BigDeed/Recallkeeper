@@ -137,22 +137,30 @@ _BOT_WORDS_KEPT_AS_KEYWORDS = frozenset(
 
 
 def _bot_name_words() -> frozenset[str]:
-    """Words of registered bot ids, display names and aliases: bot
-    names occur in a large share of memories, so they say little about a query's topic."""
-    from recallkeeper_mcp.bots import REGISTRY
+    """Words of registered bot ids, display names and aliases minus kept words."""
+    from recallkeeper_mcp.site_profile import current_profile
 
+    profile = current_profile()
+    kept = _BOT_WORDS_KEPT_AS_KEYWORDS | frozenset(profile.keep_words)
     words: set[str] = set()
-    for slug, (display, aliases) in REGISTRY.items():
+    for slug, (display, aliases) in profile.registry().items():
         for name in (slug, display, *aliases):
             words.update(re.findall(r"\w+", name.lower()))
-    return frozenset(words - _BOT_WORDS_KEPT_AS_KEYWORDS)
+    return frozenset(words - kept)
 
 
+_BASE_COMMON_WORDS = frozenset(
+    " ".join((_COMMON_GRAMMAR, _COMMON_NEGATORS, _COMMON_VERBS, _COMMON_SPANISH)).split()
+)
 _BOT_NAME_WORDS = _bot_name_words()
 
-RECALL_COMMON_WORDS = frozenset(
-    " ".join((_COMMON_GRAMMAR, _COMMON_NEGATORS, _COMMON_VERBS, _COMMON_SPANISH)).split()
-) | _BOT_NAME_WORDS
+RECALL_COMMON_WORDS = _BASE_COMMON_WORDS | _BOT_NAME_WORDS
+
+
+def _current_common_words() -> frozenset[str]:
+    """Common words combined with the active profile's bot names minus keep_words."""
+    return _BASE_COMMON_WORDS | _bot_name_words()
+
 
 # A contraction ending after an apostrophe ("what's", "don't", "I'd") says nothing about the
 # topic; it is dropped from the query before deciding real keywords. "O'Brien" is kept.
@@ -161,9 +169,10 @@ _CONTRACTION_ENDING = re.compile(r"(?<=\w)['\u2019](?:s|t|d|m|ll|re|ve)\b", re.I
 
 def _floor_words(query: str) -> list[str]:
     """The query words that may count as real keywords: lower case, no contraction endings,
-    not in RECALL_COMMON_WORDS, each once. Same \\w+ tokens as the keyword search."""
+    not in the active common words, each once. Same \\w+ tokens as the keyword search."""
+    common = _current_common_words()
     text = _CONTRACTION_ENDING.sub("", query.lower())
-    return [t for t in dict.fromkeys(re.findall(r"\w+", text)) if t not in RECALL_COMMON_WORDS]
+    return [t for t in dict.fromkeys(re.findall(r"\w+", text)) if t not in common]
 
 
 class StoreFtsMixin(_StoreMixinHost):
@@ -272,7 +281,7 @@ class StoreFtsMixin(_StoreMixinHost):
         skipped so they cannot create an existence side-channel."""
         from recallkeeper_mcp.site_profile import OWNER_ENTITY
 
-        bot_words = _BOT_NAME_WORDS
+        bot_words = _bot_name_words()
         text = _CONTRACTION_ENDING.sub("", query.lower())
         words = [t for t in dict.fromkeys(re.findall(r"\w+", text)) if t in bot_words]
         if not words:

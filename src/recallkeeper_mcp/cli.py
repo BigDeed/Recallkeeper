@@ -408,6 +408,9 @@ def cmd_token_issue(args: argparse.Namespace) -> int:
             owner_quotes=args.owner_quotes,
             quotes_replace_rules=args.quotes_replace_rules,
             toolsets=args.toolset,
+            principal=args.principal,
+            teams=args.team,
+            role=args.role,
         )
     except TokenError as exc:
         print(f"recallkeeper: {exc}", file=sys.stderr)
@@ -508,6 +511,144 @@ def cmd_oauth_revoke(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_log(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.compliance import list_audit_events, verify_audit_chain
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    settings = load_settings()
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    try:
+        if args.verify:
+            result = verify_audit_chain(store)
+            if args.json:
+                print(json.dumps(result))
+            elif result["ok"]:
+                print(f"Audit chain OK ({result['entries']} entries, head {result['head_hash']}).")
+            else:
+                print(
+                    f"Audit chain BROKEN at seq {result['broken_at_seq']}: {result['reason']}",
+                    file=sys.stderr,
+                )
+            return 0 if result["ok"] else 1
+        events = list_audit_events(
+            store, limit=args.limit, action=args.action, client_id=args.client_id
+        )
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps({"events": events}))
+        return 0
+    if not events:
+        print("No audit events.")
+        return 0
+    for ev in events:
+        print(
+            f"{ev.get('seq')}  {ev.get('ts')}  {ev.get('action')}  "
+            f"tool={ev.get('tool')}  client={ev.get('client_id')}  "
+            f"principal={ev.get('principal') or '-'}"
+        )
+    return 0
+
+
+def cmd_legal_hold(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.compliance import set_legal_hold
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    settings = load_settings()
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    try:
+        try:
+            out = set_legal_hold(
+                store,
+                args.memory_id,
+                hold=not args.clear,
+                reason=args.reason or "",
+                client_id="fleet",
+                actor_bot="system",
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(out))
+    else:
+        state = "cleared" if args.clear else "set"
+        print(f"Legal hold {state} on {out['id']}.")
+    return 0
+
+
+def cmd_purge_subject(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.compliance import purge_subject
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    settings = load_settings()
+    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    try:
+        try:
+            out = purge_subject(
+                store,
+                entity=args.entity,
+                principal=args.principal,
+                dry_run=not args.yes,
+                client_id="fleet",
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(out))
+    elif not args.yes:
+        print(f"Dry run (nothing deleted): {json.dumps(out)}. Re-run with --yes to purge.")
+    else:
+        print(f"Purged subject: {json.dumps(out)}")
+    return 0
+
+
+def cmd_sync_repo(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.repo_sync import sync_repo
+
+    if args.project and args.team:
+        print("recallkeeper: pass either --project or --team, not both.", file=sys.stderr)
+        return 2
+    settings = load_settings()
+    emb = _E(model_name="unused", enabled=False) if args.dry_run else EmbeddingService.create()
+    store = MemoryStore(settings.db_path, emb, recall_floor=settings.recall_floor, migrate=False)
+    try:
+        try:
+            res = sync_repo(
+                store,
+                args.path,
+                project=args.project,
+                team=args.team,
+                approve_decisions=bool(args.approve_decisions),
+                dry_run=bool(args.dry_run),
+                check_conflicts=bool(args.check_conflicts),
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        prefix = "Dry run: " if args.dry_run else ""
+        print(
+            f"{prefix}scanned {res['files_scanned']} file(s) from {res['repo']}: "
+            f"imported {res['imported']}, superseded {res['superseded']}, "
+            f"retired {res['retired']}, skipped {res['skipped']}, "
+            f"secrets_blocked {res['secrets_blocked']}, conflicts {len(res['conflicts'])}"
+        )
+    if args.check_conflicts and res["conflicts"]:
+        return 1
+    return 0
+
+
 # Commands that open the database. Each one is refused before it loads anything when the
 # database file is missing in a used folder (dbguard); MemoryStore checks again when it opens.
 # restore may create the file on purpose and is not listed; migrate checks the guard itself
@@ -515,6 +656,7 @@ def cmd_oauth_revoke(args: argparse.Namespace) -> int:
 DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
     "ingest-inbox", "export", "purge", "upkeep", "rejected",
+    "audit-log", "legal-hold", "purge-subject", "sync-repo",
 }
 
 # Commands that must not be stopped by the schema gate.
@@ -846,7 +988,66 @@ def main() -> None:
     issue.add_argument("--toolset", action="append", default=None, metavar="GROUP",
                        help="Limit offered tools to core plus this toolset group (repeatable, "
                        "or 'all'; default inherits server)")
+    issue.add_argument("--principal", default=None, metavar="ID",
+                       help="Principal identity bound to this token")
+    issue.add_argument("--team", action="append", default=None, metavar="SLUG",
+                       help="Team scope this token may access (repeatable)")
+    issue.add_argument("--role", default=None, choices=("admin", "approver", "member", "service"),
+                       help="Governance role for this token")
     issue.set_defaults(func=cmd_token_issue)
+
+    alog = sub.add_parser(
+        "audit-log",
+        help="List or verify the tamper-evident compliance access audit log",
+    )
+    alog.add_argument("--verify", action="store_true", help="Verify the SHA-256 hash chain")
+    alog.add_argument("--limit", type=int, default=100, help="Max events to list (default 100)")
+    alog.add_argument("--action", default=None, help="Filter by action")
+    alog.add_argument("--client-id", default=None, help="Filter by client id")
+    alog.add_argument("--json", action="store_true", help="Print JSON output")
+    alog.set_defaults(func=cmd_audit_log)
+
+    lhold = sub.add_parser(
+        "legal-hold",
+        help="Set or clear a legal hold preventing deletion of a memory",
+    )
+    lhold.add_argument("memory_id", help="Memory id to place under or release from legal hold")
+    lhold.add_argument("--reason", default=None, help="Reason for setting or clearing the hold")
+    lhold.add_argument("--clear", action="store_true", help="Clear the legal hold")
+    lhold.add_argument("--json", action="store_true", help="Print JSON output")
+    lhold.set_defaults(func=cmd_legal_hold)
+
+    psub = sub.add_parser(
+        "purge-subject",
+        help="Hard-delete memories for an entity or principal (dry run unless --yes)",
+    )
+    psub_target = psub.add_mutually_exclusive_group(required=True)
+    psub_target.add_argument("--entity", default=None, help="Entity slug to purge")
+    psub_target.add_argument("--principal", default=None, help="Principal id to purge")
+    psub.add_argument("--yes", action="store_true", help="Actually delete matching memories")
+    psub.add_argument("--json", action="store_true", help="Print JSON output")
+    psub.set_defaults(func=cmd_purge_subject)
+
+    srep = sub.add_parser(
+        "sync-repo",
+        help="Sync ADRs and agent rulebooks from a local repository checkout",
+    )
+    srep.add_argument("path", help="Path to the repository directory")
+    srep.add_argument("--project", default=None, help="Target project scope slug")
+    srep.add_argument("--team", default=None, help="Target team scope slug")
+    srep.add_argument(
+        "--approve-decisions",
+        action="store_true",
+        help="Store accepted ADRs and rules with owner_words provenance",
+    )
+    srep.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
+    srep.add_argument(
+        "--check-conflicts",
+        action="store_true",
+        help="Check target scope for contradictions and exit 1 if any are found",
+    )
+    srep.add_argument("--json", action="store_true", help="Print JSON output")
+    srep.set_defaults(func=cmd_sync_repo)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")

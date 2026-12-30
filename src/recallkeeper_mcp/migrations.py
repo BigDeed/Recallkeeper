@@ -433,6 +433,64 @@ def _m10_down(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE memories DROP COLUMN {column}")
 
 
+# ---------------------------------------------------------------- 11: enterprise governance
+
+M11_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("principal", "TEXT"),
+    ("legal_hold", "INTEGER NOT NULL DEFAULT 0"),
+    ("legal_hold_reason", "TEXT"),
+)
+M11_TABLES = ("access_audit_log",)
+M11_INDEXES = (
+    ("idx_memories_principal", "memories(principal)"),
+    ("idx_memories_legal_hold", "memories(legal_hold)"),
+    ("idx_access_audit_ts", "access_audit_log(ts)"),
+)
+M11_ROLLBACK_REASON = "rolled back to a version without enterprise governance"
+
+
+def _m11_up(conn: sqlite3.Connection) -> None:
+    for column, ddl in M11_COLUMNS:
+        add_column(conn, "memories", column, ddl)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS access_audit_log ("
+        "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "ts TEXT NOT NULL, "
+        "action TEXT NOT NULL, "
+        "tool TEXT NOT NULL, "
+        "client_id TEXT NOT NULL, "
+        "principal TEXT, "
+        "actor_bot TEXT, "
+        "scope TEXT, "
+        "scope_key TEXT, "
+        "sensitivity TEXT, "
+        "target_ids TEXT NOT NULL DEFAULT '[]', "
+        "detail TEXT NOT NULL DEFAULT '', "
+        "prev_hash TEXT NOT NULL, "
+        "entry_hash TEXT NOT NULL)"
+    )
+    for name, target in M11_INDEXES:
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+
+
+def _m11_down(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+    if "scope" in cols and "sensitivity" in cols:
+        conn.execute(
+            "UPDATE memories SET forgotten_at = ?, forget_reason = ?, forget_source_bot = 'system' "
+            "WHERE forgotten_at IS NULL AND (scope = 'team' OR sensitivity NOT IN ('normal', 'medical', 'id'))",
+            (_stamp_iso(), M11_ROLLBACK_REASON),
+        )
+    for name, _target in M11_INDEXES:
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+    for table in M11_TABLES:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    for column, _ddl in reversed(M11_COLUMNS):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+        if column in cols:
+            conn.execute(f"ALTER TABLE memories DROP COLUMN {column}")
+
+
 def _stamp_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -449,6 +507,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None], Callable[
     (8, "autonomy", _m8_up, _m8_down),
     (9, "owner_words", _m9_up, _m9_down),
     (10, "scopes", _m10_up, _m10_down),
+    (11, "enterprise_governance", _m11_up, _m11_down),
 ]
 
 
