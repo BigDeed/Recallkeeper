@@ -473,7 +473,7 @@ def _seed_visible(store: MemoryStore) -> None:
     garden = WriteScope("project", "garden")
     _write_row(
         store, _OWNER_RULE, "the-curator", "rule", provenance="owner_words",
-        source_ref="chat:garden-1", created_at=_T[0],
+        source_ref="chat:garden-1", created_at=_T[0], tags=["global"],
     )
     _write_row(store, _GARDEN_HOSE, "pike", where=garden, created_at=_T[1])
     _write_row(store, _GARDEN_NEXT, "pike", where=garden, created_at=_T[2])

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from recallkeeper_mcp.audit import differing_types
 from recallkeeper_mcp.bubbles import (
     DEFAULT_BUDGET,
-    PRIORITY_TAGS,
+    BUBBLE_PRIORITY_TAGS,
     BubbleItem,
     BubbleV1,
     clamp_budget,
@@ -61,8 +61,10 @@ class StoreBubblesMixin(_StoreMixinHost):
         The core is the caller's current owner rules and decisions for the
         project (project rows, incoming foreign project owner rules tagged
         applies-to-<project> when permitted, plus shared owner rules and
-        decisions that apply everywhere), selected independently of recency.
-        The details are normal project rows: rows tagged goal, blocker,
+        decisions that apply to it by subject or by a global or project tag;
+        a shared rule with no subject is not treated as applying everywhere),
+        selected independently of recency.
+        The details are normal project rows: rows tagged goal, current-state, blocker,
         failed-attempt, rejected-path or next-step first, permitted foreign
         project rows tagged applies-to-<project>, priority-tagged rows from
         permitted projects linked by an applies-to-<other> tag on this
@@ -242,11 +244,11 @@ class StoreBubblesMixin(_StoreMixinHost):
             # The one authoritative shared relevance expression, applied
             # before the pool cut so an irrelevant shared row can neither
             # mark the bubble partial nor crowd a relevant one out: a
-            # general unscoped rule, an exact project or topic subject,
-            # or an exact global/project tag (via json_each).
+            # an exact project or topic subject, or an exact global/project
+            # tag (via json_each). A shared rule with no subject applies only
+            # when one of those matches, not to every bubble.
             relevance = (
-                " AND ((m.kind = 'rule' AND COALESCE(TRIM(m.subject), '') = '')"
-                " OR LOWER(TRIM(m.subject)) = ? OR LOWER(TRIM(m.subject)) = ?"
+                " AND (LOWER(TRIM(m.subject)) = ? OR LOWER(TRIM(m.subject)) = ?"
                 " OR EXISTS (SELECT 1 FROM json_each(m.tags) je"
                 " WHERE LOWER(CAST(je.value AS TEXT)) IN (?, 'global')))"
             )
@@ -419,11 +421,11 @@ class StoreBubblesMixin(_StoreMixinHost):
         self, where: str, params: list[Any], *, require_priority_tag: bool = True
     ) -> tuple[list[tuple[str, BubbleItem, str | None]], bool]:
         """Project rows ordered by resumption tag urgency, then recency."""
-        likes = " OR ".join("m.tags LIKE ? ESCAPE '\\'" for _tag in PRIORITY_TAGS)
-        tag_params = [f'%"{_escape_like(tag)}"%' for tag in PRIORITY_TAGS]
+        likes = " OR ".join("m.tags LIKE ? ESCAPE '\\'" for _tag in BUBBLE_PRIORITY_TAGS)
+        tag_params = [f'%"{_escape_like(tag)}"%' for tag in BUBBLE_PRIORITY_TAGS]
         order = "CASE " + " ".join(
-            f"WHEN m.tags LIKE ? ESCAPE '\\' THEN {i}" for i, _tag in enumerate(PRIORITY_TAGS)
-        ) + f" ELSE {len(PRIORITY_TAGS)} END"
+            f"WHEN m.tags LIKE ? ESCAPE '\\' THEN {i}" for i, _tag in enumerate(BUBBLE_PRIORITY_TAGS)
+        ) + f" ELSE {len(BUBBLE_PRIORITY_TAGS)} END"
         filter_sql = f" AND ({likes})" if require_priority_tag else ""
         query_params = (*params, *tag_params, *tag_params, _BUBBLE_TAG_LIMIT + 1) if require_priority_tag else (
             *params, *tag_params, _BUBBLE_TAG_LIMIT + 1
