@@ -395,8 +395,13 @@ def test_helm_statefulset_and_windows_tasks_hardening(
     monkeypatch.setenv("TOKEN_KEY", "token")
     monkeypatch.setenv("TOKEN_DST", str(dst))
     patched_snippet = snippet.replace(
-        "/var/run/secrets/recallkeeper-src/", str(src) + os.sep
+        "/var/run/secrets/recallkeeper-src/", src.as_posix() + "/"
     )
+    if os.name == "nt":
+        patched_snippet = patched_snippet.replace(
+            "os.fchmod(fd, 0o600)",
+            "getattr(os, 'fchmod', lambda _fd, _mode: None)(fd, 0o600)",
+        )
     real_write = os.write
 
     def _short_write(fd: int, data: Any) -> int:
