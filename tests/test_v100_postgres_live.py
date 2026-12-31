@@ -5,11 +5,13 @@ Cleanly skipped when RECALLKEEPER_TEST_POSTGRES_URL is not set.
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import hashlib
 import json
 import math
 import os
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -23,12 +25,15 @@ if not PG_URL:
 
 psycopg = pytest.importorskip("psycopg")
 
-from recallkeeper_mcp import cli, compliance, server  # noqa: E402
+from recallkeeper_mcp import cli, compliance, repo_sync, server  # noqa: E402
 from recallkeeper_mcp.auth import FileTokenVerifier, generate_token  # noqa: E402
 from recallkeeper_mcp.client_policy import ClientPolicy, get_policy, install_policies  # noqa: E402
 from recallkeeper_mcp.config import load_settings  # noqa: E402
+from recallkeeper_mcp.oauth_store import PostgresOAuthStore  # noqa: E402
 from recallkeeper_mcp.policy_enforcement import policy_test_override  # noqa: E402
 from recallkeeper_mcp.postgres_backend import PostgresMemoryStore  # noqa: E402
+from recallkeeper_mcp.postgres_pool import PostgresConnectionPool  # noqa: E402
+from recallkeeper_mcp.rate_limit import PostgresRateLimitBackend  # noqa: E402
 from recallkeeper_mcp.scopes import WriteScope  # noqa: E402
 from recallkeeper_mcp.site_profile import write_private_atomic  # noqa: E402
 from recallkeeper_mcp.toolsets import ALL_TOOLS  # noqa: E402
@@ -71,6 +76,8 @@ _TABLES = (
     "summary_state",
     "rejected_values",
     "access_audit_log",
+    "oauth_state",
+    "rate_limit_hits",
     "memories",
     "entities",
 )
@@ -388,3 +395,105 @@ async def test_pg_full_26_tool_mcp_surface_and_asgi_http(
 
     # Keep WriteScope import exercised if future scope tests expand here.
     assert WriteScope("project", "alpha").scope == "project"
+
+
+def test_pg_sync_repo_live(tmp_path: Path, pg_store: PostgresMemoryStore) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    agents = repo / "AGENTS.md"
+    agents.write_text("## Retry policy\nEnable retries with timeout 30 seconds.\n", encoding="utf-8")
+    (repo / "CLAUDE.md").write_text(
+        "## Retries\nDisable retries with timeout 10 seconds.\n", encoding="utf-8"
+    )
+    res1 = repo_sync.sync_repo(pg_store, repo, check_conflicts=True)
+    assert res1["imported"] == 2
+    assert len(res1["conflicts"]) == 1
+
+    res2 = repo_sync.sync_repo(pg_store, repo)
+    assert res2["skipped"] == 2 and res2["imported"] == 0 and res2["superseded"] == 0
+
+    agents.write_text("## Backoff policy\nEnable retries with timeout 30 seconds.\n", encoding="utf-8")
+    res3 = repo_sync.sync_repo(pg_store, repo)
+    assert res3["imported"] == 1 and res3["retired"] == 1
+
+
+def test_pg_pool_concurrent_reads() -> None:
+    pool = PostgresConnectionPool(PG_URL, max_size=4, timeout_s=10.0)
+    barrier = threading.Barrier(4)
+    try:
+        def _read_pid(_idx: int) -> int:
+            with pool.connection() as conn:
+                barrier.wait(timeout=10.0)
+                row = conn.execute("SELECT pg_backend_pid()").fetchone()
+                return int(row[0])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            pids = list(executor.map(_read_pid, range(4)))
+        assert len(set(pids)) == 4
+    finally:
+        pool.close()
+
+
+def test_pg_oauth_store_cross_replica_and_revoke() -> None:
+    _truncate_all(PG_URL)
+    store_a = PostgresOAuthStore(PG_URL)
+    store_b = PostgresOAuthStore(PG_URL)
+    try:
+        redirect = "http://127.0.0.1:19999/callback"
+        resource = "http://testserver/mcp"
+        client = store_a.register_client({
+            "redirect_uris": [redirect],
+            "grant_types": ["authorization_code", "refresh_token"],
+        })
+        verifier = "v" * 48
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        txn = store_a.create_transaction({
+            "client_id": client["client_id"],
+            "redirect_uri": redirect,
+            "code_challenge": challenge,
+            "resource": resource,
+        })
+        code = store_a.issue_code(txn["id"], "otto")
+        assert code is not None
+
+        tokens = store_b.exchange_code(
+            client_id=client["client_id"],
+            code=code,
+            redirect_uri=redirect,
+            code_verifier=verifier,
+            resource=resource,
+            expected_resource=resource,
+        )
+        assert "access_token" in tokens
+        verified = store_a.verify_access(tokens["access_token"])
+        assert verified is not None and verified[0] == "otto"
+
+        assert store_b.revoke_bot("otto") == 1
+        assert store_a.verify_access(tokens["access_token"]) is None
+    finally:
+        store_a.close()
+        store_b.close()
+        _truncate_all(PG_URL)
+
+
+def test_pg_rate_limit_shared_window() -> None:
+    _truncate_all(PG_URL)
+    rl_a = PostgresRateLimitBackend(PG_URL)
+    rl_b = PostgresRateLimitBackend(PG_URL)
+    try:
+        bucket = "client:live-shared"
+        results = [
+            rl_a.check_and_record(bucket, limit=3),
+            rl_b.check_and_record(bucket, limit=3),
+            rl_a.check_and_record(bucket, limit=3),
+            rl_b.check_and_record(bucket, limit=3),
+        ]
+        assert results == [True, True, True, False]
+    finally:
+        rl_a.close()
+        rl_b.close()
+        _truncate_all(PG_URL)

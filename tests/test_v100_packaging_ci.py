@@ -289,14 +289,111 @@ def test_cmd_oauth_revoke_uses_postgres_store_and_closes(
     assert calls[-1] == ("close", None)
 
 
+def test_release_workflow_container_publish_and_ci_postgres() -> None:
+    release_path = ROOT / ".github" / "workflows" / "release.yml"
+    release_data: dict[Any, Any] = yaml.safe_load(release_path.read_text(encoding="utf-8"))
+    cp = release_data["jobs"]["container-publish"]
+    assert cp["needs"] == "build"
+    cond = str(cp["if"])
+    assert "!github.event.repository.private" in cond
+    assert "vars.GHCR_PUBLISH_ENABLED != 'false'" in cond
+    assert cp["permissions"] == {"contents": "read", "packages": "write"}
+
+    uses_list = [step.get("uses", "") for step in cp["steps"]]
+    assert "docker/setup-qemu-action@v3" in uses_list
+    assert "docker/setup-buildx-action@v3" in uses_list
+    assert "docker/login-action@v3" in uses_list
+    assert "docker/build-push-action@v6" in uses_list
+    for step in cp["steps"]:
+        if "run" in step:
+            assert "${{" not in str(step["run"]), step.get("name")
+
+    push_step = next(s for s in cp["steps"] if s.get("uses") == "docker/build-push-action@v6")
+    with_cfg = push_step["with"]
+    assert with_cfg["platforms"] == "linux/amd64,linux/arm64"
+    assert with_cfg["push"] is True
+    assert "PREBAKE_EMBEDDINGS=1" in str(with_cfg["build-args"])
+    tags = str(with_cfg["tags"])
+    assert "ghcr.io/bigdeed/recallkeeper:${{ steps.meta.outputs.version }}" in tags
+    assert "ghcr.io/bigdeed/recallkeeper:latest" in tags
+
+    ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+    ci_data: dict[Any, Any] = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    pg_job = ci_data["jobs"]["postgres"]
+    assert pg_job["services"]["postgres"]["image"] == "pgvector/pgvector:pg16"
+    assert any("tests/test_v100_postgres_live.py" in str(s.get("run", "")) for s in pg_job["steps"])
+    assert any("--no-sync" in str(s.get("run", "")) for s in pg_job["steps"])
+
+
+def test_action_yml_valid_and_injection_safe() -> None:
+    action_path = ROOT / "action.yml"
+    data: dict[Any, Any] = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    assert data["name"] == "Recallkeeper Sync Repo"
+    assert data["runs"]["using"] == "composite"
+    inputs = data["inputs"]
+    for key in (
+        "repo-path",
+        "project",
+        "team",
+        "approve-decisions",
+        "dry-run",
+        "check-conflicts",
+        "database-url",
+        "profile-path",
+        "python-version",
+        "install-spec",
+    ):
+        assert key in inputs, key
+    assert inputs["repo-path"]["default"] == "."
+    assert inputs["approve-decisions"]["default"] == "false"
+    assert inputs["dry-run"]["default"] == "true"
+    assert inputs["check-conflicts"]["default"] == "true"
+    assert inputs["python-version"]["default"] == "3.12"
+    # GitHub Actions disallows expressions in action.yml input defaults.
+    for key, spec in inputs.items():
+        assert "${{" not in str(spec.get("default", "")), key
+
+    steps = data["runs"]["steps"]
+    all_env: dict[str, Any] = {}
+    for step in steps:
+        run_block = step.get("run")
+        if run_block is not None:
+            assert "${{" not in str(run_block), step.get("name")
+            all_env.update(step.get("env") or {})
+
+    for env_key in (
+        "INPUT_INSTALL_SPEC",
+        "INPUT_REPO_PATH",
+        "INPUT_PROJECT",
+        "INPUT_TEAM",
+        "INPUT_APPROVE_DECISIONS",
+        "INPUT_DRY_RUN",
+        "INPUT_CHECK_CONFLICTS",
+        "INPUT_DATABASE_URL",
+        "INPUT_PROFILE_PATH",
+    ):
+        assert env_key in all_env, env_key
+
+    install_run = str(steps[1]["run"])
+    assert "psycopg[binary]>=3.1,<4" in install_run
+    sync_run = str(steps[2]["run"])
+    assert "parse_bool" in sync_run
+    assert 'echo "$INPUT_DATABASE_URL"' not in sync_run
+    assert 'printf \'%s\\n\' "$INPUT_DATABASE_URL"' not in sync_run
+
+
 def test_wave3_cli_ops_files_have_no_em_or_en_dashes() -> None:
     for path in (
         ROOT / "src" / "recallkeeper_mcp" / "repo_sync.py",
         ROOT / "src" / "recallkeeper_mcp" / "cli.py",
+        ROOT / ".github" / "workflows" / "release.yml",
+        ROOT / ".github" / "workflows" / "ci.yml",
+        ROOT / "action.yml",
         HELM_DIR / "values.yaml",
         HELM_DIR / "templates" / "statefulset.yaml",
         HELM_DIR / "templates" / "deployment.yaml",
         ROOT / "tests" / "test_v050_packaging_ops.py",
+        ROOT / "tests" / "test_v100_postgres_live.py",
         Path(__file__),
     ):
         text = path.read_text(encoding="utf-8")

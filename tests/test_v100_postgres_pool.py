@@ -143,6 +143,9 @@ def test_pool_bounded_timeout_and_close_while_in_use() -> None:
     c1 = pool.acquire()
     c2 = pool.acquire()
     assert pool.in_use_count == 2
+    for bad_wait in (0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="timeout"):
+            pool.acquire(timeout=bad_wait)
     with pytest.raises(TimeoutError, match="Timed out"):
         pool.acquire(timeout=0.05)
 
@@ -152,6 +155,51 @@ def test_pool_bounded_timeout_and_close_while_in_use() -> None:
     pool.release(c1)
     pool.release(c2)
     assert c1.closed and c2.closed
+
+
+def test_tx_lock_rolls_back_conn_without_transaction_status() -> None:
+    created: list[Any] = []
+
+    class _NoInfoConn:
+        def __init__(self, *, fail_rb: bool = False) -> None:
+            self.closed = False
+            self.rollbacks = 0
+            self.fail_rb = fail_rb
+
+        def cursor(self) -> Any:
+            return self
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            if self.fail_rb:
+                raise RuntimeError("rb failed")
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _make(_u: str) -> _NoInfoConn:
+        c = _NoInfoConn(fail_rb=(len(created) == 1))
+        created.append(c)
+        return c
+
+    emb = EmbeddingService(model_name="disabled", enabled=False, provider="disabled")
+    store = PostgresMemoryStore(
+        "postgresql://u@localhost/rk", emb, connect_fn=_make, pool_max_size=2
+    )
+    try:
+        with pytest.raises(ValueError, match="boom"):
+            with store._lock:
+                raise ValueError("boom")
+        assert created[0].rollbacks == 1 and not created[0].closed
+
+        # If rollback itself fails on exit, mark the connection broken and discard it.
+        created[0].fail_rb = True
+        with pytest.raises(ValueError, match="boom2"):
+            with store._lock:
+                raise ValueError("boom2")
+        assert created[0].closed is True and store.pool.idle_count == 0
+    finally:
+        store.close()
 
 
 def test_postgres_store_parallel_reads_and_atomic_answer_card_replace() -> None:

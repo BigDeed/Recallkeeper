@@ -217,7 +217,17 @@ class PostgresConnectionPool:
             raise RuntimeError(f"Could not connect to Postgres {self._safe_dsn} ({msg})") from None
 
     def acquire(self, timeout: float | None = None) -> Any:
-        wait_s = self._timeout_s if timeout is None else float(timeout)
+        if timeout is None:
+            wait_s = self._timeout_s
+        elif (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(float(timeout))
+            or float(timeout) <= 0.0
+        ):
+            raise ValueError(f"pool timeout must be a positive finite number, got {timeout!r}")
+        else:
+            wait_s = float(timeout)
         deadline = time.monotonic() + wait_s
         while True:
             need_create = False

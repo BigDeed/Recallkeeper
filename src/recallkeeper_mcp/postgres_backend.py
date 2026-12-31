@@ -366,6 +366,12 @@ class _PooledTxLock:
             if owns and conn is not None:
                 self._store._tx_local.conn = None
                 broken = exc is not None and is_connection_error(exc)
+                if not broken and exc is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001 - failed rollback marks conn broken
+                        log.debug("Postgres tx-lock rollback failed", exc_info=True)
+                        broken = True
                 self._store.pool.release(conn, broken=broken)
         self._rlock.release()
 

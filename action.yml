@@ -1,0 +1,154 @@
+name: "Recallkeeper Sync Repo"
+description: "Sync ADRs and agent rulebooks into Recallkeeper with secret scanning and optional conflict checks."
+
+inputs:
+  repo-path:
+    description: "Path to the repository directory to sync"
+    required: false
+    default: "."
+  project:
+    description: "Optional target project scope slug"
+    required: false
+    default: ""
+  team:
+    description: "Optional target team scope slug"
+    required: false
+    default: ""
+  approve-decisions:
+    description: "Store accepted ADRs and rules with owner_words provenance (true/false)"
+    required: false
+    default: "false"
+  dry-run:
+    description: "Report planned changes without writing (true/false)"
+    required: false
+    default: "true"
+  check-conflicts:
+    description: "Check target scope for contradictions and exit 1 if any are found (true/false)"
+    required: false
+    default: "true"
+  database-url:
+    description: "Optional database URL (sqlite:// or postgresql://); never printed"
+    required: false
+    default: ""
+  profile-path:
+    description: "Optional path to site profile.toml"
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to install via actions/setup-python"
+    required: false
+    default: "3.12"
+  install-spec:
+    description: "Package spec to install (defaults to this action repository path)"
+    required: false
+    default: ""
+
+outputs:
+  exit-code:
+    description: "Exit code returned by recallkeeper sync-repo"
+    value: ${{ steps.sync.outputs.exit-code }}
+  summary:
+    description: "JSON summary emitted by recallkeeper sync-repo"
+    value: ${{ steps.sync.outputs.summary }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Recallkeeper CLI
+      shell: bash
+      env:
+        INPUT_INSTALL_SPEC: ${{ inputs.install-spec || github.action_path }}
+        INPUT_DATABASE_URL: ${{ inputs.database-url }}
+      run: |
+        set -euo pipefail
+        python -m pip install --quiet "$INPUT_INSTALL_SPEC"
+        lower_url="$(printf '%s' "$INPUT_DATABASE_URL" | tr '[:upper:]' '[:lower:]')"
+        case "$lower_url" in
+          postgresql://*|postgres://*)
+            python -m pip install --quiet "psycopg[binary]>=3.1,<4"
+            ;;
+        esac
+
+    - name: Run recallkeeper sync-repo
+      id: sync
+      shell: bash
+      env:
+        INPUT_REPO_PATH: ${{ inputs.repo-path }}
+        INPUT_PROJECT: ${{ inputs.project }}
+        INPUT_TEAM: ${{ inputs.team }}
+        INPUT_APPROVE_DECISIONS: ${{ inputs.approve-decisions }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_CHECK_CONFLICTS: ${{ inputs.check-conflicts }}
+        INPUT_DATABASE_URL: ${{ inputs.database-url }}
+        INPUT_PROFILE_PATH: ${{ inputs.profile-path }}
+      run: |
+        set -euo pipefail
+
+        parse_bool() {
+          local name="$1"
+          local raw
+          raw="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+          case "$raw" in
+            true|false)
+              printf '%s' "$raw"
+              ;;
+            *)
+              echo "Invalid boolean for ${name}: expected 'true' or 'false'." >&2
+              exit 2
+              ;;
+          esac
+        }
+
+        approve_decisions="$(parse_bool "approve-decisions" "$INPUT_APPROVE_DECISIONS")"
+        dry_run="$(parse_bool "dry-run" "$INPUT_DRY_RUN")"
+        check_conflicts="$(parse_bool "check-conflicts" "$INPUT_CHECK_CONFLICTS")"
+
+        if [[ -n "$INPUT_PROJECT" && -n "$INPUT_TEAM" ]]; then
+          echo "Specify either 'project' or 'team', not both." >&2
+          exit 2
+        fi
+
+        args=("sync-repo" "$INPUT_REPO_PATH" "--json")
+        if [[ -n "$INPUT_PROJECT" ]]; then
+          args+=("--project" "$INPUT_PROJECT")
+        fi
+        if [[ -n "$INPUT_TEAM" ]]; then
+          args+=("--team" "$INPUT_TEAM")
+        fi
+        if [[ "$approve_decisions" == "true" ]]; then
+          args+=("--approve-decisions")
+        fi
+        if [[ "$dry_run" == "true" ]]; then
+          args+=("--dry-run")
+        fi
+        if [[ "$check_conflicts" == "true" ]]; then
+          args+=("--check-conflicts")
+        fi
+
+        if [[ -n "$INPUT_DATABASE_URL" ]]; then
+          export RECALLKEEPER_DATABASE_URL="$INPUT_DATABASE_URL"
+        fi
+        if [[ -n "$INPUT_PROFILE_PATH" ]]; then
+          export RECALLKEEPER_PROFILE="$INPUT_PROFILE_PATH"
+        fi
+
+        set +e
+        summary="$(recallkeeper "${args[@]}")"
+        rc=$?
+        set -e
+
+        {
+          echo "exit-code=${rc}"
+          delim="RK_EOF_$(date +%s)_${RANDOM}_$$"
+          echo "summary<<${delim}"
+          printf '%s\n' "$summary"
+          echo "${delim}"
+        } >> "$GITHUB_OUTPUT"
+
+        printf '%s\n' "$summary"
+        exit "$rc"
