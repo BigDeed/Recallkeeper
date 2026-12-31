@@ -34,8 +34,8 @@ from dataclasses import dataclass, field
 
 from recallkeeper_mcp.bots import author_match_slugs
 from recallkeeper_mcp.scopes import ScopeRule, current_call_scope
-from recallkeeper_mcp.sensitivity import PRIVILEGED_VIEWERS, RESTRICTED, resolve_viewer
-from recallkeeper_mcp.site_profile import PROFILE
+from recallkeeper_mcp.sensitivity import RESTRICTED, resolve_viewer
+from recallkeeper_mcp.site_profile import current_profile
 
 # A bot id, as stored and accepted in `as_bot`.
 _BOT_RE = re.compile(r"[a-z0-9-]+")
@@ -108,22 +108,30 @@ def _projects_of(client_id: str) -> frozenset[str] | None:
 
 
 def _teams_of(client_id: str) -> frozenset[str] | None:
-    """The teams a token may read (None: any). Fleet without an installed policy: any."""
+    """The teams a token may read (None: any). Fleet without an installed policy: any.
+
+    A non-fleet policy narrowed to `projects` without explicit `teams` fails closed to
+    `frozenset()` while unscoped non-fleet policies keep `None`.
+    """
     from recallkeeper_mcp.client_policy import get_policy
 
     try:
-        return getattr(get_policy(client_id), "teams", None)
+        policy = get_policy(client_id)
     except RuntimeError:
         if client_id == FLEET_CLIENT_ID:
             return None
         raise
+    teams = getattr(policy, "teams", None)
+    if client_id != FLEET_CLIENT_ID and teams is None and policy.projects is not None:
+        return frozenset()
+    return teams
 
 
 def _rule_for(bot: str | None, client_id: str) -> ScopeRule:
     readers = tuple(author_match_slugs(bot)) if bot is not None else ()
     return ScopeRule(
         readers=readers,
-        owner=bot is not None and bot == PROFILE.owner_id,
+        owner=bot is not None and bot == current_profile().owner_id,
         projects=_projects_of(client_id),
         call=current_call_scope(),
         teams=_teams_of(client_id),
@@ -142,7 +150,7 @@ def scope_for(viewer: str | None, client_id: str) -> VisibilityScope:
     rule = _rule_for(bot, client_id)
 
     if client_id == FLEET_CLIENT_ID:
-        if bot in PRIVILEGED_VIEWERS:
+        if bot in current_profile().privileged_viewers():
             return VisibilityScope(classes=(), restricted=False, rule=rule)
         authors = tuple(author_match_slugs(bot)) if bot is not None else ()
         return VisibilityScope(classes=("normal",), authors=authors, restricted=True, rule=rule)

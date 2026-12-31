@@ -55,6 +55,9 @@ if ([string]::IsNullOrWhiteSpace($PythonExe)) {
 if ($Port -lt 1 -or $Port -gt 65535) {
     throw "Port must be between 1 and 65535 (got $Port)."
 }
+if ([string]::IsNullOrWhiteSpace($HostAddress) -or -not [regex]::IsMatch($HostAddress, '\A(?:[A-Za-z0-9._-]+|[0-9A-Fa-f:]+|\[[0-9A-Fa-f:%._-]+\])\z')) {
+    throw "HostAddress must be a valid hostname or IP address (got '$HostAddress')."
+}
 
 function Escape-XmlText {
     param([string]$Value)
@@ -111,9 +114,6 @@ function New-TaskXml {
 "@
 }
 
-$backupCode = 'import datetime, sqlite3; from recallkeeper_mcp.config import load_settings; s = load_settings(); d = s.data_dir / "backups"; d.mkdir(parents=True, exist_ok=True); stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"); dest = d / ("recallkeeper-" + stamp + ".db"); src = sqlite3.connect(str(s.db_path)); dst = sqlite3.connect(str(dest)); src.backup(dst); dst.close(); src.close()'
-$backupArgs = '-c "' + $backupCode.Replace('"', '\"') + '"'
-
 $tasks = @(
     @{
         Name = "Recallkeeper-MCP"
@@ -132,7 +132,7 @@ $tasks = @(
             -Description "Recallkeeper MCP nightly SQLite backup" `
             -TriggerXml "<CalendarTrigger><StartBoundary>2026-01-01T03:15:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>" `
             -Command $PythonExe `
-            -Arguments $backupArgs `
+            -Arguments "-m recallkeeper_mcp.entry backup" `
             -WorkingDirectory $RepoRoot `
             -ExecutionTimeLimit "PT1H"
     },

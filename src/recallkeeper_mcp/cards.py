@@ -667,10 +667,24 @@ def _require_owner_for_retired(retired_rows: list[Any], client_id: str) -> None:
     from recallkeeper_mcp.client_policy import may_replace_owner_rules
     from recallkeeper_mcp.owner_updates import OWNER_KINDS
 
-    if any(
-        r["provenance"] == "owner_words" and _effective_kind(r) in OWNER_KINDS
-        for r in retired_rows
-    ) and not may_replace_owner_rules(client_id):
+    def _is_owner_governed(row: Any) -> bool:
+        if row["provenance"] != "owner_words":
+            return False
+        if _effective_kind(row) in OWNER_KINDS:
+            return True
+        try:
+            req_kind = row["requested_kind"]
+        except (KeyError, IndexError):
+            req_kind = None
+        if req_kind in OWNER_KINDS:
+            return True
+        try:
+            raw_kind = row["kind"]
+        except (KeyError, IndexError):
+            raw_kind = None
+        return raw_kind in OWNER_KINDS
+
+    if any(_is_owner_governed(r) for r in retired_rows) and not may_replace_owner_rules(client_id):
         raise ValueError(governed_needs_owner())
 
 

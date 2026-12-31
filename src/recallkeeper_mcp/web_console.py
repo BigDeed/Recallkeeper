@@ -15,14 +15,23 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+from recallkeeper_mcp.cards import answer_card as _answer_card_tx
 from recallkeeper_mcp.client_policy import ClientPolicy, get_policy, owner_level, pin_policy
-from recallkeeper_mcp.compliance import list_audit_events, record_audit_event, verify_audit_chain
+from recallkeeper_mcp.compliance import (
+    emit_audit_sink,
+    list_audit_events,
+    record_audit_event,
+    verify_audit_chain,
+)
 from recallkeeper_mcp.config import env
 from recallkeeper_mcp.policy_enforcement import (
     effective_tools,
     resolve_as_bot,
     strip_owner_words_if_needed,
 )
+from recallkeeper_mcp.receipts import undo as _undo_tx
+from recallkeeper_mcp.secrets_guard import check_no_secrets
+from recallkeeper_mcp.sensitivity import RESTRICTED
 from recallkeeper_mcp.site_profile import current_profile
 
 if TYPE_CHECKING:
@@ -35,8 +44,10 @@ log = logging.getLogger(__name__)
 
 SESSION_COOKIE = "rk_console_session"
 CSRF_COOKIE = "rk_console_csrf"
+LOGIN_CSRF_COOKIE = "rk_console_login_csrf"
 SESSION_TTL_SECONDS = 8 * 3600
 MAX_SESSIONS = 1024
+MAX_SESSIONS_PER_CLIENT = 32
 MAX_FORM_BYTES = 65_536
 
 _CSP = (
@@ -73,29 +84,70 @@ class _ConsoleSession:
     csrf_token: str
     expires_at: float
     is_ephemeral: bool = False
+    max_age: int = SESSION_TTL_SECONDS
+
+
+def _is_privileged_session(sess: _ConsoleSession) -> bool:
+    return sess.policy.client_id == "fleet" or sess.policy.role == "admin"
 
 
 class _ConsoleSessions:
-    def __init__(self, *, ttl_seconds: float = SESSION_TTL_SECONDS, max_sessions: int = MAX_SESSIONS) -> None:
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = SESSION_TTL_SECONDS,
+        max_sessions: int = MAX_SESSIONS,
+        max_sessions_per_client: int = MAX_SESSIONS_PER_CLIENT,
+    ) -> None:
         self._ttl = float(ttl_seconds)
         self._max = int(max_sessions)
+        self._max_per_client = int(max_sessions_per_client)
         self._lock = threading.Lock()
         self._sessions: dict[str, _ConsoleSession] = {}
 
-    def create(self, policy: ClientPolicy) -> tuple[str, _ConsoleSession]:
+    def create(
+        self,
+        policy: ClientPolicy,
+        *,
+        expires_at_epoch: float | None = None,
+    ) -> tuple[str, _ConsoleSession]:
+        ttl = self._ttl
+        if expires_at_epoch is not None:
+            remaining = float(expires_at_epoch) - time.time()
+            if remaining <= 0:
+                raise ValueError("Bearer token expired")
+            ttl = min(ttl, remaining)
         now = time.monotonic()
         sid = secrets.token_urlsafe(32)
         sess = _ConsoleSession(
             policy=policy,
             csrf_token=secrets.token_urlsafe(32),
-            expires_at=now + self._ttl,
-            is_ephemeral=policy.client_id.startswith("oidc:"),
+            expires_at=now + ttl,
+            is_ephemeral=bool(getattr(policy, "ephemeral", False)),
+            max_age=max(1, int(ttl)),
         )
+        incoming_priv = _is_privileged_session(sess)
         with self._lock:
             self._purge_locked(now)
+            same_client = [
+                k for k, v in self._sessions.items() if v.policy.client_id == policy.client_id
+            ]
+            while len(same_client) >= self._max_per_client:
+                oldest_same = min(same_client, key=lambda k: self._sessions[k].expires_at)
+                self._sessions.pop(oldest_same, None)
+                same_client.remove(oldest_same)
             if len(self._sessions) >= self._max:
-                oldest = min(self._sessions, key=lambda k: self._sessions[k].expires_at)
-                self._sessions.pop(oldest, None)
+                non_priv = [
+                    k for k, v in self._sessions.items() if not _is_privileged_session(v)
+                ]
+                if non_priv:
+                    victim = min(non_priv, key=lambda k: self._sessions[k].expires_at)
+                    self._sessions.pop(victim, None)
+                elif incoming_priv:
+                    victim = min(self._sessions, key=lambda k: self._sessions[k].expires_at)
+                    self._sessions.pop(victim, None)
+                else:
+                    raise RuntimeError("Console session limit reached")
             self._sessions[sid] = sess
         return sid, sess
 
@@ -167,9 +219,36 @@ def _redirect(location: str, status_code: int = 303) -> RedirectResponse:
     return _apply_headers(RedirectResponse(location, status_code=status_code))  # type: ignore[return-value]
 
 
-def _https_cookie(settings: Settings) -> bool:
+def _https_cookie(settings: Settings, request: Request | None = None) -> bool:
+    if request is not None:
+        if getattr(settings, "trust_proxy", False):
+            fwd = request.headers.get("x-forwarded-proto", "")
+            if fwd.split(",", 1)[0].strip().lower() == "https":
+                return True
+        if request.url.scheme.lower() == "https":
+            return True
     issuer = getattr(settings, "oauth_issuer", None) or env("PUBLIC_URL") or ""
     return str(issuer).strip().lower().startswith("https://")
+
+
+def _host_allowed(request: Request, allowed_hosts: tuple[str, ...] | list[str]) -> bool:
+    host_hdr = request.headers.get("host", "").strip().lower()
+    if not host_hdr:
+        return False
+    for raw in allowed_hosts:
+        pat = str(raw).strip().lower()
+        if not pat:
+            continue
+        if pat.endswith(":*"):
+            base = pat[:-2]
+            if host_hdr == base:
+                return True
+            prefix = base + ":"
+            if host_hdr.startswith(prefix) and host_hdr[len(prefix) :].isdigit():
+                return True
+        elif host_hdr == pat:
+            return True
+    return False
 
 
 def _console_viewer(policy: ClientPolicy) -> str | None:
@@ -191,10 +270,21 @@ def _console_actor(policy: ClientPolicy) -> str:
     return sorted(policy.allowed_bots)[0]
 
 
+def _is_global_audit_viewer(policy: ClientPolicy) -> bool:
+    if policy.client_id == "fleet":
+        return True
+    return (
+        policy.role == "admin"
+        and policy.projects is None
+        and policy.teams is None
+        and frozenset(RESTRICTED).issubset(policy.sensitivity_read)
+    )
+
+
 def _can_view_audit(policy: ClientPolicy, registered: frozenset[str]) -> bool:
     if "stats" not in effective_tools(registered, policy):
         return False
-    return policy.client_id == "fleet" or policy.role in ("admin", "approver")
+    return _is_global_audit_viewer(policy)
 
 
 async def _read_form(request: Request) -> dict[str, str]:
@@ -232,7 +322,14 @@ def register_console_routes(
 ) -> None:
     """Mount `/console*` routes onto `mcp` (called only when `console_enabled` is True)."""
     sessions = _ConsoleSessions()
-    secure_cookie = _https_cookie(settings)
+    ts = getattr(getattr(mcp, "settings", None), "transport_security", None)
+    enforce_hosts = bool(ts is not None and getattr(ts, "enable_dns_rebinding_protection", False))
+    allowed_hosts: tuple[str, ...] = tuple(getattr(ts, "allowed_hosts", ()) or ()) if enforce_hosts else ()
+
+    def _check_host(request: Request) -> Response | None:
+        if enforce_hosts and allowed_hosts and not _host_allowed(request, allowed_hosts):
+            return _html_page("Misdirected Request", "<p>Invalid Host header.</p>", status_code=421)
+        return None
 
     def _current_session(request: Request) -> _ConsoleSession | None:
         sid = request.cookies.get(SESSION_COOKIE)
@@ -247,26 +344,55 @@ def register_console_routes(
                 return None
         return sess
 
-    def _login_form(message: str = "", status_code: int = 200) -> HTMLResponse:
+    def _login_form(
+        request: Request,
+        message: str = "",
+        status_code: int = 200,
+        *,
+        rotate_csrf: bool = False,
+    ) -> HTMLResponse:
+        existing = "" if rotate_csrf else request.cookies.get(LOGIN_CSRF_COOKIE, "")
+        csrf_tok = existing if existing else secrets.token_urlsafe(32)
         banner = f'<div class="card err">{_esc(message)}</div>' if message else ""
         body = (
             f"{banner}"
             '<div class="card"><form method="post" action="/console/login">'
+            f'<input type="hidden" name="csrf_token" value="{_esc(csrf_tok)}">'
             "<p><label>Bearer token:<br>"
             '<input type="password" name="token" autocomplete="off" required></label></p>'
             '<p><button type="submit">Sign in</button></p>'
             "</form></div>"
         )
-        return _html_page("Recallkeeper Console Sign In", body, status_code=status_code)
+        resp = _html_page("Recallkeeper Console Sign In", body, status_code=status_code)
+        resp.set_cookie(
+            LOGIN_CSRF_COOKIE,
+            csrf_tok,
+            httponly=True,
+            samesite="strict",
+            secure=_https_cookie(settings, request),
+            path="/console",
+            max_age=3600,
+        )
+        return resp
 
-    async def console_login_get(_request: Request) -> Response:
-        return _login_form()
+    async def console_login_get(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
+        return _login_form(request)
 
     async def console_login_post(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         try:
             form = await _read_form(request)
         except ValueError:
-            return _login_form("Request body too large.", status_code=413)
+            return _login_form(request, "Request body too large.", status_code=413)
+        form_csrf = form.get("csrf_token", "")
+        cookie_csrf = request.cookies.get(LOGIN_CSRF_COOKIE, "")
+        if not form_csrf or not cookie_csrf or not hmac.compare_digest(form_csrf, cookie_csrf):
+            return _login_form(request, "Invalid CSRF token.", status_code=403, rotate_csrf=True)
         bearer = form.get("token", "").strip()
         if not bearer:
             header = request.headers.get("authorization", "")
@@ -274,16 +400,25 @@ def register_console_routes(
             if scheme.lower() == "bearer":
                 bearer = value.strip()
         if not bearer:
-            return _login_form("Missing bearer token.", status_code=401)
+            return _login_form(request, "Missing bearer token.", status_code=401)
         access = await verifier.verify_token(bearer)
         if access is None:
-            return _login_form("Invalid bearer token.", status_code=401)
+            return _login_form(request, "Invalid bearer token.", status_code=401)
         try:
             policy = get_policy(access.client_id)
         except RuntimeError:
-            return _login_form("No policy for token.", status_code=403)
-        sid, sess = sessions.create(policy)
+            return _login_form(request, "No policy for token.", status_code=403)
+        exp_epoch = getattr(access, "expires_at", None)
+        try:
+            sid, sess = sessions.create(policy, expires_at_epoch=exp_epoch)
+        except ValueError:
+            return _login_form(request, "Bearer token expired.", status_code=401)
+        except RuntimeError:
+            return _login_form(request, "Console session limit reached.", status_code=503)
+        sessions.delete(request.cookies.get(SESSION_COOKIE))
+        secure_cookie = _https_cookie(settings, request)
         resp = _redirect("/console")
+        resp.delete_cookie(LOGIN_CSRF_COOKIE, path="/console")
         resp.set_cookie(
             SESSION_COOKIE,
             sid,
@@ -291,7 +426,7 @@ def register_console_routes(
             samesite="strict",
             secure=secure_cookie,
             path="/console",
-            max_age=int(SESSION_TTL_SECONDS),
+            max_age=sess.max_age,
         )
         resp.set_cookie(
             CSRF_COOKIE,
@@ -300,11 +435,14 @@ def register_console_routes(
             samesite="strict",
             secure=secure_cookie,
             path="/console",
-            max_age=int(SESSION_TTL_SECONDS),
+            max_age=sess.max_age,
         )
         return resp
 
     async def console_logout(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
@@ -321,6 +459,9 @@ def register_console_routes(
         return resp
 
     async def console_home(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
@@ -430,6 +571,9 @@ def register_console_routes(
         return "".join(items)
 
     async def console_cards_get(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
@@ -447,7 +591,52 @@ def register_console_routes(
             sess=sess,
         )
 
+    def _answer_card_with_audit(
+        *,
+        policy: ClientPolicy,
+        card_id: str,
+        choice: str,
+        actor: str,
+        new_text: str | None,
+        note: str,
+        provenance: str | None,
+    ) -> dict[str, Any]:
+        check_no_secrets(note)
+        vector = None
+        if new_text is not None and new_text.strip():
+            check_no_secrets(new_text)
+            if choice == "replace":
+                vector = store._embed_foreground(new_text.strip())
+        with store._write_transaction():
+            out = _answer_card_tx(
+                store,
+                card_id,
+                choice,
+                actor,
+                new_text=new_text,
+                note=note,
+                provenance=provenance,
+                client_id=policy.client_id,
+                vector=vector,
+            )
+            audit_event = record_audit_event(
+                store,
+                action="answer_card",
+                tool="console",
+                client_id=policy.client_id,
+                principal=policy.principal,
+                actor_bot=actor,
+                target_ids=[card_id],
+                detail=f"choice={choice}",
+                emit_sink=False,
+            )
+        emit_audit_sink(audit_event)
+        return out
+
     async def console_card_answer(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
@@ -473,25 +662,14 @@ def register_console_routes(
         try:
             with pin_policy(policy):
                 out = await db_write(
-                    store.answer_card,
-                    card_id,
-                    choice,
-                    actor,
+                    _answer_card_with_audit,
+                    policy=policy,
+                    card_id=card_id,
+                    choice=choice,
+                    actor=actor,
                     new_text=new_text,
                     note=note,
                     provenance=provenance,
-                    client_id=policy.client_id,
-                )
-                await db_write(
-                    record_audit_event,
-                    store,
-                    action="answer_card",
-                    tool="console",
-                    client_id=policy.client_id,
-                    principal=policy.principal,
-                    actor_bot=actor,
-                    target_ids=[card_id],
-                    detail=f"choice={choice}",
                 )
             banner = str(out.get("summary", "Card answered."))
         except ValueError as exc:
@@ -549,6 +727,9 @@ def register_console_routes(
         return "".join(items)
 
     async def console_receipts_get(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
@@ -566,7 +747,38 @@ def register_console_routes(
             sess=sess,
         )
 
+    def _undo_with_audit(
+        *,
+        policy: ClientPolicy,
+        receipt_id: str,
+        viewer: str | None,
+    ) -> dict[str, Any]:
+        with store._write_transaction():
+            out = _undo_tx(
+                store,
+                receipt_id,
+                by=policy.client_id,
+                client_id=policy.client_id,
+                viewer=viewer,
+            )
+            audit_event = record_audit_event(
+                store,
+                action="undo",
+                tool="console",
+                client_id=policy.client_id,
+                principal=policy.principal,
+                actor_bot=viewer,
+                target_ids=[receipt_id],
+                detail="receipt undone",
+                emit_sink=False,
+            )
+        emit_audit_sink(audit_event)
+        return out
+
     async def console_receipt_undo(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
@@ -589,17 +801,11 @@ def register_console_routes(
         status_code = 200
         try:
             with pin_policy(policy):
-                out = await db_write(store.undo, rid, client_id=policy.client_id, viewer=viewer)
-                await db_write(
-                    record_audit_event,
-                    store,
-                    action="undo",
-                    tool="console",
-                    client_id=policy.client_id,
-                    principal=policy.principal,
-                    actor_bot=viewer,
-                    target_ids=[rid],
-                    detail="receipt undone",
+                out = await db_write(
+                    _undo_with_audit,
+                    policy=policy,
+                    receipt_id=rid,
+                    viewer=viewer,
                 )
             banner = str(out.get("summary", "Change undone."))
         except ValueError as exc:
@@ -619,12 +825,20 @@ def register_console_routes(
         )
 
     async def console_audit_get(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
         sess = _current_session(request)
         if sess is None:
             return _redirect("/console/login")
         policy = sess.policy
         if not _can_view_audit(policy, registered):
-            return _html_page("Forbidden", "<p>Audit log requires admin/approver or fleet stats access.</p>", sess=sess, status_code=403)
+            return _html_page(
+                "Forbidden",
+                "<p>Audit log requires unscoped fleet or full-sensitivity admin stats access.</p>",
+                sess=sess,
+                status_code=403,
+            )
         chain = await db_read(verify_audit_chain, store)
         events = await db_read(list_audit_events, store, limit=100)
         cls = "ok" if chain["ok"] else "err"

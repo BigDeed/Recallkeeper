@@ -45,13 +45,13 @@ from recallkeeper_mcp.scopes import (
 )
 from recallkeeper_mcp.secrets_guard import check_no_secrets
 from recallkeeper_mcp.sensitivity import (
-    PRIVILEGED_VIEWERS,
     classify,
     parse_sensitivity,
     privileged_listing,
     rank,
     resolve_viewer,
 )
+from recallkeeper_mcp.site_profile import current_profile
 from recallkeeper_mcp.store_bubbles import StoreBubblesMixin
 from recallkeeper_mcp.store_fts import (
     RECALL_COMMON_WORDS,
@@ -1141,7 +1141,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                     continue
                 if stag == "goal" and sens == "normal" and where.expires_at is None:
                     prior = self._conn.execute(
-                        "SELECT m.id, m.kind, m.note, m.provenance, m.created_at FROM memories m "
+                        "SELECT m.id, m.kind, m.note, m.provenance, m.created_at, m.legal_hold FROM memories m "
                         "WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL "
                         "AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ? "
                         "AND m.sensitivity = 'normal' AND m.expires_at IS NULL "
@@ -1170,7 +1170,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                             ).fetchone()
                             is not None
                         )
-                        if can_replace_governed and is_newer and not blocked:
+                        if can_replace_governed and is_newer and not blocked and not prior["legal_hold"]:
                             self._mark_superseded(prior["id"], memory_id, bot, client_id)
                             write_receipt(
                                 self, "goal_superseded",
@@ -1421,8 +1421,10 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             raise ValueError(f"Memory not found: {old_id}")
         if row["superseded_by"]:
             raise ValueError(f"Memory already superseded: {old_id}")
+        if row["legal_hold"]:
+            raise ValueError(f"Memory {old_id} is under legal hold and cannot be superseded")
         self._conn.execute(
-            "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL",
+            "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL AND legal_hold = 0",
             (new_id, old_id),
         )
         updated = self._conn.execute(
@@ -1780,7 +1782,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         sensitivity_read), so it cannot declassify what it is not cleared for.
         """
         viewer = resolve_viewer(as_bot)
-        if viewer.bot not in PRIVILEGED_VIEWERS:
+        if viewer.bot not in current_profile().privileged_viewers():
             raise ValueError(
                 f"set_sensitivity is limited to {privileged_listing()}. "
                 "Pass as_bot with one of those ids."

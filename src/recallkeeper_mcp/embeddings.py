@@ -187,7 +187,11 @@ class _HttpEmbeddingModel:
         self._model_name = model_name
         self._api_key = api_key
         self._timeout = timeout
-        self._opener = urllib.request.build_opener(_NoRedirectHandler)
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if host in _LOOPBACK_HOSTS:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
 
     def embed(self, texts: list[str]) -> list[np.ndarray]:
         body = json.dumps({"model": self._model_name, "input": texts}).encode("utf-8")
@@ -202,6 +206,10 @@ class _HttpEmbeddingModel:
             with self._opener.open(req, timeout=self._timeout) as resp:
                 raw = resp.read(_MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001 - best-effort response close
+                pass
             err = f"HTTP embedding request to {self._safe_url} failed with status {exc.code}"
             raise RuntimeError(_scrub_secret(err, self._api_key)) from None
         except Exception as exc:  # noqa: BLE001 - wrap transport errors without leaking secrets
@@ -384,20 +392,30 @@ class EmbeddingService:
             except Exception as exc:
                 self.last_error = _scrub_secret(f"{type(exc).__name__}: {exc}", self._api_key)
                 raise
-        if len(raw_vectors) != len(texts):
-            err = f"Embedding provider returned {len(raw_vectors)} vectors; expected {len(texts)}"
-            self.last_error = err
-            raise ValueError(err)
-        out: list[np.ndarray] = []
-        for i, vec in enumerate(raw_vectors):
-            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
-            if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
-                err = f"Embedding provider returned a non-finite or empty vector at index {i}"
+            if len(raw_vectors) != len(texts):
+                err = f"Embedding provider returned {len(raw_vectors)} vectors; expected {len(texts)}"
                 self.last_error = err
                 raise ValueError(err)
-            out.append(arr)
-        self.last_error = None
-        return out
+            out: list[np.ndarray] = []
+            expected_dim: int | None = None
+            for i, vec in enumerate(raw_vectors):
+                arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+                if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+                    err = f"Embedding provider returned a non-finite or empty vector at index {i}"
+                    self.last_error = err
+                    raise ValueError(err)
+                if expected_dim is None:
+                    expected_dim = int(arr.size)
+                elif int(arr.size) != expected_dim:
+                    err = (
+                        f"Embedding provider returned inconsistent vector dimensions "
+                        f"({int(arr.size)} != {expected_dim}) at index {i}"
+                    )
+                    self.last_error = err
+                    raise ValueError(err)
+                out.append(arr)
+            self.last_error = None
+            return out
 
     def embed_one(self, text: str) -> np.ndarray | None:
         vecs = self.embed([text])

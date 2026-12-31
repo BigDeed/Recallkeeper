@@ -242,7 +242,11 @@ def _undo_summary(store: MemoryStore, rid: int, ref: dict[str, Any], client_id: 
     for later in _later_receipts(store, rid, "summary_built"):
         if json.loads(later["ref"]).get("replaces") == sid:
             _refuse("A newer summary was built on top of this one. Undo that one first.")
-    row = conn.execute("SELECT id, forgotten_at, superseded_by FROM memories WHERE id = ?", (sid,)).fetchone()
+    row = conn.execute(
+        "SELECT id, forgotten_at, superseded_by, legal_hold FROM memories WHERE id = ?", (sid,)
+    ).fetchone()
+    if row is not None and row["legal_hold"]:
+        _refuse("This summary is under legal hold and cannot be retired.")
     unfolded = conn.execute("SELECT COUNT(*) FROM memories WHERE hidden_by = ?", (sid,)).fetchone()[0]
     if unfolded == 0 and (row is None or row["forgotten_at"] is not None or row["superseded_by"] is not None):
         _refuse("This summary was already undone or retired, so there is nothing left to undo.")
@@ -250,7 +254,7 @@ def _undo_summary(store: MemoryStore, rid: int, ref: dict[str, Any], client_id: 
     if row is not None and row["forgotten_at"] is None:
         conn.execute(
             "UPDATE memories SET forgotten_at = ?, forget_reason = ?, forget_source_bot = 'system', "
-            "forget_source_bot_raw = 'system', forget_written_by = ? WHERE id = ?",
+            "forget_source_bot_raw = 'system', forget_written_by = ? WHERE id = ? AND legal_hold = 0",
             (stamp, "Summary undone by the owner; the original notes are back.", client_id, sid),
         )
     scope = ref.get("scope")

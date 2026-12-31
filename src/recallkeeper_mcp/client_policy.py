@@ -12,7 +12,7 @@ from typing import Any
 
 from recallkeeper_mcp.bots import REGISTRY, require_bot, valid_ids
 from recallkeeper_mcp.sensitivity import RESTRICTED, parse_sensitivity
-from recallkeeper_mcp.site_profile import PROFILE
+from recallkeeper_mcp.site_profile import current_profile
 
 _POLICY_KEYS = frozenset(
     {
@@ -25,6 +25,12 @@ _POLICY_KEYS = frozenset(
 VALID_ROLES = ("admin", "approver", "member", "service")
 
 FLEET_CLIENT_ID = "fleet"
+OIDC_CLIENT_PREFIX = "oidc:"
+
+
+def is_reserved_oidc_client_id(name: str) -> bool:
+    """True for client IDs reserved exclusively for ephemeral OIDC JWT identities."""
+    return name.lower().startswith(OIDC_CLIENT_PREFIX)
 
 # The MCP tools registered in server.py. tools_denied entries must come from this set.
 KNOWN_TOOLS = frozenset(
@@ -71,6 +77,8 @@ class ClientPolicy:
     principal: str | None = None
     teams: frozenset[str] | None = None
     role: str | None = None
+    # True only for in-memory OIDC policies (never parsed from disk JSON sidecars).
+    ephemeral: bool = False
 
     @property
     def allowed_tools(self) -> frozenset[str] | None:
@@ -181,7 +189,7 @@ def _parse_policy_body(
         raise ValueError("Policy must be a JSON object")
     # A policy file written before the provenance value was renamed uses the old spelling as
     # its key. This install's profile says what that spelling was ([compat]); none is built in.
-    for alias in PROFILE.owner_words_aliases:
+    for alias in current_profile().owner_words_aliases:
         if alias in data and "owner_words" not in data:
             data = {**{k: v for k, v in data.items() if k != alias}, "owner_words": data[alias]}
     unknown = set(data) - _POLICY_KEYS
@@ -382,6 +390,8 @@ def default_policy_for_token_name(name: str, *, token_file_is_primary: bool) -> 
         return FLEET_DEFAULT
     if name == FLEET_CLIENT_ID:
         raise ValueError(f"Client id {FLEET_CLIENT_ID!r} is reserved for the primary token")
+    if is_reserved_oidc_client_id(name):
+        raise ValueError(f"Client id {name!r} uses reserved prefix {OIDC_CLIENT_PREFIX!r}")
     if name in REGISTRY:
         return ClientPolicy(
             client_id=name,
@@ -420,6 +430,11 @@ def policy_for_token_file(
     if client_id == FLEET_CLIENT_ID:
         raise ValueError(
             f"Client id {FLEET_CLIENT_ID!r} is reserved for the primary token; "
+            f"rename or remove {path}"
+        )
+    if is_reserved_oidc_client_id(client_id):
+        raise ValueError(
+            f"Client id {client_id!r} uses reserved prefix {OIDC_CLIENT_PREFIX!r}; "
             f"rename or remove {path}"
         )
     sidecar = path.parent / f"{path.name}.policy.json"

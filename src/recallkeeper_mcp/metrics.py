@@ -8,7 +8,12 @@ import threading
 
 def escape_label_value(value: str) -> str:
     """Escape a Prometheus label value per exposition format 0.0.4."""
-    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
 
 
 def _format_float(value: float) -> str:
@@ -27,6 +32,7 @@ class MetricsRegistry:
         self._tool_duration_count: dict[str, int] = {}
         self._auth_failures = 0
         self._rate_limited = 0
+        self._audit_failures = 0
 
     def record_tool_call(self, tool: str, status: str, duration_seconds: float) -> None:
         """Record one completed tool invocation with status 'ok' or 'error'."""
@@ -46,6 +52,10 @@ class MetricsRegistry:
         with self._lock:
             self._rate_limited += 1
 
+    def record_audit_failure(self) -> None:
+        with self._lock:
+            self._audit_failures += 1
+
     def render_prometheus(
         self,
         *,
@@ -60,6 +70,7 @@ class MetricsRegistry:
             dur_count = sorted(self._tool_duration_count.items())
             auth_failures = self._auth_failures
             rate_limited = self._rate_limited
+            audit_failures = self._audit_failures
 
         lines: list[str] = [
             "# HELP recallkeeper_tool_calls_total Total MCP tool calls by tool and status.",
@@ -98,6 +109,9 @@ class MetricsRegistry:
                 "# HELP recallkeeper_rate_limited_total Total HTTP requests rejected by rate limiting.",
                 "# TYPE recallkeeper_rate_limited_total counter",
                 f"recallkeeper_rate_limited_total {rate_limited}",
+                "# HELP recallkeeper_audit_failures_total Total failed compliance audit log writes.",
+                "# TYPE recallkeeper_audit_failures_total counter",
+                f"recallkeeper_audit_failures_total {audit_failures}",
                 "# HELP recallkeeper_embeddings_enabled Whether embedding generation is enabled (1 or 0).",
                 "# TYPE recallkeeper_embeddings_enabled gauge",
                 f"recallkeeper_embeddings_enabled {1 if embeddings_enabled else 0}",

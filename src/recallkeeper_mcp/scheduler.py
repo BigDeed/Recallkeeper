@@ -91,6 +91,8 @@ class Scheduler:
     def _run_upkeep(self) -> Any:
         from recallkeeper_mcp.upkeep import run_upkeep
 
+        if getattr(self.store, "db_path", None) is None:
+            return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
         with self.store._hold_write_lock():
             return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
 
@@ -111,7 +113,13 @@ class Scheduler:
                     if (env("CONSOLE") or "").strip().lower() in ("1", "true", "yes", "on"):
                         base = (env("PUBLIC_URL") or "").strip().rstrip("/")
                         if base:
-                            console_url = f"{base}/console/cards"
+                            from recallkeeper_mcp.webhooks import validate_webhook_url
+
+                            candidate = f"{base}/console/cards"
+                            try:
+                                console_url = validate_webhook_url(candidate)
+                            except ValueError:
+                                log.warning("review webhook omitted invalid console URL")
                     send_review_card_webhook(webhook_url, pending, console_url=console_url)
         except Exception as exc:  # noqa: BLE001 - webhook delivery must never fail the audit job
             log.warning("review webhook delivery skipped (%s)", type(exc).__name__)
@@ -126,6 +134,10 @@ class Scheduler:
         import os
         import sqlite3
         import tempfile
+
+        if getattr(self.store, "db_path", None) is None:
+            log.info("skipping local SQLite backup for non-SQLite backend")
+            return None
 
         dest_dir = self.data_dir / "backups"
         dest_dir.mkdir(parents=True, exist_ok=True)

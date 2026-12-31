@@ -252,6 +252,11 @@ def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
 def _validate_legacy(
     store: MemoryStore, rec: dict[str, Any], file_entity_ids: set[str], line: int
 ) -> None:
+    for v11_key in ("legal_hold", "principal", "legal_hold_reason"):
+        if v11_key in rec:
+            raise ImportFormatError(
+                line, f"{v11_key} requires export_version {EXPORT_VERSION}"
+            )
     if not isinstance(rec.get("content"), str) or not rec["content"].strip():
         raise ImportFormatError(line, "content is required and must be a non-empty string")
     kind = "note" if rec.get("note") else rec.get("kind", "fact")
@@ -355,16 +360,18 @@ def parse_and_validate(
 # ------------------------------------------------------------------ writing
 
 
-def _tombstone(conn: sqlite3.Connection, memory_id: str, reason: str) -> None:
-    conn.execute(
-        "UPDATE memories SET superseded_by = NULL, "
+def _tombstone(conn: sqlite3.Connection, memory_id: str, reason: str) -> bool:
+    conn.execute("UPDATE memories SET superseded_by = NULL WHERE id = ?", (memory_id,))
+    cur = conn.execute(
+        "UPDATE memories SET "
         "forgotten_at = COALESCE(forgotten_at, ?), "
         "forget_reason = COALESCE(forget_reason, ?), "
         "forget_source_bot = COALESCE(forget_source_bot, source_bot), "
         "forget_source_bot_raw = COALESCE(forget_source_bot_raw, source_bot_raw, source_bot) "
-        "WHERE id = ?",
+        "WHERE id = ? AND legal_hold = 0",
         (utc_now_iso(), reason, memory_id),
     )
+    return bool(cur.rowcount)
 
 
 def _insert_entities(conn: sqlite3.Connection, ents: list[dict[str, Any]]) -> None:
@@ -455,8 +462,8 @@ def _import_v2_in_tx(
     ).fetchone()
     _insert_v2(store, rec, None if dangling else target, vector=vector)
     if dangling:
-        _tombstone(conn, rec["id"], "import: the row that superseded this one is missing")
-        result.tombstoned += 1
+        if _tombstone(conn, rec["id"], "import: the row that superseded this one is missing"):
+            result.tombstoned += 1
     result.imported += 1
     result.ids.append(rec["id"])
 
@@ -569,8 +576,8 @@ def import_lines(store: MemoryStore, lines: Any) -> ImportResult:
                 continue  # an existing row matched; leave its state alone
             new_target = id_map.get(old_target)
             if new_target is None:
-                _tombstone(conn, new_id, "import: the row that superseded this one is missing")
-                result.tombstoned += 1
+                if _tombstone(conn, new_id, "import: the row that superseded this one is missing"):
+                    result.tombstoned += 1
             elif new_target != new_id:
                 conn.execute(
                     "UPDATE memories SET superseded_by = ? WHERE id = ?", (new_target, new_id)

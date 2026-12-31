@@ -237,7 +237,8 @@ def unfold(
     ids = sorted(r["id"] for r in rows)
     conn.execute("UPDATE memories SET hidden_by = NULL WHERE hidden_by = ?", (summary_id,))
     summary = conn.execute(
-        "SELECT id, sensitivity, forgotten_at, superseded_by FROM memories WHERE id = ?", (summary_id,)
+        "SELECT id, sensitivity, forgotten_at, superseded_by, legal_hold FROM memories WHERE id = ?",
+        (summary_id,),
     ).fetchone()
     if summary is not None:
         highest = max([summary["sensitivity"], *(r["sensitivity"] for r in rows)], key=rank)
@@ -246,7 +247,11 @@ def unfold(
                 "UPDATE memories SET sensitivity = ?, sensitivity_source = 'auto' WHERE id = ?",
                 (highest, summary_id),
             )
-        if summary["forgotten_at"] is None and summary["superseded_by"] is None:
+        if (
+            summary["forgotten_at"] is None
+            and summary["superseded_by"] is None
+            and not summary["legal_hold"]
+        ):
             conn.execute(
                 "UPDATE memories SET forgotten_at = ?, forget_reason = ?, forget_source_bot = ?, "
                 "forget_source_bot_raw = ?, forget_written_by = 'system' WHERE id = ?",

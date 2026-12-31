@@ -1,7 +1,10 @@
-# Enterprise Guide (v0.5.0)
+# Enterprise Guide (v1.0.0)
 
-This guide describes the enterprise features added in Recallkeeper v0.5.0. All new
-features are opt-in and keep single-user `stdio` and default SQLite setups unchanged.
+This guide describes the enterprise and general-availability capabilities in
+Recallkeeper v1.0.0. All enterprise features remain opt-in and keep single-user
+`stdio` and default SQLite setups unchanged (6-tool `core` MCP contract at `8995`
+bytes, `450`-word instructions, zero new mandatory dependencies, and additive SQLite
+schema `v11`).
 
 ## 1. Dynamic `profile.toml` hot-reload
 
@@ -92,19 +95,31 @@ The HTTP server exposes three probe and telemetry endpoints alongside `/health`:
 - **Docker Compose (`docker-compose.yml`):** Single-node setup with named `/data`
   volume, `read_only: true`, memory `/tmp`, `no-new-privileges:true`, `cap_drop: [ALL]`,
   and loopback port binding `127.0.0.1:47840:47840`.
-- **Helm chart (`deploy/helm/recallkeeper/`):** Helm v2 chart deploying a hardened
-  single-replica `StatefulSet` (`runAsNonRoot: true`, UID `10001`,
-  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`,
-  `/livez` and `/readyz` probes, PVC at `/data`, memory `/tmp`). Optional token secrets
-  use a non-root `copy-token` initContainer to materialize a mode `0600` token file on a
-  memory `emptyDir`.
+- **Helm chart (`deploy/helm/recallkeeper/`):** Helm v2 chart supporting two modes:
+  - Default single-replica `StatefulSet` (`postgres.enabled: false`) with PVC at `/data`.
+  - Stateless multi-replica `Deployment` (`postgres.enabled: true`, `replicaCount >= 2`)
+    with no PVC and `RECALLKEEPER_DATABASE_URL` injected via `secretKeyRef` from
+    `postgres.existingSecret[postgres.secretKey]`.
+  Both modes run as `runAsNonRoot: true`, UID `10001`, `readOnlyRootFilesystem: true`,
+  `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `RuntimeDefault`
+  seccomp, `/livez` and `/readyz` probes, memory `/tmp`, and optional non-root
+  `copy-token` initContainer materializing a mode `0600` token file.
 - **Release workflow (`.github/workflows/release.yml`):** On `v*` tags, builds the
   sdist and wheel, verifies `tests/test_release_metadata.py`, publishes a GitHub
-  Release, and runs PyPI Trusted Publishing only when `vars.PYPI_PUBLISH_ENABLED == 'true'`.
+  Release, runs PyPI Trusted Publishing only when `vars.PYPI_PUBLISH_ENABLED == 'true'`,
+  and publishes multi-arch `linux/amd64,linux/arm64` air-gapped container images to
+  `ghcr.io/bigdeed/recallkeeper:<version>` and `:latest` on public repositories (unless
+  `vars.GHCR_PUBLISH_ENABLED == 'false'`).
 - **Windows Task Scheduler (`scripts/install-windows-tasks.ps1`):** Registers
-  `Recallkeeper-MCP`, `Recallkeeper-Backup`, `Recallkeeper-Ingest`, and
-  `Recallkeeper-Audit`. Supports `-RenderOnly <Dir>` to generate and inspect the four
-  UTF-8 Task Scheduler XML files with zero side effects outside `<Dir>`.
+  `Recallkeeper-MCP`, `Recallkeeper-Backup` (invoking `python -m recallkeeper_mcp.entry backup`),
+  `Recallkeeper-Ingest`, and `Recallkeeper-Audit`. Validates `$HostAddress` format and
+  supports `-RenderOnly <Dir>` to generate and inspect the four UTF-8 Task Scheduler
+  XML files with zero side effects outside `<Dir>`.
+- **Verified SQLite backup command (`recallkeeper backup`):** Checks `dbguard`, holds
+  `dblock.acquire_shared`, backs up via SQLite `.backup` to a temp file, runs
+  `PRAGMA journal_mode=DELETE` and `PRAGMA integrity_check`, atomically replaces the
+  destination, and rotates old timestamped copies (`--keep` or
+  `RECALLKEEPER_BACKUP_KEEP`, default `14`).
 
 ## 5. Governance, tenancy, and compliance
 
@@ -221,10 +236,11 @@ after scheduled audits when pending review cards exist. Payloads contain only co
 known severity totals, a timestamp, and an optional `/console/cards` link (never memory
 text, entity names, or secrets).
 
-### Repository ADR and rulebook sync (`recallkeeper sync-repo`)
+### Repository ADR and rulebook sync (`recallkeeper sync-repo` and GitHub Action)
 
 Sync ADRs (`docs/adr/*.md`, `docs/decisions/*.md`, `adr/*.md`) and agent rulebooks
-(`CLAUDE.md`, `AGENTS.md`, `.cursor/rules/*.mdc`) from a local repository checkout:
+(`CLAUDE.md`, `AGENTS.md`, `.cursor/rules/*.mdc`) from a local repository checkout
+(SQLite or PostgreSQL):
 
 ```bash
 recallkeeper sync-repo /path/to/repo --project core-api --approve-decisions --dry-run --check-conflicts
@@ -232,15 +248,34 @@ recallkeeper sync-repo /path/to/repo --team platform --approve-decisions --check
 ```
 
 Symlinks, path escapes, and files larger than 256 KiB are rejected. Every extracted
-entry and line is screened by `secrets_guard.check_no_secrets` before writing (and
-during `--dry-run`) without echoing secret values. Re-runs are idempotent via stable
-`repo:<path>` / `repo:<path>#<section>` keys; `--check-conflicts` exits `1` when
-contradictions are found in the target scope.
+entry and unchunked rulebook body is screened by `secrets_guard.check_no_secrets` before
+writing (and during `--dry-run`) without echoing secret values. Re-runs are idempotent
+via stable `repo:<path>` / `repo:<path>#<section>` keys, retire vanished or renamed
+sections (respecting `legal_hold`), detect cross-heading conflicts, and exit `1` on
+errors, blocked secrets, or `--check-conflicts` contradictions.
 
-## 7. Optional Postgres + `pgvector` backend
+In GitHub Actions, use the reusable composite action (`action.yml`):
 
-SQLite remains the default backend. To target PostgreSQL with `pgvector`, install the
-optional dependency separately and set `RECALLKEEPER_DATABASE_URL`:
+```yaml
+- uses: BigDeed/Recallkeeper@v1
+  with:
+    repo-path: .
+    project: core-api
+    dry-run: "true"
+    check-conflicts: "true"
+    database-url: ${{ secrets.RECALLKEEPER_DATABASE_URL }}
+```
+
+All inputs are passed exclusively through step environment variables (never
+interpolated into `run:` scripts), boolean inputs are validated strictly, `=` flag
+syntax prevents leading-dash ambiguity, and `psycopg[binary]` is installed only when
+`database-url` uses `postgresql://` or `postgres://`.
+
+## 7. Optional Postgres + `pgvector` backend and multi-replica mode
+
+SQLite remains the default backend. To target PostgreSQL with `pgvector` (including
+stateless multi-replica HTTP deployments), install the optional dependency separately
+and set `RECALLKEEPER_DATABASE_URL`:
 
 ```bash
 pip install "psycopg[binary]"
@@ -249,7 +284,40 @@ export RECALLKEEPER_DATABASE_URL="postgresql://user:pass@db.example.com:5432/rec
 
 The `StorageBackend` protocol routes empty or `sqlite:` URLs to `MemoryStore` and
 `postgresql://` / `postgres://` URLs to `PostgresMemoryStore` (configurable
-`vector_dim`, default `384`). All SQL statements are parameterized with `%s`, DSN
-passwords and secret query parameters (`password`, `sslpassword`, `passfile`) are
-redacted from `repr()` and errors, `legal_hold` is enforced on `forget()`, and
-`access_audit_log` uses the same SHA-256 hash chain as SQLite.
+`vector_dim`, default `384`) across both `server.py` and `cli.py`. In v1.0.0:
+
+- **Full 26-tool parity (`postgres_ops.py`):** `ask`, `brief`, budget-packed `bubble`,
+  entities, `about`, `timeline`, audits, review cards, receipts, undo, feedback,
+  retention, `legal_hold`, `purge_subject`, and health/metrics hooks all run natively
+  against PostgreSQL (with `upkeep.py` skipping SQLite-only jobs cleanly).
+- **Thread-safe pooling (`postgres_pool.py`):** `PostgresConnectionPool` (`max_size=10`)
+  serves concurrent reads across separate pooled connections with rollback-on-return
+  and dead-connection eviction.
+- **Multi-replica shared state (`oauth_store.py`, `rate_limit.py`):**
+  `PostgresOAuthStore` (hashed tokens, `SELECT ... FOR UPDATE` in `oauth_state`) and
+  `PostgresRateLimitBackend` (advisory-locked sliding 60s window in `rate_limit_hits`
+  with fail-open local fallback) are selected automatically for PostgreSQL URLs, and
+  `recallkeeper oauth-revoke` revokes grants directly in PostgreSQL.
+- **Security and CI:** All SQL statements use `%s` parameterization, DSN passwords and
+  secret query parameters (`password`, `sslpassword`, `passfile`) are redacted from
+  `repr()` and errors, `legal_hold` is enforced across write/supersede/purge paths,
+  `access_audit_log` serializes SHA-256 hash-chain appends with `pg_advisory_xact_lock`,
+  and `.github/workflows/ci.yml` runs `tests/test_v100_postgres_live.py` against a live
+  `pgvector/pgvector:pg16` service container.
+
+### v1.0.0 hardening highlights
+
+- Dynamic `current_profile()` lookups across visibility, sensitivity, provenance,
+  `store.py`, `store_search.py`, `ask.py`, `entity_learning.py`, `client_policy.py`,
+  and `audit.py` so `SIGHUP` updates take effect everywhere.
+- Fail-closed omitted `teams` for project-restricted non-fleet tokens (while keeping
+  `fleet` and unscoped non-fleet tokens unrestricted).
+- Wired `RECALLKEEPER_OIDC_*` and `/oauth/oidc/*` in `server.py`/`oauth_flow.py`,
+  reserved `oidc:` prefixes exclusively for verified JWTs, and tracked explicit
+  `ClientPolicy.ephemeral` flags.
+- SSRF blocking (private, loopback, link-local, metadata, IPv6-mapped IPv4, DNS checks,
+  and IP pinning) on outbound webhooks unless `RECALLKEEPER_WEBHOOK_ALLOW_PRIVATE=1`.
+- Complete `legal_hold` enforcement across supersede/unfold/import/Postgres paths,
+  complete `purge_subject` summary and aux-table erasure, scoped `/console/audit`,
+  pre-auth login CSRF, and `recallkeeper token-issue --sensitivity-read` support for
+  all enterprise tiers (`internal`, `confidential`, `restricted`, `medical`, `id`).

@@ -70,11 +70,21 @@ def _csrf_from_html(body: str) -> str:
 # ------------------------------------------------------------------ webhooks
 
 
-def test_webhook_url_validation_and_formats() -> None:
+def test_webhook_url_validation_and_formats(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RECALLKEEPER_WEBHOOK_ALLOW_PRIVATE", raising=False)
     assert validate_webhook_url("https://hooks.slack.com/services/T0/B0/XX").startswith("https://")
+    for loopback_http in (
+        "http://127.0.0.1:9999/hook",
+        "http://localhost:9999/hook",
+        "http://[::1]:9999/hook",
+    ):
+        with pytest.raises(ValueError):
+            validate_webhook_url(loopback_http)
+    monkeypatch.setenv("RECALLKEEPER_WEBHOOK_ALLOW_PRIVATE", "1")
     assert validate_webhook_url("http://127.0.0.1:9999/hook") == "http://127.0.0.1:9999/hook"
     assert validate_webhook_url("http://localhost:9999/hook") == "http://localhost:9999/hook"
     assert validate_webhook_url("http://[::1]:9999/hook") == "http://[::1]:9999/hook"
+    monkeypatch.delenv("RECALLKEEPER_WEBHOOK_ALLOW_PRIVATE", raising=False)
     for bad in (
         "",
         "http://example.com/hook",
@@ -109,7 +119,10 @@ def test_webhook_url_validation_and_formats() -> None:
     assert generic["console_url"] == "https://rk.example.com/console/cards"
 
 
-def test_webhook_delivery_refuses_redirects_and_hides_url_secrets(caplog: pytest.LogCaptureFixture) -> None:
+def test_webhook_delivery_refuses_redirects_and_hides_url_secrets(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RECALLKEEPER_WEBHOOK_ALLOW_PRIVATE", "1")
     received: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -195,6 +208,15 @@ def test_scheduler_audit_triggers_webhook_counts_only(
 # ------------------------------------------------------------------ console
 
 
+def _login_post(client: TestClient, token: str):
+    page = client.get("/console/login")
+    return client.post(
+        "/console/login",
+        data={"token": token, "csrf_token": _csrf_from_html(page.text)},
+        follow_redirects=False,
+    )
+
+
 def test_console_disabled_by_default_returns_404(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path, console_enabled=False)
     s = MemoryStore(settings.db_path, EmbeddingService(model_name="unused", enabled=False), allow_create=True)
@@ -202,7 +224,7 @@ def test_console_disabled_by_default_returns_404(tmp_path: Path) -> None:
         verifier = FileTokenVerifier(settings.token_file, settings.tokens_dir)
         mcp = create_mcp_server(settings, s, verifier=verifier)
         app = build_http_app(mcp, settings, s)
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1:47890") as client:
             assert client.get("/console").status_code == 404
             assert client.get("/console/login").status_code == 404
     finally:
@@ -268,16 +290,16 @@ def test_console_auth_csrf_xss_scoping_cards_receipts_and_audit(tmp_path: Path) 
 
         # Restricted client checks, then clear cookies for fleet owner checks
         # (TestClient lifespan closes `store` when its context exits).
-        with TestClient(app) as c_res:
+        with TestClient(app, base_url="http://127.0.0.1:47890") as c_res:
             r_unauth = c_res.get("/console", follow_redirects=False)
             assert r_unauth.status_code == 303
             assert r_unauth.headers["x-frame-options"] == "DENY"
             assert "default-src 'none'" in r_unauth.headers["content-security-policy"]
 
-            r_bad = c_res.post("/console/login", data={"token": "wrong-token"})
+            r_bad = _login_post(c_res, "wrong-token")
             assert r_bad.status_code == 401
 
-            r_ok = c_res.post("/console/login", data={"token": abacus_token}, follow_redirects=False)
+            r_ok = _login_post(c_res, abacus_token)
             assert r_ok.status_code == 303
             assert "httponly" in r_ok.headers["set-cookie"].lower()
             assert "samesite=strict" in r_ok.headers["set-cookie"].lower()
@@ -315,7 +337,7 @@ def test_console_auth_csrf_xss_scoping_cards_receipts_and_audit(tmp_path: Path) 
             assert r_out.status_code == 303
 
             c_res.cookies.clear()
-            assert c_res.post("/console/login", data={"token": fleet_token}, follow_redirects=False).status_code == 303
+            assert _login_post(c_res, fleet_token).status_code == 303
             home = c_res.get("/console")
             assert home.status_code == 200 and "Audit chain" in home.text
 
@@ -387,6 +409,7 @@ def test_console_dynamic_profile_and_session_revalidation(tmp_path: Path) -> Non
             sensitivity_read=frozenset(),
             write=True,
             tools_denied=frozenset(),
+            ephemeral=True,
         )
 
         class _HybridVerifier:
@@ -408,9 +431,9 @@ def test_console_dynamic_profile_and_session_revalidation(tmp_path: Path) -> Non
         mcp = create_mcp_server(settings, s, verifier=_HybridVerifier())
         app = build_http_app(mcp, settings, s)
 
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1:47890") as client:
             # Static token session is invalidated as soon as its policy is revoked.
-            assert client.post("/console/login", data={"token": abacus_token}, follow_redirects=False).status_code == 303
+            assert _login_post(client, abacus_token).status_code == 303
             assert client.get("/console").status_code == 200
             install_policies({"fleet": FLEET_DEFAULT})
             revoked = client.get("/console", follow_redirects=False)
@@ -418,7 +441,7 @@ def test_console_dynamic_profile_and_session_revalidation(tmp_path: Path) -> Non
 
             # Ephemeral OIDC session stays valid even after static registry reload.
             client.cookies.clear()
-            assert client.post("/console/login", data={"token": "oidc-ephemeral-tok"}, follow_redirects=False).status_code == 303
+            assert _login_post(client, "oidc-ephemeral-tok").status_code == 303
             install_policies({"fleet": FLEET_DEFAULT})
             assert client.get("/console").status_code == 200
     finally:

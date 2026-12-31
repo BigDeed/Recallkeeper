@@ -50,8 +50,22 @@ def run_upkeep(
     from recallkeeper_mcp.summaries import run_summaries
 
     today = today or datetime.now(timezone.utc).date()
+    is_non_sqlite = getattr(store, "db_path", None) is None
     out: dict[str, Any] = {}
-    if dry_run:
+    if is_non_sqlite:
+        expired_job = (
+            (lambda: {"dry_run": True, "would_forget": store.count_expired_due(now)})
+            if dry_run
+            else (lambda: {"forgotten": store.expire_due(now)})
+        )
+        jobs: list[tuple[str, Any]] = [
+            ("expired", expired_job),
+            ("summaries", lambda: {"skipped": "postgres"}),
+            ("owner_updates", lambda: {"skipped": "postgres"}),
+            ("auto_close", lambda: {"skipped": "postgres"}),
+            ("entities", lambda: {"skipped": "postgres"}),
+        ]
+    elif dry_run:
         jobs = [
             ("expired", lambda: {"dry_run": True, "would_forget": store.count_expired_due(now)}),
             ("summaries", lambda: run_summaries(store, today, now, dry_run=True)),

@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
+import socket
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -21,6 +24,10 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 from mcp.server.auth.provider import AccessToken
 
 from recallkeeper_mcp.client_policy import ClientPolicy, _parse_policy_body
+from recallkeeper_mcp.config import env
+
+if TYPE_CHECKING:
+    from recallkeeper_mcp.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +37,8 @@ _MAX_JWT_BYTES = 16384
 _MAX_JWKS_BYTES = 262_144
 _JWKS_TIMEOUT_S = 5.0
 _JWKS_REFRESH_COOLDOWN_S = 10.0
+_JWKS_FAILURE_BACKOFF_S = 1.0
+_MAX_MISSING_KIDS = 256
 
 
 def looks_like_jwt(token: str) -> bool:
@@ -40,7 +49,43 @@ def looks_like_jwt(token: str) -> bool:
     return len(parts) == 3 and all(bool(p) for p in parts)
 
 
-def _validate_endpoint_url(url: str, *, what: str) -> str:
+def _allow_private_endpoints() -> bool:
+    return (env("OIDC_ALLOW_PRIVATE") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+    )
+
+
+def _check_resolved_host(host: str, port: int, *, what: str, allow_private: bool) -> None:
+    if allow_private:
+        return
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"{what} host could not be resolved") from exc
+    for info in infos:
+        raw_ip = info[4][0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(addr):
+            raise ValueError(f"{what} must not resolve to a private, loopback, or link-local address")
+
+
+def _validate_endpoint_url(
+    url: str, *, what: str, allow_private: bool | None = None
+) -> str:
     raw = (url or "").strip()
     if not raw or any(ord(c) <= 0x1F or ord(c) == 0x7F or c in " \\" for c in raw):
         raise ValueError(f"{what} must be a valid https URL")
@@ -48,8 +93,21 @@ def _validate_endpoint_url(url: str, *, what: str) -> str:
     host = (parts.hostname or "").lower()
     if not host or parts.username or parts.password or parts.fragment:
         raise ValueError(f"{what} must not include userinfo or fragment")
-    if parts.scheme != "https" and not (parts.scheme == "http" and host in _LOOPBACK_HOSTS):
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{what} has an invalid port") from exc
+    is_loopback_http = parts.scheme == "http" and host in _LOOPBACK_HOSTS
+    if parts.scheme != "https" and not is_loopback_http:
         raise ValueError(f"{what} must use https (http allowed only for loopback)")
+    allow_priv = _allow_private_endpoints() if allow_private is None else allow_private
+    if not allow_priv and not is_loopback_http:
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            addr = None
+        if addr is not None and _is_disallowed_ip(addr):
+            raise ValueError(f"{what} must not target a private, loopback, or link-local IP")
     return raw
 
 
@@ -106,33 +164,58 @@ def _sanitize_principal(value: Any) -> str | None:
     return cleaned
 
 
+def _is_claim_scalar(value: Any) -> bool:
+    return isinstance(value, str) or type(value) is bool
+
+
 def _claim_matches(claims: dict[str, Any], key: str, expected: Any) -> bool:
     if key not in claims:
         return False
     actual = claims[key]
-    wanted = [expected] if isinstance(expected, str) else expected
-    if not isinstance(wanted, list) or not all(isinstance(v, str) for v in wanted) or not wanted:
+    wanted = [expected] if _is_claim_scalar(expected) else expected
+    if (
+        not isinstance(wanted, list)
+        or not wanted
+        or not all(_is_claim_scalar(v) for v in wanted)
+    ):
         return False
-    if isinstance(actual, str):
-        return actual in wanted
+    if _is_claim_scalar(actual):
+        return any(type(actual) is type(target) and actual == target for target in wanted)
     if isinstance(actual, list):
-        return any(isinstance(item, str) and item in wanted for item in actual)
+        return any(
+            _is_claim_scalar(item) and type(item) is type(target) and item == target
+            for item in actual
+            for target in wanted
+        )
     return False
+
+
+def _read_bounded_json_response(resp: httpx.Response, *, limit: int = _MAX_JWKS_BYTES, what: str) -> Any:
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in resp.iter_bytes():
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"{what} exceeds size limit")
+        chunks.append(chunk)
+    return json.loads(b"".join(chunks))
 
 
 def _fetch_jwks_http(url: str) -> dict[str, Any]:
     checked = _validate_endpoint_url(url, what="oidc_jwks_url")
+    parts = urlsplit(checked)
+    host = (parts.hostname or "").lower()
+    is_loopback_http = parts.scheme == "http" and host in _LOOPBACK_HOSTS
+    _check_resolved_host(
+        host,
+        parts.port or (443 if parts.scheme == "https" else 80),
+        what="oidc_jwks_url",
+        allow_private=is_loopback_http or _allow_private_endpoints(),
+    )
     with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
         with client.stream("GET", checked) as resp:
             resp.raise_for_status()
-            chunks: list[bytes] = []
-            total = 0
-            for chunk in resp.iter_bytes():
-                total += len(chunk)
-                if total > _MAX_JWKS_BYTES:
-                    raise ValueError("JWKS response exceeds size limit")
-                chunks.append(chunk)
-    data = json.loads(b"".join(chunks))
+            data = _read_bounded_json_response(resp, limit=_MAX_JWKS_BYTES, what="JWKS response")
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise ValueError("JWKS document must contain a keys array")
     return data
@@ -160,7 +243,7 @@ class OidcVerifier:
             raise ValueError("OIDC audience is required")
         if not jwks_url and not jwks_file:
             raise ValueError("OIDC requires either jwks_url or jwks_file")
-        self.issuer = issuer.strip().rstrip("/")
+        self.issuer = issuer.strip()
         self.audience = audience.strip()
         self.jwks_url = _validate_endpoint_url(jwks_url, what="oidc_jwks_url") if jwks_url else None
         self.jwks_file = jwks_file
@@ -169,9 +252,12 @@ class OidcVerifier:
         self._jwks_fetcher = jwks_fetcher or _fetch_jwks_http
         self._claim_map = self._load_claim_map(claim_map, claim_map_file)
         self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
         self._jwks_keys: list[dict[str, Any]] = []
         self._jwks_expires_at = 0.0
         self._last_force_refresh = 0.0
+        self._last_failed_refresh = 0.0
+        self._missing_kids: dict[str, float] = {}
 
     @staticmethod
     def _load_claim_map(
@@ -191,21 +277,65 @@ class OidcVerifier:
             raise ValueError("OIDC claim map 'rules' must be a list")
         return data
 
-    def _get_jwks(self, *, force: bool = False) -> list[dict[str, Any]]:
-        now = time.monotonic()
-        with self._lock:
-            if not force and self._jwks_keys and now < self._jwks_expires_at:
-                return list(self._jwks_keys)
-            if force and (now - self._last_force_refresh) < _JWKS_REFRESH_COOLDOWN_S and self._jwks_keys:
+    def _get_jwks(
+        self, *, force: bool = False, missing_kid: str | None = None
+    ) -> list[dict[str, Any]]:
+        def _cache_hit(now: float) -> list[dict[str, Any]] | None:
+            if not self._jwks_keys:
+                return None
+            if not force and now < self._jwks_expires_at:
                 return list(self._jwks_keys)
             if force:
-                self._last_force_refresh = now
-        loaded = self._load_jwks_raw()
-        keys = [k for k in loaded.get("keys", []) if isinstance(k, dict)]
+                if missing_kid is not None and self._missing_kids.get(missing_kid, 0.0) > now:
+                    return list(self._jwks_keys)
+                if (
+                    self._last_force_refresh > 0.0
+                    and (now - self._last_force_refresh) < _JWKS_REFRESH_COOLDOWN_S
+                ):
+                    return list(self._jwks_keys)
+                if (
+                    self._last_failed_refresh > 0.0
+                    and (now - self._last_failed_refresh) < _JWKS_FAILURE_BACKOFF_S
+                    and missing_kid is None
+                ):
+                    return list(self._jwks_keys)
+            return None
+
+        now = time.monotonic()
         with self._lock:
-            self._jwks_keys = keys
-            self._jwks_expires_at = time.monotonic() + self.jwks_ttl
-        return list(keys)
+            cached = _cache_hit(now)
+            if cached is not None:
+                return cached
+        with self._fetch_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = _cache_hit(now)
+                if cached is not None:
+                    return cached
+            try:
+                loaded = self._load_jwks_raw()
+            except Exception:
+                with self._lock:
+                    self._last_failed_refresh = time.monotonic()
+                raise
+            keys = [k for k in loaded.get("keys", []) if isinstance(k, dict)]
+            done = time.monotonic()
+            with self._lock:
+                self._jwks_keys = keys
+                self._jwks_expires_at = done + self.jwks_ttl
+                self._last_failed_refresh = 0.0
+                if force:
+                    self._last_force_refresh = done
+                present_kids = {str(k["kid"]) for k in keys if isinstance(k.get("kid"), str)}
+                self._missing_kids = {
+                    k: exp for k, exp in self._missing_kids.items() if exp > done and k not in present_kids
+                }
+                if missing_kid is not None and missing_kid not in present_kids:
+                    if len(self._missing_kids) >= _MAX_MISSING_KIDS:
+                        oldest = min(self._missing_kids, key=self._missing_kids.__getitem__)
+                        del self._missing_kids[oldest]
+                    self._missing_kids[missing_kid] = done + _JWKS_REFRESH_COOLDOWN_S
+            return list(keys)
 
     def _load_jwks_raw(self) -> dict[str, Any]:
         if self.jwks_file is not None:
@@ -222,7 +352,7 @@ class OidcVerifier:
         keys = self._get_jwks(force=False)
         matched = [k for k in keys if kid is None or k.get("kid") == kid]
         if kid is not None and not matched:
-            keys = self._get_jwks(force=True)
+            keys = self._get_jwks(force=True, missing_kid=kid)
             matched = [k for k in keys if k.get("kid") == kid]
         out: list[Any] = []
         for jwk in matched:
@@ -303,6 +433,7 @@ class OidcVerifier:
         policy = self.map_claims_to_policy(claims, client_id)
         if policy is None:
             return None
+        policy = replace(policy, ephemeral=True)
         access = AccessToken(
             token=raw_jwt,
             client_id=client_id,
@@ -396,10 +527,21 @@ def exchange_oidc_code(
     if http_post is not None:
         payload = http_post(endpoint, form)
     else:
+        parts = urlsplit(endpoint)
+        host = (parts.hostname or "").lower()
+        is_loopback_http = parts.scheme == "http" and host in _LOOPBACK_HOSTS
+        _check_resolved_host(
+            host,
+            parts.port or (443 if parts.scheme == "https" else 80),
+            what="oidc_token_endpoint",
+            allow_private=is_loopback_http or _allow_private_endpoints(),
+        )
         with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
-            resp = client.post(endpoint, data=form)
-            resp.raise_for_status()
-            payload = resp.json()
+            with client.stream("POST", endpoint, data=form) as resp:
+                resp.raise_for_status()
+                payload = _read_bounded_json_response(
+                    resp, limit=_MAX_JWKS_BYTES, what="OIDC token response"
+                )
     if not isinstance(payload, dict):
         raise ValueError("OIDC token response must be a JSON object")
     id_token = payload.get("id_token")
@@ -418,3 +560,20 @@ def exchange_oidc_code(
     ):
         raise ValueError("OIDC id_token nonce mismatch")
     return access, policy
+
+
+def build_oidc_verifier(settings: Settings) -> OidcVerifier | None:
+    """Construct an OidcVerifier from Settings when OIDC env vars are configured."""
+    issuer = (settings.oidc_issuer or "").strip()
+    audience = (settings.oidc_audience or "").strip()
+    if not issuer and not audience:
+        return None
+    if not issuer or not audience:
+        raise ValueError("RECALLKEEPER_OIDC_ISSUER and RECALLKEEPER_OIDC_AUDIENCE must both be set")
+    return OidcVerifier(
+        issuer=issuer,
+        audience=audience,
+        jwks_url=settings.oidc_jwks_url,
+        jwks_file=settings.oidc_jwks_file,
+        claim_map_file=settings.oidc_claim_map_file,
+    )

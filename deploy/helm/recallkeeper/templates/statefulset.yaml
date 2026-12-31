@@ -1,3 +1,4 @@
+{{- if not .Values.postgres.enabled }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -45,7 +46,23 @@ spec:
           command:
             - python
             - -c
-            - "import os, pathlib; src = pathlib.Path('/var/run/secrets/recallkeeper-src/' + os.environ['TOKEN_KEY']); dst = pathlib.Path(os.environ['TOKEN_DST']); fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.fchmod(fd, 0o600); os.write(fd, src.read_bytes()); os.close(fd)"
+            - |-
+              import os, pathlib
+              src = pathlib.Path('/var/run/secrets/recallkeeper-src/' + os.environ['TOKEN_KEY'])
+              dst = pathlib.Path(os.environ['TOKEN_DST'])
+              data = src.read_bytes()
+              fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              try:
+                  os.fchmod(fd, 0o600)
+                  view = memoryview(data)
+                  written = 0
+                  while written < len(view):
+                      n = os.write(fd, view[written:])
+                      if n <= 0:
+                          raise OSError('short write')
+                      written += n
+              finally:
+                  os.close(fd)
           env:
             - name: TOKEN_KEY
               value: {{ .Values.tokenSecretKey | quote }}
@@ -78,9 +95,11 @@ spec:
               containerPort: {{ .Values.service.port }}
               protocol: TCP
           env:
+            {{- if not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATA_DIR") }}
             - name: RECALLKEEPER_DATA_DIR
               value: {{ .Values.persistence.mountPath | quote }}
-            {{- if or .Values.existingSecret .Values.createSecret }}
+            {{- end }}
+            {{- if and (or .Values.existingSecret .Values.createSecret) (not (hasKey (.Values.env | default dict) "RECALLKEEPER_TOKEN_FILE")) }}
             - name: RECALLKEEPER_TOKEN_FILE
               value: {{ .Values.tokenMountPath | quote }}
             {{- end }}
@@ -168,3 +187,4 @@ spec:
           requests:
             storage: {{ .Values.persistence.size | quote }}
   {{- end }}
+{{- end }}

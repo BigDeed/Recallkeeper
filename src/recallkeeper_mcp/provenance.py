@@ -12,11 +12,12 @@ requested_kind, which keeps the migration additive.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 
 from recallkeeper_mcp.config import owner_name
-from recallkeeper_mcp.site_profile import OWNER_ID, PROFILE
+from recallkeeper_mcp.site_profile import current_profile
 
 PROVENANCES = ("owner_words", "bot_inferred", "imported")
 GOVERNED_KINDS = ("rule", "decision")
@@ -25,16 +26,17 @@ SEED_TAG = "seed-2026-11-03"
 _I = re.IGNORECASE
 
 
-def _owner_quote_patterns(names: tuple[str, ...]) -> list[re.Pattern[str]]:
+@functools.lru_cache(maxsize=8)
+def _owner_quote_patterns(names: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
     """Patterns that read as "the owner said this", for the owner's configured name ("Sam").
 
     The first, second and fourth forms need the name as written; the other two ignore case,
     as a bot's note may say "sam said".
     """
     if not names:
-        return []
+        return ()
     who = "(?:" + "|".join(re.escape(n) for n in names) + ")"
-    return [
+    return (
         re.compile(rf"\(\s*{who}\b[^)]*\)"),  # (Sam confirmed ...), (Sam, 2026-11-06), (Sam)
         re.compile(rf"\b{who}\s*\([^)]*\)\s*:"),  # Sam (2026-11-05 t526u): "..."
         re.compile(rf"\b{who}\s+rules?\b", _I),  # Sam rule (2026-09-14): ...
@@ -44,15 +46,13 @@ def _owner_quote_patterns(names: tuple[str, ...]) -> list[re.Pattern[str]]:
             r"specified|rejected|made|wants?|wanted|asked|decided|prefers?|signs|declined|told)\b",
             _I,
         ),
-    ]
-
-
-_OWNER_QUOTE = _owner_quote_patterns(PROFILE.owner_attribution_names())
+    )
 
 
 def quotes_owner(text: str) -> bool:
     """True when the text clearly attributes the statement to the owner."""
-    return any(p.search(text) for p in _OWNER_QUOTE)
+    patterns = _owner_quote_patterns(current_profile().owner_attribution_names())
+    return any(p.search(text) for p in patterns)
 
 
 quotes_owner = quotes_owner  # the name this had before the owner became configurable
@@ -86,13 +86,13 @@ def normalize_provenance(value: str | None) -> str | None:
     built in. Anything else is returned unchanged, so an unknown value still fails where
     provenance is validated.
     """
-    if value is not None and value in PROFILE.owner_words_aliases:
+    if value is not None and value in current_profile().owner_words_aliases:
         return "owner_words"
     return value
 
 
 def default_provenance(source_bot: str) -> str:
-    if source_bot == OWNER_ID:
+    if source_bot == current_profile().owner_id:
         return "owner_words"
     if source_bot == "system":
         return "imported"

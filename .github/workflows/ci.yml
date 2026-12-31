@@ -57,3 +57,34 @@ jobs:
       # Clients cache tool output shapes, so these two files are a compatibility promise and
       # are worth failing loudly and separately.
       - run: uv run pytest -q -p no:cacheprovider tests/test_tool_contract.py tests/test_visibility_boundaries.py
+
+  postgres:
+    name: postgres (pgvector)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: recallkeeper
+          POSTGRES_PASSWORD: recallkeeper
+          POSTGRES_DB: recallkeeper
+        options: >-
+          --health-cmd "pg_isready -U recallkeeper -d recallkeeper"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install
+        run: |
+          uv sync --frozen --group dev --python 3.12
+          uv pip install "psycopg[binary]>=3.1,<4"
+      - name: Live Postgres + pgvector tests
+        env:
+          RECALLKEEPER_TEST_POSTGRES_URL: postgresql://recallkeeper:recallkeeper@127.0.0.1:5432/recallkeeper
+        run: uv run --no-sync pytest -q -p no:cacheprovider tests/test_v100_postgres_live.py

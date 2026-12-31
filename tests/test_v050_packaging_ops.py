@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
+from recallkeeper_mcp import __version__
+
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "Dockerfile"
 DOCKERIGNORE = ROOT / ".dockerignore"
@@ -41,7 +43,15 @@ EXPECTED_TASKS = {
 }
 
 
-def _render_helm_template(text: str, *, include_secret: bool = False) -> str:
+def _render_helm_template(
+    text: str,
+    *,
+    include_secret: bool = False,
+    postgres_enabled: bool = False,
+    replica_count: int = 1,
+    pg_secret: str = "rk-pg",
+    pg_secret_key: str = "database-url",
+) -> str:
     """Resolve minimal Helm expressions in our chart templates for offline YAML parsing."""
     lines = text.splitlines()
     out: list[str] = []
@@ -54,12 +64,18 @@ def _render_helm_template(text: str, *, include_secret: bool = False) -> str:
         stripped = line.strip()
         if stripped.startswith("{{- if "):
             cond = stripped[len("{{- if ") : -len(" }}")].strip()
-            if "existingSecret" in cond and "createSecret" in cond:
+            if cond == "not .Values.postgres.enabled":
+                stack.append(not postgres_enabled)
+            elif cond == ".Values.postgres.enabled":
+                stack.append(postgres_enabled)
+            elif "existingSecret" in cond and "createSecret" in cond:
                 stack.append(include_secret)
             elif cond == ".Values.persistence.enabled":
                 stack.append(True)
             elif cond == "not .Values.persistence.enabled":
                 stack.append(False)
+            elif cond == 'not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATA_DIR")':
+                stack.append(True)
             elif cond in (".Values.resources", ".Values.persistence.storageClassName"):
                 stack.append(False)
             else:
@@ -77,15 +93,20 @@ def _render_helm_template(text: str, *, include_secret: bool = False) -> str:
             line.replace("{{ default .Release.Name .Values.fullnameOverride }}", "rk")
             .replace("{{ default .Chart.Name .Values.nameOverride }}", "recallkeeper")
             .replace("{{ .Release.Name }}", "rk")
-            .replace("{{ .Chart.AppVersion | quote }}", '"0.5.0"')
-            .replace("{{ .Values.replicaCount }}", "1")
+            .replace("{{ .Chart.AppVersion | quote }}", f'"{__version__}"')
+            .replace("{{ .Values.replicaCount }}", str(replica_count))
+            .replace(
+                '{{ required "postgres.existingSecret is required when postgres.enabled=true" .Values.postgres.existingSecret | quote }}',
+                f'"{pg_secret}"',
+            )
+            .replace("{{ .Values.postgres.secretKey | quote }}", f'"{pg_secret_key}"')
             .replace("{{ .Values.podSecurityContext.runAsNonRoot }}", "true")
             .replace("{{ .Values.podSecurityContext.runAsUser }}", "10001")
             .replace("{{ .Values.podSecurityContext.runAsGroup }}", "10001")
             .replace("{{ .Values.podSecurityContext.fsGroup }}", "10001")
             .replace("{{ .Values.podSecurityContext.fsGroupChangePolicy }}", "OnRootMismatch")
             .replace("{{ .Values.image.repository }}", "ghcr.io/bigdeed/recallkeeper")
-            .replace("{{ default .Chart.AppVersion .Values.image.tag }}", "0.5.0")
+            .replace("{{ default .Chart.AppVersion .Values.image.tag }}", __version__)
             .replace("{{ .Values.image.pullPolicy }}", "IfNotPresent")
             .replace("{{ .Values.securityContext.runAsNonRoot }}", "true")
             .replace("{{ .Values.securityContext.runAsUser }}", "10001")
@@ -175,8 +196,8 @@ def test_helm_chart_structure_and_security() -> None:
     chart = yaml.safe_load((HELM_DIR / "Chart.yaml").read_text(encoding="utf-8"))
     assert chart["apiVersion"] == "v2"
     assert chart["name"] == "recallkeeper"
-    assert chart["version"] == "0.5.0"
-    assert chart["appVersion"] == "0.5.0"
+    assert chart["version"] == __version__
+    assert chart["appVersion"] == __version__
 
     values = yaml.safe_load((HELM_DIR / "values.yaml").read_text(encoding="utf-8"))
     assert values["replicaCount"] == 1

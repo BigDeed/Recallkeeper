@@ -1,0 +1,2049 @@
+"""Full 26-tool, governance, and runtime parity mixin for PostgresMemoryStore.
+
+All SQL queries use strict ``%s`` parameterization and reuse Recallkeeper's central
+visibility, scope, BubbleV1, secrets-guard, sensitivity, provenance, and audit helpers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from collections import Counter
+from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+from typing import Any, Protocol
+
+from recallkeeper_mcp.ask import (
+    CONFIDENCE_LEVELS,
+    UNAVAILABLE,
+    how_lines,
+    unavailable_ask,
+    unavailable_brief,
+)
+from recallkeeper_mcp.bots import canonical_bot, require_bot
+from recallkeeper_mcp.bubbles import (
+    BUBBLE_PRIORITY_TAGS,
+    DEFAULT_BUDGET,
+    BubbleItem,
+    BubbleV1,
+    clamp_budget,
+    empty_bubble,
+    item_from_row,
+    pack_bubble,
+    parse_since,
+    prune_stale_next_steps,
+    unchanged_bubble,
+)
+from recallkeeper_mcp.client_policy import get_policy, may_replace_owner_rules, owner_level
+from recallkeeper_mcp.dates import parse_iso_date
+from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.entities import ENTITY_TYPES, slugify
+from recallkeeper_mcp.provenance import GOVERNED_KINDS
+from recallkeeper_mcp.scopes import WriteScope, call_scope, visibility_now
+from recallkeeper_mcp.secrets_guard import check_no_secrets
+from recallkeeper_mcp.sensitivity import parse_sensitivity, privileged_listing, resolve_viewer
+from recallkeeper_mcp.site_profile import current_profile
+from recallkeeper_mcp.store_locks import content_hash, utc_now_iso
+from recallkeeper_mcp.visibility import FLEET_CLIENT_ID, _projects_of, _teams_of, report_scope_for, scope_for
+
+log = logging.getLogger(__name__)
+
+_MAX_INGEST_BATCH = 500
+_FEEDBACK_NOTE_CHARS = 300
+_RECEIPTS_MAX = 100
+_MAX_CARDS = 50
+_MAX_AUDIT_LIMIT = 500
+_BUBBLE_CORE_LIMIT = 64
+_BUBBLE_DETAIL_LIMIT = 64
+_SUMMARY_TAG = "summary"
+_SUMMARY_BOT = "system"
+
+
+class _PgHost(Protocol):
+    vector_dim: int
+    embeddings: EmbeddingService
+    @property
+    def _lock(self) -> AbstractContextManager[Any]: ...
+    _closed: bool
+
+    def _acquire_read_conn(self) -> AbstractContextManager[Any]: ...
+    def _ensure_open(self) -> None: ...
+    def _execute(self, sql: str, params: Sequence[Any] = ()) -> Any: ...
+    def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None: ...
+    def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]: ...
+    def _commit(self) -> None: ...
+    def _rollback(self) -> None: ...
+    def _can_view(self, row: dict[str, Any], viewer: str | None, client_id: str) -> bool: ...
+    def _resolve_entity_id(self, ref: str) -> str | None: ...
+    def _can_view_entity(self, entity_id: str, viewer: str | None, client_id: str) -> bool: ...
+    def _visible_entity_ids(self, viewer: str | None, client_id: str) -> set[str]: ...
+    def _flag_visible(
+        self, memory_ids: Sequence[str], viewer: str | None, client_id: str
+    ) -> bool: ...
+    def metrics_gauges(self) -> tuple[int, int]: ...
+    def review_cards(
+        self,
+        limit: int = 5,
+        include_info: bool = False,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        with_last_run: bool = True,
+    ) -> dict[str, Any]: ...
+    @staticmethod
+    def _memory_item(
+        row: dict[str, Any],
+        *,
+        score: float | None = None,
+        cosine: float | None = None,
+        matched_by: str | None = None,
+    ) -> dict[str, Any]: ...
+    def remember_detailed(
+        self,
+        content: str,
+        kind: str,
+        source_bot: str,
+        tags: list[str] | None = None,
+        subject: str | None = None,
+        supersedes_id: str | None = None,
+        created_at: str | None = None,
+        entities: list[str] | None = None,
+        provenance: str | None = None,
+        source_ref: str | None = None,
+        enforce: bool = True,
+        event_date: str | None = None,
+        sensitivity: str | None = None,
+        client_id: str = "fleet",
+        *,
+        vector: Any = None,
+        written_by: str | None = None,
+        entity_link_source: str = "manual",
+        write_scope: WriteScope | None = None,
+        principal: str | None = None,
+        _inherited_entity_ids: Sequence[str] = (),
+        _commit: bool = True,
+    ) -> dict[str, Any]: ...
+    def recall(
+        self,
+        query: str,
+        limit: int = 10,
+        kind: str | None = None,
+        tags: list[str] | None = None,
+        subject: str | None = None,
+        include_superseded: bool = False,
+        entity: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        *,
+        min_cosine: float | None = None,
+        floor: Any = None,
+        include_hidden: bool = False,
+    ) -> list[dict[str, Any]]: ...
+    def decisions(
+        self,
+        subject: str | None = None,
+        since: str | None = None,
+        limit: int = 50,
+        only_owner_words: bool = False,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> list[dict[str, Any]]: ...
+    def record_audit_event(
+        self,
+        *,
+        action: str,
+        tool: str,
+        client_id: str,
+        principal: str | None = None,
+        actor_bot: str | None = None,
+        scope: str | None = None,
+        scope_key: str | None = None,
+        sensitivity: str | None = None,
+        target_ids: Sequence[str] = (),
+        detail: str = "",
+        emit_sink: bool = True,
+    ) -> dict[str, Any]: ...
+
+
+def _json_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str):
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        return [str(x) for x in loaded] if isinstance(loaded, list) else []
+    return []
+
+
+def _json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return dict(loaded) if isinstance(loaded, dict) else {}
+    return {}
+
+
+def _entity_dict(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "name": str(row["name"]),
+        "type": str(row["type"]),
+        "aliases": _json_list(row.get("aliases")),
+        "description": str(row.get("description") or ""),
+        "created_at": str(row.get("created_at") or ""),
+        "source": str(row.get("source") or "manual"),
+    }
+
+
+def _vis_sql(
+    viewer: str | None, client_id: str, *, report: bool = False, alias: str = "m"
+) -> tuple[str, list[Any]]:
+    vis = report_scope_for(viewer, client_id) if report else scope_for(viewer, client_id)
+    sql, params = vis.sql_fragment(alias)
+    if vis.rule is not None:
+        gate_sql, gate_params = vis.rule.sql_fragment(alias, visibility_now())
+        sql += gate_sql
+        params = [*params, *gate_params]
+    return sql.replace("?", "%s"), params
+
+
+def _is_summary_row(row: dict[str, Any]) -> bool:
+    tags = {t.lower() for t in _json_list(row.get("tags"))}
+    return str(row.get("source_bot") or "") == _SUMMARY_BOT and _SUMMARY_TAG in tags
+
+
+def _is_governed_row(row: dict[str, Any]) -> bool:
+    if str(row.get("provenance") or "") == "owner_words":
+        return True
+    kind = str(row.get("kind") or "")
+    req = str(row.get("requested_kind") or "")
+    return kind in GOVERNED_KINDS or req in GOVERNED_KINDS
+
+
+def _fingerprint(flag_type: str, memory_ids: Sequence[str]) -> str:
+    payload = f"{flag_type}:{','.join(sorted(str(x) for x in memory_ids))}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _parse_json_any(raw: Any, fallback: Any) -> Any:
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return fallback
+    return fallback
+
+
+def _scrub_pg_aux_tables(
+    host: _PgHost,
+    *,
+    delete_ids: set[str],
+    entity_id: str | None = None,
+    entity_name_keys: Sequence[str] = (),
+    entity_deleted: bool = False,
+) -> None:
+    """Mirror compliance._scrub_subject_aux_tables for Postgres backends."""
+    for mid in sorted(delete_ids):
+        host._execute("DELETE FROM feedback WHERE memory_id = %s", [mid])
+        host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
+        host._execute("DELETE FROM summary_state WHERE summary_id = %s", [mid])
+    if entity_deleted and entity_id is not None:
+        esc_eid = _like_escape(entity_id)
+        host._execute(
+            "DELETE FROM summary_state WHERE scope = %s "
+            "OR scope LIKE %s ESCAPE '\\' "
+            "OR scope LIKE %s ESCAPE '\\' "
+            "OR scope LIKE %s ESCAPE '\\'",
+            [
+                f"series:{entity_id}",
+                f"series:{esc_eid}:%",
+                f"project:%:series:{esc_eid}",
+                f"project:%:series:{esc_eid}:%",
+            ],
+        )
+        for name_key in {
+            entity_id.strip().lower(),
+            *(k.strip().lower() for k in entity_name_keys if k and k.strip()),
+        }:
+            host._execute("DELETE FROM summary_state WHERE scope = %s", [f"entity:{name_key}"])
+        for rv in host._fetchall("SELECT id, subject_key FROM rejected_values"):
+            subj = _parse_json_any(rv.get("subject_key"), None)
+            if isinstance(subj, dict):
+                ents = subj.get("entities")
+                if isinstance(ents, list) and entity_id in {str(x) for x in ents}:
+                    host._execute("DELETE FROM rejected_values WHERE id = %s", [rv["id"]])
+    for fl in host._fetchall("SELECT id, entity_id, memory_ids FROM pending_review"):
+        fids = set(_json_list(fl.get("memory_ids")))
+        if (fids & delete_ids) or (entity_deleted and entity_id and fl.get("entity_id") == entity_id):
+            host._execute("DELETE FROM pending_review WHERE id = %s", [int(fl["id"])])
+    for ac in host._fetchall("SELECT id, memory_ids, ref FROM auto_changes"):
+        ac_mids = _parse_json_any(ac.get("memory_ids"), [])
+        hit = isinstance(ac_mids, list) and bool(delete_ids.intersection(str(x) for x in ac_mids))
+        if not hit:
+            raw_ref = ac.get("ref")
+            if entity_deleted and entity_id is not None and raw_ref == entity_id:
+                hit = True
+            else:
+                ref_obj = _parse_json_any(raw_ref, None)
+                if isinstance(ref_obj, dict):
+                    ref_ids: set[str] = set()
+                    for k in ("summary_id", "memory_id", "kept", "replaced"):
+                        val = ref_obj.get(k)
+                        if isinstance(val, str):
+                            ref_ids.add(val)
+                    for k in ("folded", "unfolded", "retired", "memory_ids"):
+                        val = ref_obj.get(k)
+                        if isinstance(val, list):
+                            ref_ids.update(str(x) for x in val)
+                    if delete_ids.intersection(ref_ids):
+                        hit = True
+                    elif (
+                        entity_deleted
+                        and entity_id is not None
+                        and ref_obj.get("entity_id") == entity_id
+                    ):
+                        hit = True
+        if hit:
+            host._execute("DELETE FROM auto_changes WHERE id = %s", [int(ac["id"])])
+
+
+def _subject_hash(entity_id: str | None, principal: str | None) -> str:
+    raw = f"entity={entity_id or ''}|principal={principal or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _norm_project_key(raw: str) -> str:
+    return raw.strip().lower()
+
+
+def _tag_applies_to(tags: Sequence[str], project: str) -> bool:
+    needle = f"applies-to-{_norm_project_key(project)}"
+    return any(t.strip().lower() == needle for t in tags)
+
+
+def _priority_rank(tags: Sequence[str]) -> int:
+    lowered = {t.strip().lower() for t in tags}
+    for idx, tag in enumerate(BUBBLE_PRIORITY_TAGS):
+        if tag in lowered:
+            return idx
+    return len(BUBBLE_PRIORITY_TAGS)
+
+
+def _safe_int_vec(vec: Any, expected_dim: int) -> str:
+    from recallkeeper_mcp.postgres_backend import _format_vector_literal
+
+    return _format_vector_literal(vec, expected_dim=expected_dim)
+
+
+def _iso_day(value: str | None, fallback: date | None = None) -> date | None:
+    if not value:
+        return fallback
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return fallback
+
+
+class PostgresOpsMixin:
+    """Mixin implementing the full 26-tool, compliance, and runtime contract for Postgres."""
+
+    @property
+    def db_path(self) -> Path | None:
+        return None
+
+    def database_present(self: _PgHost) -> bool:
+        return not self._closed
+
+    def probe_ready(self: _PgHost) -> bool:
+        if self._closed:
+            return False
+        try:
+            with self._acquire_read_conn():
+                row = self._fetchone("SELECT 1 AS ok")
+                return row is not None
+        except Exception:  # noqa: BLE001 - readiness probe reports unhealthy cleanly
+            return False
+
+    def metrics_gauges(self: _PgHost) -> tuple[int, int]:
+        with self._acquire_read_conn():
+            row = self._fetchone(
+                "SELECT "
+                "COUNT(*) FILTER (WHERE forgotten_at IS NULL) AS active, "
+                "COUNT(*) FILTER (WHERE forgotten_at IS NULL AND embedding IS NULL) AS missing "
+                "FROM memories"
+            )
+        if row is None:
+            return (0, 0)
+        return (int(row.get("active") or 0), int(row.get("missing") or 0))
+
+    def unregistered_author_count(self: _PgHost) -> int:
+        with self._acquire_read_conn():
+            rows = self._fetchall("SELECT DISTINCT source_bot FROM memories")
+        return sum(1 for r in rows if canonical_bot(str(r.get("source_bot") or "")) is None)
+
+    def note_use(self: _PgHost, ids: Sequence[str], *, now: str | None = None) -> None:
+        clean = list(dict.fromkeys(str(i) for i in ids if i))
+        if not clean or self._closed:
+            return
+        stamp = now or utc_now_iso()
+        marks = ",".join("%s" for _ in clean)
+        with self._lock:
+            try:
+                self._execute(
+                    f"UPDATE memories SET use_count = use_count + 1, last_used_at = %s "
+                    f"WHERE id IN ({marks})",
+                    [stamp, *clean],
+                )
+                self._commit()
+            except Exception:  # noqa: BLE001 - use tracking is best-effort
+                self._rollback()
+                log.debug("Postgres note_use failed", exc_info=True)
+
+    def start_embedding_maintenance(self, allow_download: bool = True) -> None:
+        del allow_download
+
+    def stop_embedding_maintenance(self) -> None:
+        return None
+
+    def start_use_flush(self) -> None:
+        return None
+
+    def checkpoint(self, mode: str = "TRUNCATE") -> Any:
+        del mode
+        return None
+
+    # ------------------------------------------------------------------ entities, about, timeline
+
+    def _visible_entity_ids(self: _PgHost, viewer: str | None, client_id: str) -> set[str]:
+        vis_sql, vis_params = _vis_sql(viewer, client_id)
+        rows = self._fetchall(
+            "SELECT DISTINCT me.entity_id FROM memory_entities me "
+            "JOIN memories m ON m.id = me.memory_id "
+            "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+            f"{vis_sql}",
+            vis_params,
+        )
+        return {str(r["entity_id"]) for r in rows}
+
+    def list_entities(
+        self: _PgHost, viewer: str | None = None, client_id: str = "fleet"
+    ) -> list[dict[str, Any]]:
+        vis_sql, vis_params = _vis_sql(viewer, client_id, report=True)
+        with self._acquire_read_conn():
+            allowed = (
+                None if client_id == FLEET_CLIENT_ID else self._visible_entity_ids(viewer, client_id)
+            )
+            rows = self._fetchall("SELECT * FROM entities ORDER BY type, id")
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                eid = str(row["id"])
+                if allowed is not None and eid not in allowed:
+                    continue
+                cnt_row = self._fetchone(
+                    "SELECT COUNT(*) AS cnt FROM memory_entities me "
+                    "JOIN memories m ON m.id = me.memory_id "
+                    "WHERE me.entity_id = %s AND m.forgotten_at IS NULL "
+                    "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+                    f"{vis_sql}",
+                    [eid, *vis_params],
+                )
+                item = _entity_dict(row)
+                item["memories"] = int((cnt_row or {}).get("cnt") or 0)
+                out.append(item)
+        return out
+
+    def add_entity(
+        self: _PgHost,
+        name: str,
+        etype: str = "thing",
+        aliases: list[str] | None = None,
+        description: str = "",
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        del viewer
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Entity name must not be empty")
+        if etype not in ENTITY_TYPES:
+            raise ValueError(f"Invalid entity type {etype!r}: expected one of {sorted(ENTITY_TYPES)}")
+        alias_list = [a.strip() for a in (aliases or []) if a and a.strip()]
+        check_no_secrets(clean_name, description, *alias_list)
+        eid = slugify(clean_name)
+        now = utc_now_iso()
+        with self._lock:
+            try:
+                existing = self._fetchone("SELECT * FROM entities WHERE id = %s", [eid])
+                if existing is not None:
+                    raise ValueError(f"Entity already exists: {eid}")
+                self._execute(
+                    "INSERT INTO entities (id, name, type, aliases, description, created_at, source) "
+                    "VALUES (%s, %s, %s, %s::jsonb, %s, %s, 'manual')",
+                    [eid, clean_name, etype, json.dumps(alias_list), description.strip(), now],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {
+            "id": eid,
+            "name": clean_name,
+            "type": etype,
+            "aliases": alias_list,
+            "description": description.strip(),
+            "created_at": now,
+            "source": "manual",
+            "linked": 0,
+            "scoped": client_id != FLEET_CLIENT_ID,
+        }
+
+    def update_entity(
+        self: _PgHost,
+        entity: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        add_aliases: list[str] | None = None,
+        remove_aliases: list[str] | None = None,
+        dry_run: bool = False,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        check_no_secrets(name, description, *(add_aliases or []), *(remove_aliases or []))
+        with self._lock:
+            eid = self._resolve_entity_id(entity)
+            if eid is None or not self._can_view_entity(eid, viewer, client_id):
+                raise ValueError(f"Unknown entity {entity!r}")
+            row = self._fetchone("SELECT * FROM entities WHERE id = %s", [eid])
+            if row is None:
+                raise ValueError(f"Unknown entity {entity!r}")
+            new_name = (name or "").strip() if name is not None else str(row["name"])
+            if not new_name:
+                raise ValueError("Entity name must not be empty")
+            new_desc = description.strip() if description is not None else str(row.get("description") or "")
+            aliases = _json_list(row.get("aliases"))
+            add_clean = [a.strip() for a in (add_aliases or []) if a and a.strip()]
+            rem_lower = {a.strip().lower() for a in (remove_aliases or []) if a and a.strip()}
+            updated_aliases = [a for a in aliases if a.lower() not in rem_lower]
+            existing_lower = {a.lower() for a in updated_aliases}
+            for alias in add_clean:
+                if alias.lower() not in existing_lower:
+                    updated_aliases.append(alias)
+                    existing_lower.add(alias.lower())
+            if not dry_run:
+                try:
+                    self._execute(
+                        "UPDATE entities SET name = %s, description = %s, aliases = %s::jsonb "
+                        "WHERE id = %s",
+                        [new_name, new_desc, json.dumps(updated_aliases), eid],
+                    )
+                    self._commit()
+                except Exception:
+                    self._rollback()
+                    raise
+        ent_out = {
+            **_entity_dict(row),
+            "name": new_name,
+            "description": new_desc,
+            "aliases": updated_aliases,
+        }
+        return {
+            "entity": ent_out,
+            "dry_run": bool(dry_run),
+            "links_added": [],
+            "links_removed": [],
+            "links_added_count": 0,
+            "links_removed_count": 0,
+            "affected_memory_ids": [],
+        }
+
+    def about(
+        self: _PgHost,
+        entity: str,
+        viewer: str | None = None,
+        limit: int = 20,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        k = max(1, min(int(limit), 100))
+        vis_sql, vis_params = _vis_sql(viewer, client_id)
+        with self._acquire_read_conn():
+            eid = self._resolve_entity_id(entity)
+            if eid is None or not self._can_view_entity(eid, viewer, client_id):
+                raise ValueError(f"Unknown entity {entity!r}")
+            ent = self._fetchone("SELECT * FROM entities WHERE id = %s", [eid])
+            if ent is None:
+                raise ValueError(f"Unknown entity {entity!r}")
+            rows = self._fetchall(
+                "SELECT m.* FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
+                "WHERE me.entity_id = %s AND m.forgotten_at IS NULL "
+                "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+                f"{vis_sql} ORDER BY m.created_at DESC, m.id DESC",
+                [eid, *vis_params],
+            )
+        items = [self._memory_item(r) for r in rows]
+        shown = items[:k]
+        by_kind = Counter(str(d["kind"]) for d in items)
+        by_bot = Counter(str(d["source_bot"]) for d in items)
+        summary_lines = [f"{ent['name']} ({ent['type']}): {len(items)} active memories."]
+        for d in shown[:10]:
+            summary_lines.append(f"- [{d['kind']}] {d['content']}")
+        return {
+            "entity": _entity_dict(ent),
+            "summary": "\n".join(summary_lines),
+            "counts": {"active": len(items), "by_kind": dict(by_kind), "by_bot": dict(by_bot)},
+            "memories": shown,
+            "sources": [
+                {
+                    "memory_id": d["id"],
+                    "source_bot": d["source_bot"],
+                    "source_ref": d.get("source_ref"),
+                    "created_at": d["created_at"],
+                }
+                for d in shown
+            ],
+            "truncated": len(items) > len(shown),
+        }
+
+    def timeline(
+        self: _PgHost,
+        subject: str | None = None,
+        from_date: str | None = None,
+        to_date: str | None = None,
+        viewer: str | None = None,
+        limit: int = 100,
+        include_superseded: bool = False,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        k = max(1, min(int(limit), 200))
+        start = parse_iso_date(from_date) if from_date else None
+        end = parse_iso_date(to_date) if to_date else None
+        vis_sql, vis_params = _vis_sql(viewer, client_id)
+        where = "m.forgotten_at IS NULL AND m.hidden_by IS NULL"
+        if not include_superseded:
+            where += " AND m.superseded_by IS NULL"
+        params: list[Any] = []
+        match = "all"
+        with self._acquire_read_conn():
+            if subject and subject.strip():
+                eid = self._resolve_entity_id(subject)
+                if eid is not None:
+                    if not self._can_view_entity(eid, viewer, client_id):
+                        raise ValueError(f"Unknown entity {subject!r}")
+                    where += (
+                        " AND EXISTS (SELECT 1 FROM memory_entities me "
+                        "WHERE me.memory_id = m.id AND me.entity_id = %s)"
+                    )
+                    params.append(eid)
+                    match = "entity"
+                else:
+                    where += " AND LOWER(COALESCE(m.subject, '')) = LOWER(%s)"
+                    params.append(subject.strip())
+                    match = "subject"
+            if start is not None:
+                where += " AND COALESCE(m.event_date, SUBSTRING(m.created_at, 1, 10)) >= %s"
+                params.append(start)
+            if end is not None:
+                where += " AND COALESCE(m.event_date, SUBSTRING(m.created_at, 1, 10)) <= %s"
+                params.append(end)
+            params.extend(vis_params)
+            rows = self._fetchall(
+                f"SELECT m.* FROM memories m WHERE {where}{vis_sql} "
+                "ORDER BY COALESCE(m.event_date, SUBSTRING(m.created_at, 1, 10)) ASC, m.created_at ASC, m.id ASC",
+                params,
+            )
+        shown = rows[:k]
+        return {
+            "subject": subject,
+            "match": match,
+            "from_date": start,
+            "to_date": end,
+            "count": len(rows),
+            "truncated": len(rows) > len(shown),
+            "events": [self._memory_item(r) for r in shown],
+        }
+
+    # ------------------------------------------------------------------ ask, brief, bubble
+
+    def ask(
+        self: _PgHost,
+        question: str,
+        entity: str | None = None,
+        limit: int = 5,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        *,
+        today: date | None = None,
+        tz: tzinfo | None = None,
+        denied: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        del today, tz
+        if "ask" in denied or "recall" in denied or "decisions" in denied:
+            raise ValueError("This token may not use ask (requires recall and decisions).")
+        try:
+            hits = self.recall(question, limit=limit, entity=entity, viewer=viewer, client_id=client_id)
+            if not hits:
+                return {
+                    "status": "ok",
+                    "answer": None,
+                    "confidence": "don't know",
+                    "why": "No matching memories found.",
+                    "disputed": False,
+                    "dispute": None,
+                    "answered": False,
+                    "said_by": None,
+                    "when": None,
+                    "source": None,
+                    "current": None,
+                    "earlier": [],
+                    "earlier_total": 0,
+                    "also": [],
+                    "related": [],
+                    "sources": None,
+                    "searched": {"entity": entity, "range": None},
+                    "warnings": [],
+                }
+            best = hits[0]
+            earlier_hits = hits[1:]
+            confidence = "sure" if best.get("matched_by") == "both" else "pretty sure"
+            disputed = False
+            dispute_note: str | None = None
+            if "review_cards" not in denied:
+                with self._acquire_read_conn():
+                    flags = self._fetchall(
+                        "SELECT id, memory_ids, summary FROM pending_review "
+                        "WHERE status = 'pending' AND flag_type = 'conflict'"
+                    )
+                    for fl in flags:
+                        fids = set(_json_list(fl.get("memory_ids")))
+                        if best["id"] in fids and self._flag_visible(
+                            sorted(fids), viewer, client_id
+                        ):
+                            disputed = True
+                            dispute_note = str(fl.get("summary") or "Open conflict pending review.")
+                            confidence = "uncertain"
+                            break
+            return {
+                "status": "ok",
+                "answer": best["content"],
+                "confidence": confidence,
+                "why": None,
+                "disputed": disputed,
+                "dispute": dispute_note,
+                "answered": True,
+                "said_by": best.get("source_bot"),
+                "when": best.get("created_at"),
+                "source": best.get("source_ref"),
+                "current": {
+                    "id": best["id"],
+                    "text": best["content"],
+                    "created_at": best["created_at"],
+                },
+                "earlier": [
+                    {"id": h["id"], "text": h["content"], "created_at": h["created_at"]}
+                    for h in earlier_hits
+                ],
+                "earlier_total": len(earlier_hits),
+                "related": earlier_hits[:3],
+                "also": [],
+                "sources": [h["id"] for h in hits],
+                "searched": {"entity": entity, "range": None},
+                "warnings": [],
+            }
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001 - frozen unavailable response without leaking DB text
+            log.exception("Postgres ask failed")
+            out = unavailable_ask()
+            out["warnings"] = []
+            return out
+
+    def brief(
+        self: _PgHost,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        topic: str | None = None,
+        *,
+        now: datetime | None = None,
+        tz: tzinfo | None = None,
+        denied: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        del now, tz
+        if "brief" in denied:
+            return {
+                "status": "ok",
+                "why": None,
+                "text": "",
+                "rules": [],
+                "recent": [],
+                "open": [],
+                "open_cards": [],
+                "how": list(how_lines()),
+                "warnings": [],
+            }
+        try:
+            rules = (
+                None
+                if "decisions" in denied
+                else self.decisions(limit=10, viewer=viewer, client_id=client_id)
+            )
+            recent = (
+                self.recall(topic, limit=10, viewer=viewer, client_id=client_id)
+                if topic and "recall" not in denied
+                else ([] if "recall" not in denied else None)
+            )
+            open_cards: list[dict[str, Any]] | None = None
+            if "review_cards" not in denied:
+                open_cards = self.review_cards(
+                    limit=5, viewer=viewer, client_id=client_id, with_last_run=False
+                )["cards"]
+            lines: list[str] = []
+            if rules:
+                lines.append(f"Rules ({len(rules)}):")
+                lines.extend(f"- {r['content']}" for r in rules[:5])
+            if recent:
+                lines.append(f"Recent ({len(recent)}):")
+                lines.extend(f"- {r['content']}" for r in recent[:5])
+            return {
+                "status": "ok",
+                "why": None,
+                "text": "\n".join(lines),
+                "topic": topic,
+                "rules": rules,
+                "recent": recent,
+                "open": open_cards,
+                "open_cards": open_cards,
+                "how": list(how_lines()),
+                "warnings": [],
+            }
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001 - frozen unavailable response without leaking DB text
+            log.exception("Postgres brief failed")
+            out = unavailable_brief(topic)
+            out["open_cards"] = None
+            out["warnings"] = []
+            return out
+
+    def bubble(
+        self: _PgHost,
+        *,
+        project: str,
+        topic: str,
+        budget: int = DEFAULT_BUDGET,
+        viewer: str | None,
+        client_id: str,
+        denied: frozenset[str] = frozenset(),
+        since: str | None = None,
+    ) -> BubbleV1:
+        cap = clamp_budget(budget)
+        if "brief" in denied or "bubble" in denied or {"recall", "decisions"} <= denied:
+            return empty_bubble("unavailable")
+        clean_proj = _norm_project_key(project)
+        clean_topic = (topic or "").strip()
+        allowed_projects = _projects_of(client_id)
+        if allowed_projects is not None and clean_proj not in allowed_projects:
+            return empty_bubble("unavailable")
+        allowed_teams = _teams_of(client_id)
+        prior_cursor = parse_since(since)
+        core_entries: list[tuple[str, BubbleItem]] = []
+        detail_candidates: list[tuple[str, BubbleItem, str | None]] = []
+        seen_core: set[str] = set()
+        seen_details: set[str] = set()
+        unresolved_ids: set[str] = set()
+        has_review_card = False
+
+        with self._acquire_read_conn():
+            vis_sql, vis_params = _vis_sql(viewer, client_id)
+            if "decisions" not in denied:
+                with call_scope(project=clean_proj):
+                    pvis_sql, pvis_params = _vis_sql(viewer, client_id)
+                core_rows = self._fetchall(
+                    "SELECT m.* FROM memories m "
+                    "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL "
+                    "AND m.note = 0 AND m.kind IN ('decision', 'rule')"
+                    f"{pvis_sql} ORDER BY m.created_at DESC, m.id DESC LIMIT %s",
+                    [*pvis_params, _BUBBLE_CORE_LIMIT],
+                )
+                for row in core_rows:
+                    mid = str(row["id"])
+                    rscope = str(row.get("scope") or "shared")
+                    rkey = str(row.get("scope_key") or "").lower()
+                    tags = _json_list(row.get("tags"))
+                    lowered_tags = {t.strip().lower() for t in tags}
+                    subj = str(row.get("subject") or "").strip().lower()
+                    include = False
+                    if rscope == "project" and rkey == clean_proj:
+                        include = True
+                    elif rscope == "project" and _tag_applies_to(tags, clean_proj):
+                        include = allowed_projects is None or rkey in allowed_projects
+                    elif rscope == "team":
+                        include = (allowed_teams is None or rkey in allowed_teams) and (
+                            "global" in lowered_tags or _tag_applies_to(tags, clean_proj) or subj == clean_proj
+                        )
+                    elif rscope == "shared":
+                        include = (
+                            "global" in lowered_tags
+                            or clean_proj in lowered_tags
+                            or _tag_applies_to(tags, clean_proj)
+                            or (bool(subj) and subj == clean_proj)
+                        )
+                    if include and mid not in seen_core:
+                        seen_core.add(mid)
+                        core_entries.append((mid, item_from_row(row)))
+
+            if "recall" not in denied:
+                with call_scope(project=clean_proj):
+                    rvis_sql, rvis_params = _vis_sql(viewer, client_id)
+                proj_rows = self._fetchall(
+                    "SELECT m.* FROM memories m "
+                    "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL "
+                    "AND m.scope = 'project' AND m.scope_key = %s"
+                    f"{rvis_sql} ORDER BY m.created_at DESC, m.id DESC LIMIT %s",
+                    [clean_proj, *rvis_params, _BUBBLE_DETAIL_LIMIT],
+                )
+                proj_rows.sort(
+                    key=lambda r: str(r.get("created_at") or ""), reverse=True
+                )
+                proj_rows.sort(
+                    key=lambda r: _priority_rank(_json_list(r.get("tags")))
+                )
+                for row in proj_rows:
+                    mid = str(row["id"])
+                    if mid in seen_core or mid in seen_details:
+                        continue
+                    seen_details.add(mid)
+                    detail_candidates.append(
+                        (mid, item_from_row(row), row.get("subject"))
+                    )
+                if clean_topic:
+                    with call_scope(project=clean_proj):
+                        topic_hits = self.recall(
+                            clean_topic, limit=12, viewer=viewer, client_id=client_id
+                        )
+                    for hit in topic_hits:
+                        hid = str(hit["id"])
+                        if hid in seen_core or hid in seen_details:
+                            continue
+                        seen_details.add(hid)
+                        detail_candidates.append(
+                            (hid, item_from_row(hit), hit.get("subject"))
+                        )
+
+            all_ids = seen_core | seen_details
+            if all_ids and "review_cards" not in denied:
+                flag_rows = self._fetchall(
+                    "SELECT memory_ids FROM pending_review "
+                    "WHERE status = 'pending' AND flag_type = 'conflict'"
+                )
+                for fl in flag_rows:
+                    fids = set(_json_list(fl.get("memory_ids")))
+                    if (
+                        len(fids) >= 2
+                        and fids <= all_ids
+                        and self._flag_visible(sorted(fids), viewer, client_id)
+                    ):
+                        unresolved_ids.update(fids)
+                        has_review_card = True
+            del vis_sql, vis_params
+
+        pruned = prune_stale_next_steps(detail_candidates, unresolved_ids)
+        details: list[tuple[str, BubbleItem]] = [(mid, item) for mid, item, _subj in pruned]
+        limited = "decisions" in denied or "recall" in denied
+        packed = pack_bubble(
+            core_entries,
+            details,
+            cap,
+            incomplete=False,
+            has_candidates=bool(core_entries or details),
+            unresolved_ids=unresolved_ids,
+            project=clean_proj,
+            topic=clean_topic,
+            denied=denied,
+            limited_by_denial=limited,
+            client_id=client_id,
+            has_review_card=has_review_card,
+        )
+        if prior_cursor is not None and prior_cursor == packed["cursor"]:
+            return unchanged_bubble(packed)
+        return packed
+
+    # ------------------------------------------------------------------ audit, review, cards
+
+    def _flag_visible(
+        self: _PgHost, memory_ids: Sequence[str], viewer: str | None, client_id: str
+    ) -> bool:
+        if client_id == FLEET_CLIENT_ID:
+            return True
+        if not memory_ids:
+            return False
+        for mid in memory_ids:
+            row = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(mid)])
+            if row is None or not self._can_view(row, viewer, client_id):
+                return False
+        return True
+
+    def run_audit(
+        self: _PgHost,
+        trigger: str = "manual",
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        started = utc_now_iso()
+        new_count = 0
+        obsolete_count = 0
+        by_type: Counter[str] = Counter()
+        with self._lock:
+            try:
+                rows = self._fetchall(
+                    "SELECT * FROM memories WHERE forgotten_at IS NULL "
+                    "AND superseded_by IS NULL AND hidden_by IS NULL"
+                )
+                detected: list[tuple[str, str, str, list[str], str]] = []
+                by_hash: dict[str, list[dict[str, Any]]] = {}
+                for r in rows:
+                    by_hash.setdefault(str(r.get("content_hash") or ""), []).append(r)
+                for ch, grp in by_hash.items():
+                    if not ch or len(grp) < 2:
+                        continue
+                    mids = sorted(str(x["id"]) for x in grp)
+                    fp = _fingerprint("duplicate", mids)
+                    detected.append(
+                        (fp, "duplicate", "warning", mids, f"Duplicate content across {len(mids)} active memories.")
+                    )
+                by_subj: dict[str, list[dict[str, Any]]] = {}
+                for r in rows:
+                    subj = str(r.get("subject") or "").strip().lower()
+                    if subj and _is_governed_row(r):
+                        by_subj.setdefault(subj, []).append(r)
+                for subj, grp in by_subj.items():
+                    if len(grp) < 2:
+                        continue
+                    contents = {str(x.get("content") or "").strip().lower() for x in grp}
+                    if len(contents) < 2:
+                        continue
+                    mids = sorted(str(x["id"]) for x in grp)
+                    fp = _fingerprint("conflict", mids)
+                    detected.append(
+                        (fp, "conflict", "warning", mids, f"Multiple governed memories share subject {subj!r}.")
+                    )
+
+                run_row = self._fetchone(
+                    "INSERT INTO audit_runs (started_at, trigger) VALUES (%s, %s) RETURNING id",
+                    [started, trigger],
+                )
+                run_id = int((run_row or {}).get("id") or 0)
+                active_fps: set[str] = set()
+                for fp, ftype, sev, mids, summary in detected:
+                    active_fps.add(fp)
+                    existing = self._fetchone(
+                        "SELECT id, status FROM pending_review WHERE fingerprint = %s", [fp]
+                    )
+                    if existing is None:
+                        self._execute(
+                            "INSERT INTO pending_review ("
+                            "fingerprint, flag_type, severity, entity_id, memory_ids, summary, detail, "
+                            "status, created_at, last_seen_at, first_run_id, last_run_id"
+                            ") VALUES (%s, %s, %s, NULL, %s::jsonb, %s, '{}'::jsonb, 'pending', %s, %s, %s, %s)",
+                            [fp, ftype, sev, json.dumps(mids), summary, started, started, run_id, run_id],
+                        )
+                        if self._flag_visible(mids, viewer, client_id):
+                            new_count += 1
+                    else:
+                        self._execute(
+                            "UPDATE pending_review SET last_seen_at = %s, last_run_id = %s "
+                            "WHERE fingerprint = %s",
+                            [started, run_id, fp],
+                        )
+                    if self._flag_visible(mids, viewer, client_id):
+                        by_type[ftype] += 1
+
+                pending_rows = self._fetchall(
+                    "SELECT id, fingerprint, memory_ids FROM pending_review WHERE status = 'pending'"
+                )
+                for pr in pending_rows:
+                    if str(pr["fingerprint"]) not in active_fps:
+                        self._execute(
+                            "UPDATE pending_review SET status = 'obsolete', resolved_at = %s, "
+                            "resolved_by = 'system', resolution_note = 'no longer detected' "
+                            "WHERE id = %s",
+                            [started, int(pr["id"])],
+                        )
+                        if self._flag_visible(_json_list(pr.get("memory_ids")), viewer, client_id):
+                            obsolete_count += 1
+
+                found_total = sum(by_type.values())
+                self._execute(
+                    "UPDATE audit_runs SET finished_at = %s, flags_found = %s, "
+                    "flags_new = %s, flags_obsolete = %s WHERE id = %s",
+                    [utc_now_iso(), found_total, new_count, obsolete_count, run_id],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {
+            "run_id": run_id,
+            "found": sum(by_type.values()),
+            "new": new_count,
+            "obsolete": obsolete_count,
+            "routine_updates": 0,
+            "routine_diagnostics": {},
+            "by_type": dict(by_type),
+            "pending_total": sum(by_type.values()),
+        }
+
+    def review_queue(
+        self: _PgHost,
+        status: str = "pending",
+        flag_type: str | None = None,
+        include_info: bool = False,
+        limit: int = 50,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        k = max(1, min(int(limit), 200))
+        items: list[dict[str, Any]] = []
+        counts: Counter[str] = Counter()
+        hidden = 0
+        with self._acquire_read_conn():
+            rows = self._fetchall("SELECT * FROM pending_review ORDER BY id DESC")
+            last_run = self._fetchone("SELECT * FROM audit_runs ORDER BY id DESC LIMIT 1")
+            for row in rows:
+                mids = _json_list(row.get("memory_ids"))
+                if not self._flag_visible(mids, viewer, client_id):
+                    if client_id == FLEET_CLIENT_ID:
+                        hidden += 1
+                    continue
+                rstatus = str(row.get("status") or "pending")
+                counts[rstatus] += 1
+                if status != "all" and rstatus != status:
+                    continue
+                if flag_type and str(row.get("flag_type") or "") != flag_type:
+                    continue
+                if not include_info and str(row.get("severity") or "") == "info":
+                    continue
+                if len(items) < k:
+                    items.append(
+                        {
+                            "id": int(row["id"]),
+                            "fingerprint": str(row["fingerprint"]),
+                            "flag_type": str(row["flag_type"]),
+                            "severity": str(row["severity"]),
+                            "memory_ids": mids,
+                            "summary": str(row["summary"]),
+                            "detail": _json_dict(row.get("detail")),
+                            "status": rstatus,
+                            "created_at": str(row["created_at"]),
+                            "last_seen_at": str(row["last_seen_at"]),
+                        }
+                    )
+        return {
+            "items": items,
+            "counts": dict(counts),
+            "hidden_restricted": hidden if client_id == FLEET_CLIENT_ID else 0,
+            "last_run": dict(last_run) if (last_run and client_id == FLEET_CLIENT_ID) else None,
+        }
+
+    def resolve_review(
+        self: _PgHost,
+        review_id: int,
+        resolution: str,
+        note: str,
+        resolved_by: str,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        by = require_bot(resolved_by, "resolved_by")
+        if resolution not in ("dismissed", "resolved", "reopen"):
+            raise ValueError("resolution must be dismissed, resolved, or reopen")
+        check_no_secrets(note)
+        status = "pending" if resolution == "reopen" else resolution
+        now = utc_now_iso()
+        with self._lock:
+            try:
+                row = self._fetchone("SELECT * FROM pending_review WHERE id = %s", [int(review_id)])
+                if row is None or not self._flag_visible(
+                    _json_list(row.get("memory_ids")), by, client_id
+                ):
+                    raise ValueError(f"Review flag not found: {review_id}")
+                self._execute(
+                    "UPDATE pending_review SET status = %s, resolved_at = %s, "
+                    "resolved_by = %s, resolution_note = %s WHERE id = %s",
+                    [status, None if status == "pending" else now, by, note.strip(), int(review_id)],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {"id": int(review_id), "status": status}
+
+    def review_cards(
+        self: _PgHost,
+        limit: int = 5,
+        include_info: bool = False,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        with_last_run: bool = True,
+    ) -> dict[str, Any]:
+        k = max(1, min(int(limit), _MAX_CARDS))
+        cards: list[dict[str, Any]] = []
+        with self._acquire_read_conn():
+            rows = self._fetchall(
+                "SELECT * FROM pending_review WHERE status = 'pending' ORDER BY id ASC"
+            )
+            last_run = (
+                self._fetchone("SELECT * FROM audit_runs ORDER BY id DESC LIMIT 1")
+                if with_last_run
+                else None
+            )
+            for row in rows:
+                if not include_info and str(row.get("severity") or "") == "info":
+                    continue
+                mids = _json_list(row.get("memory_ids"))
+                if not self._flag_visible(mids, viewer, client_id):
+                    continue
+                card_id = f"pg-{row['id']}"
+                choices = [
+                    {"key": "keep_both", "label": "Keep both"},
+                    {"key": "dismiss", "label": "Dismiss"},
+                ]
+                if len(mids) >= 2:
+                    choices = [
+                        {"key": "pick_1", "label": "Keep first"},
+                        {"key": "pick_2", "label": "Keep second"},
+                        {"key": "replace", "label": "Replace with new text"},
+                        *choices,
+                    ]
+                cards.append(
+                    {
+                        "card_id": card_id,
+                        "flag_id": int(row["id"]),
+                        "flag_type": str(row["flag_type"]),
+                        "severity": str(row["severity"]),
+                        "summary": str(row["summary"]),
+                        "memory_ids": mids,
+                        "choices": choices,
+                    }
+                )
+        return {
+            "cards": cards[:k],
+            "pending_cards": len(cards),
+            "last_run": dict(last_run) if (last_run and client_id == FLEET_CLIENT_ID) else None,
+        }
+
+    def answer_card(
+        self: _PgHost,
+        card_id: str,
+        choice: str,
+        answered_by: str,
+        new_text: str | None = None,
+        note: str = "",
+        provenance: str | None = "owner_words",
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        by = require_bot(answered_by, "answered_by")
+        check_no_secrets(note)
+        if new_text:
+            check_no_secrets(new_text)
+        m = re.fullmatch(r"pg-(\d+)", str(card_id).strip())
+        if not m:
+            raise ValueError(f"Unknown card: {card_id}")
+        flag_id = int(m.group(1))
+        replaced = 0
+        with self._lock:
+            try:
+                flag = self._fetchone(
+                    "SELECT * FROM pending_review WHERE id = %s AND status = 'pending'",
+                    [flag_id],
+                )
+                if flag is None:
+                    raise ValueError(f"Unknown card: {card_id}")
+                mids = _json_list(flag.get("memory_ids"))
+                if not self._flag_visible(mids, by, client_id):
+                    raise ValueError(f"Unknown card: {card_id}")
+                mem_rows = [
+                    r
+                    for mid in mids
+                    if (r := self._fetchone("SELECT * FROM memories WHERE id = %s", [mid])) is not None
+                ]
+                retire_rows: list[dict[str, Any]] = []
+                if choice == "pick_1" and len(mem_rows) >= 2:
+                    retire_rows = mem_rows[1:]
+                    winner_id: str | None = str(mem_rows[0]["id"])
+                elif choice == "pick_2" and len(mem_rows) >= 2:
+                    retire_rows = [mem_rows[0], *mem_rows[2:]]
+                    winner_id = str(mem_rows[1]["id"])
+                elif choice == "replace":
+                    if not (new_text or "").strip():
+                        raise ValueError("new_text is required when choice is 'replace'")
+                    retire_rows = mem_rows
+                    winner_id = None
+                elif choice in ("keep_both", "dismiss"):
+                    winner_id = None
+                else:
+                    raise ValueError(f"Invalid choice: {choice}")
+
+                for rr in retire_rows:
+                    if rr.get("legal_hold"):
+                        raise ValueError(
+                            f"Memory {rr['id']} is under legal hold and cannot be superseded"
+                        )
+                    if _is_governed_row(rr) and not may_replace_owner_rules(client_id):
+                        raise ValueError("Only an owner-level token may retire governed memories.")
+
+                now = utc_now_iso()
+                if choice == "replace" and mem_rows:
+                    base = mem_rows[0]
+                    created = self.remember_detailed(
+                        (new_text or "").strip(),
+                        str(base["kind"]),
+                        by,
+                        subject=base.get("subject"),
+                        tags=_json_list(base.get("tags")),
+                        provenance=provenance,
+                        sensitivity=str(base.get("sensitivity") or "normal"),
+                        client_id=client_id,
+                        write_scope=WriteScope.from_row(base),
+                        _commit=False,
+                    )
+                    winner_id = str(created["id"])
+                for rr in retire_rows:
+                    rr_id = str(rr["id"])
+                    if winner_id is not None and rr_id != winner_id:
+                        self._execute(
+                            "UPDATE memories SET superseded_by = %s "
+                            "WHERE id = %s AND id != %s AND superseded_by IS NULL AND legal_hold = 0",
+                            [winner_id, rr_id, winner_id],
+                        )
+                        replaced += 1
+                self._execute(
+                    "UPDATE pending_review SET status = 'resolved', resolved_at = %s, "
+                    "resolved_by = %s, resolution_note = %s WHERE id = %s",
+                    [now, by, note.strip() or choice, flag_id],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {
+            "card_id": card_id,
+            "choice": choice,
+            "flags_closed": 1,
+            "memories_replaced": replaced,
+            "summary": f"Applied {choice}.",
+        }
+
+    # ------------------------------------------------------------------ sensitivity, feedback, receipts, undo
+
+    def set_sensitivity(
+        self: _PgHost,
+        memory_id: str,
+        sensitivity: str,
+        as_bot: str | None,
+        reason: str = "",
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        del reason
+        viewer = resolve_viewer(as_bot)
+        if viewer.bot not in current_profile().privileged_viewers():
+            raise ValueError(
+                f"set_sensitivity is limited to {privileged_listing()}. "
+                "Pass as_bot with one of those ids."
+            )
+        new_sens = parse_sensitivity(sensitivity)
+        with self._lock:
+            try:
+                row = self._fetchone(
+                    "SELECT * FROM memories WHERE id = %s AND forgotten_at IS NULL",
+                    [memory_id],
+                )
+                if row is None or not self._can_view(row, viewer.bot, client_id):
+                    raise ValueError(f"Memory not found: {memory_id}")
+                prev = str(row.get("sensitivity") or "normal")
+                if client_id != FLEET_CLIENT_ID:
+                    allowed = {"normal", *get_policy(client_id).sensitivity_read}
+                    if prev not in allowed or new_sens not in allowed:
+                        raise ValueError(
+                            f"Token client {client_id!r} may only change sensitivity between classes "
+                            f"it can read ({', '.join(sorted(allowed))})."
+                        )
+                self._execute(
+                    "UPDATE memories SET sensitivity = %s, sensitivity_source = %s WHERE id = %s",
+                    [new_sens, f"manual:{viewer.bot}", memory_id],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {"id": memory_id, "sensitivity": new_sens, "previous": prev, "by": viewer.bot}
+
+    def feedback(
+        self: _PgHost,
+        rating: str,
+        about: str,
+        confidence: str | None = None,
+        memory_id: str | None = None,
+        note: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        *,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        rat = (rating or "").strip().lower()
+        abt = (about or "").strip().lower()
+        if rat not in ("right", "wrong", "unclear"):
+            raise ValueError("rating must be right, wrong or unclear")
+        if abt not in ("ask", "recall", "brief", "other"):
+            raise ValueError("about must be ask, recall, brief or other")
+        conf: str | None = None
+        if confidence is not None and confidence.strip():
+            conf = confidence.strip().lower()
+            if conf not in (*CONFIDENCE_LEVELS, UNAVAILABLE):
+                raise ValueError(
+                    "confidence must be one of: " + ", ".join((*CONFIDENCE_LEVELS, UNAVAILABLE))
+                )
+        text = (note or "").strip() or None
+        if text is not None:
+            if len(text) > _FEEDBACK_NOTE_CHARS:
+                raise ValueError(f"note must be at most {_FEEDBACK_NOTE_CHARS} characters")
+            check_no_secrets(text)
+        with self._lock:
+            try:
+                kept_id: str | None = None
+                if memory_id:
+                    row = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(memory_id)])
+                    if row is not None and self._can_view(row, viewer, client_id):
+                        kept_id = str(row["id"])
+                self._execute(
+                    "INSERT INTO feedback (created_at, rating, about, confidence, memory_id, note, written_by) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    [now or utc_now_iso(), rat, abt, conf, kept_id, text, client_id],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {"ok": True}
+
+    def receipts(
+        self: _PgHost,
+        limit: int = 20,
+        kind: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        cap = max(1, min(int(limit), _RECEIPTS_MAX))
+        items: list[dict[str, Any]] = []
+        total = 0
+        with self._acquire_read_conn():
+            if kind is not None and kind.strip():
+                rows = self._fetchall(
+                    "SELECT * FROM auto_changes WHERE kind = %s ORDER BY id DESC", [kind.strip()]
+                )
+            else:
+                rows = self._fetchall("SELECT * FROM auto_changes ORDER BY id DESC")
+            for row in rows:
+                mids = _json_list(row.get("memory_ids"))
+                if not self._flag_visible(mids, viewer, client_id):
+                    continue
+                total += 1
+                if len(items) >= cap:
+                    continue
+                ref = _json_dict(row.get("ref"))
+                ref["receipt_id"] = str(row["key"])
+                items.append(
+                    {
+                        "kind": str(row["kind"]),
+                        "when": str(row["created_at"]),
+                        "description": str(row["description"]),
+                        "undone": row.get("undone_at") is not None,
+                        "ref": ref,
+                    }
+                )
+        return {"receipts": items, "total": total}
+
+    def undo(
+        self: _PgHost,
+        receipt_id: str,
+        client_id: str = "fleet",
+        *,
+        viewer: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        if not owner_level(client_id):
+            raise ValueError("Only an owner-level token may undo automatic changes.")
+        stamp = now or utc_now_iso()
+        with self._lock:
+            try:
+                row = self._fetchone("SELECT * FROM auto_changes WHERE key = %s", [receipt_id])
+                if row is None or not self._flag_visible(
+                    _json_list(row.get("memory_ids")), viewer, client_id
+                ):
+                    raise ValueError(f"Receipt not found: {receipt_id}")
+                if row.get("undone_at") is not None:
+                    raise ValueError("This change was already undone.")
+                ref = _json_dict(row.get("ref"))
+                kind = str(row["kind"])
+                summary = f"Undid {kind}."
+                if kind in ("goal_superseded", "owner_update"):
+                    old_id = ref.get("old_id")
+                    new_id = ref.get("new_id")
+                    if old_id and new_id:
+                        self._execute(
+                            "UPDATE memories SET superseded_by = NULL WHERE id = %s AND superseded_by = %s",
+                            [str(old_id), str(new_id)],
+                        )
+                        summary = "Restored the superseded memory."
+                elif kind == "summary_built":
+                    sid = ref.get("summary_id")
+                    if sid:
+                        srow = self._fetchone(
+                            "SELECT id, legal_hold FROM memories WHERE id = %s", [str(sid)]
+                        )
+                        if srow is not None and srow.get("legal_hold"):
+                            raise ValueError("This summary is under legal hold and cannot be retired.")
+                        self._execute(
+                            "UPDATE memories SET hidden_by = NULL WHERE hidden_by = %s", [str(sid)]
+                        )
+                        self._execute(
+                            "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
+                            "forget_source_bot = 'system', forget_source_bot_raw = 'system', "
+                            "forget_written_by = %s WHERE id = %s AND legal_hold = 0",
+                            [stamp, "Summary undone by the owner; the original notes are back.", client_id, str(sid)],
+                        )
+                        summary = "The summary is gone and the original notes are back."
+                self._execute(
+                    "UPDATE auto_changes SET undone_at = %s, undone_by = %s WHERE key = %s",
+                    [stamp, client_id, receipt_id],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {"undone": True, "summary": summary}
+
+    # ------------------------------------------------------------------ ingest, markdown, embeddings
+
+    def ingest(
+        self: _PgHost,
+        items: list[dict[str, Any]],
+        default_bot: str | None = None,
+        dry_run: bool = False,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        if len(items) > _MAX_INGEST_BATCH:
+            raise ValueError(f"Batch too large: {len(items)} items (max {_MAX_INGEST_BATCH})")
+        counts = {
+            "imported": 0,
+            "duplicate": 0,
+            "near_duplicate": 0,
+            "already_ingested": 0,
+            "error": 0,
+            "rejected": 0,
+        }
+        results: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            try:
+                content = str(item.get("content") or "").strip()
+                if not content:
+                    raise ValueError("content is required")
+                bot = str(item.get("source_bot") or default_bot or "import")
+                kind = str(item.get("kind") or "fact")
+                sref = str(item.get("source_ref") or f"ingest:{idx}:{content_hash(content)}")
+                ref_hash = hashlib.sha256(sref.encode("utf-8")).hexdigest()
+                with self._lock:
+                    seen = self._fetchone(
+                        "SELECT memory_id FROM ingest_log WHERE ref_hash = %s", [ref_hash]
+                    )
+                if seen is not None:
+                    counts["already_ingested"] += 1
+                    results.append({"index": idx, "outcome": "already_ingested"})
+                    continue
+                if dry_run:
+                    counts["imported"] += 1
+                    results.append({"index": idx, "outcome": "would_import"})
+                    continue
+                out = self.remember_detailed(
+                    content,
+                    kind,
+                    bot,
+                    tags=item.get("tags"),
+                    subject=item.get("subject"),
+                    created_at=item.get("created_at"),
+                    entities=item.get("entities"),
+                    provenance=item.get("provenance"),
+                    source_ref=sref,
+                    event_date=item.get("event_date"),
+                    sensitivity=item.get("sensitivity"),
+                    client_id=client_id,
+                )
+                outcome = "duplicate" if out["duplicate"] else "imported"
+                counts[outcome] += 1
+                with self._lock:
+                    try:
+                        self._execute(
+                            "INSERT INTO ingest_log (ref_hash, source_ref, source_bot, memory_id, outcome, detail, created_at) "
+                            "VALUES (%s, %s, %s, %s, %s, '', %s) ON CONFLICT (ref_hash) DO NOTHING",
+                            [ref_hash, sref, bot, out["id"], outcome, utc_now_iso()],
+                        )
+                        self._commit()
+                    except Exception:
+                        self._rollback()
+                        raise
+                results.append({"index": idx, "outcome": outcome, "id": out["id"]})
+            except Exception as exc:  # noqa: BLE001 - per-item errors match ingest_items
+                counts["error"] += 1
+                results.append({"index": idx, "outcome": "error", "error": str(exc)})
+        return {**counts, "results": results}
+
+    def import_markdown_bullets(self: _PgHost, text: str, defaults: dict[str, Any]) -> list[str]:
+        ids: list[str] = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(("-", "*")):
+                continue
+            content = stripped.lstrip("-*").strip()
+            if not content:
+                continue
+            out = self.remember_detailed(
+                content=content,
+                kind=str(defaults.get("kind", "fact")),
+                source_bot=str(defaults.get("source_bot", "import")),
+                tags=defaults.get("tags"),
+                subject=defaults.get("subject"),
+                created_at=defaults.get("created_at"),
+                provenance="imported",
+                enforce=False,
+            )
+            ids.append(str(out["id"]))
+        return ids
+
+    def backfill_embeddings(self: _PgHost, limit: int | None = None) -> dict[str, int]:
+        if not self.embeddings.enabled:
+            return {"embedded": 0, "remaining": self.metrics_gauges()[1]}
+        batch_cap = max(1, int(limit)) if limit is not None else 500
+        with self._lock:
+            rows = self._fetchall(
+                "SELECT id, content FROM memories WHERE forgotten_at IS NULL AND embedding IS NULL "
+                "ORDER BY created_at ASC, id ASC LIMIT %s",
+                [batch_cap],
+            )
+        if not rows:
+            return {"embedded": 0, "remaining": 0}
+        texts = [str(r["content"]) for r in rows]
+        vecs = self.embeddings.embed(texts)
+        embedded = 0
+        with self._lock:
+            try:
+                for row, vec in zip(rows, vecs):
+                    lit = _safe_int_vec(vec, self.vector_dim)
+                    self._execute(
+                        "UPDATE memories SET embedding = %s::vector WHERE id = %s AND embedding IS NULL",
+                        [lit, str(row["id"])],
+                    )
+                    embedded += 1
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {"embedded": embedded, "remaining": self.metrics_gauges()[1]}
+
+    # ------------------------------------------------------------------ governance & compliance
+
+    def list_audit_events(
+        self: _PgHost,
+        *,
+        limit: int = 100,
+        action: str | None = None,
+        client_id: str | None = None,
+        principal: str | None = None,
+    ) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), _MAX_AUDIT_LIMIT))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action and action.strip():
+            clauses.append("action = %s")
+            params.append(action.strip())
+        if client_id and client_id.strip():
+            clauses.append("client_id = %s")
+            params.append(client_id.strip())
+        if principal and principal.strip():
+            clauses.append("principal = %s")
+            params.append(principal.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._acquire_read_conn():
+            rows = self._fetchall(
+                f"SELECT * FROM access_audit_log {where} ORDER BY seq DESC LIMIT %s",
+                [*params, capped],
+            )
+        return [
+            {
+                "seq": int(r["seq"]),
+                "ts": str(r["ts"]),
+                "action": str(r["action"]),
+                "tool": str(r["tool"]),
+                "client_id": str(r["client_id"]),
+                "principal": r.get("principal"),
+                "actor_bot": r.get("actor_bot"),
+                "scope": r.get("scope"),
+                "scope_key": r.get("scope_key"),
+                "sensitivity": r.get("sensitivity"),
+                "target_ids": _json_list(r.get("target_ids")),
+                "detail": str(r.get("detail") or ""),
+                "prev_hash": str(r["prev_hash"]),
+                "entry_hash": str(r["entry_hash"]),
+            }
+            for r in rows
+        ]
+
+    def set_legal_hold(
+        self: _PgHost,
+        memory_id: str,
+        hold: bool = True,
+        reason: str = "",
+        *,
+        client_id: str = "fleet",
+        actor_bot: str = "system",
+    ) -> dict[str, Any]:
+        clean_reason = reason.strip()
+        if clean_reason:
+            check_no_secrets(clean_reason)
+        if client_id != FLEET_CLIENT_ID:
+            policy = get_policy(client_id)
+            if not policy.write or not (policy.role == "admin" or owner_level(client_id)):
+                raise PermissionError(
+                    "Placing or clearing legal holds requires fleet, owner-level, or admin write authority."
+                )
+        with self._lock:
+            try:
+                row = self._fetchone("SELECT * FROM memories WHERE id = %s", [memory_id])
+                if row is None:
+                    raise ValueError(f"Memory not found: {memory_id}")
+                if not (client_id == FLEET_CLIENT_ID and actor_bot == "system"):
+                    viewer = None if actor_bot == "system" else actor_bot
+                    if not self._can_view(row, viewer, client_id):
+                        raise ValueError(f"Memory not found: {memory_id}")
+                self._execute(
+                    "UPDATE memories SET legal_hold = %s, legal_hold_reason = %s WHERE id = %s",
+                    [1 if hold else 0, clean_reason if hold else None, memory_id],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        self.record_audit_event(
+            action="legal_hold_set" if hold else "legal_hold_cleared",
+            tool="legal_hold",
+            client_id=client_id,
+            actor_bot=actor_bot,
+            scope=row.get("scope"),
+            scope_key=row.get("scope_key"),
+            sensitivity=row.get("sensitivity"),
+            target_ids=[memory_id],
+            detail=clean_reason,
+            emit_sink=True,
+        )
+        return {"id": memory_id, "legal_hold": bool(hold), "reason": clean_reason}
+
+    def count_expired_due(self: _PgHost, now: str | None = None) -> int:
+        stamp = now or utc_now_iso()
+        with self._acquire_read_conn():
+            row = self._fetchone(
+                "SELECT COUNT(*) AS cnt FROM memories "
+                "WHERE forgotten_at IS NULL AND legal_hold = 0 "
+                "AND expires_at IS NOT NULL AND expires_at <= %s",
+                [stamp],
+            )
+        return int((row or {}).get("cnt") or 0)
+
+    def expire_due(self: _PgHost, now: str | None = None) -> int:
+        stamp = now or utc_now_iso()
+        with self._lock:
+            try:
+                cur = self._execute(
+                    "UPDATE memories SET forgotten_at = %s, forget_reason = 'expired', "
+                    "forget_source_bot = 'system' "
+                    "WHERE forgotten_at IS NULL AND legal_hold = 0 "
+                    "AND expires_at IS NOT NULL AND expires_at <= %s",
+                    [stamp, stamp],
+                )
+                self._commit()
+                rc = getattr(cur, "rowcount", 0)
+                return int(rc) if isinstance(rc, int) and rc > 0 else 0
+            except Exception:
+                self._rollback()
+                raise
+
+    def apply_retention_policy(
+        self: _PgHost,
+        note_days: int | None = None,
+        event_days: int | None = None,
+        *,
+        note_max_days: int | None = None,
+        event_max_days: int | None = None,
+        dry_run: bool = False,
+        today: date | None = None,
+    ) -> dict[str, Any]:
+        n_days = note_days if note_days is not None else note_max_days
+        e_days = event_days if event_days is not None else event_max_days
+        if n_days is None and e_days is None:
+            return {"dry_run": bool(dry_run), "notes": 0, "events": 0, "total": 0}
+        for label, val in (("note_days", n_days), ("event_days", e_days)):
+            if val is not None and val < 1:
+                raise ValueError(f"{label} must be >= 1")
+        ref = today or datetime.now(timezone.utc).date()
+        note_cutoff = ref - timedelta(days=n_days) if n_days is not None else None
+        event_cutoff = ref - timedelta(days=e_days) if e_days is not None else None
+        note_ids: list[str] = []
+        event_ids: list[str] = []
+        stamp = utc_now_iso()
+        with self._lock:
+            try:
+                rows = self._fetchall(
+                    "SELECT * FROM memories WHERE forgotten_at IS NULL AND hidden_by IS NULL "
+                    "AND legal_hold = 0"
+                )
+                for row in rows:
+                    if _is_summary_row(row) or _is_governed_row(row):
+                        continue
+                    day = _iso_day(row.get("event_date")) or _iso_day(row.get("created_at"))
+                    if day is None:
+                        continue
+                    is_note = bool(row.get("note"))
+                    if note_cutoff is not None and is_note and day <= note_cutoff:
+                        note_ids.append(str(row["id"]))
+                    elif (
+                        event_cutoff is not None
+                        and not is_note
+                        and str(row.get("kind") or "") == "event"
+                        and day <= event_cutoff
+                    ):
+                        event_ids.append(str(row["id"]))
+                if not dry_run:
+                    for ids, reason in (
+                        (note_ids, f"retention policy: note older than {n_days} days"),
+                        (event_ids, f"retention policy: event older than {e_days} days"),
+                    ):
+                        if not ids:
+                            continue
+                        marks = ",".join("%s" for _ in ids)
+                        self._execute(
+                            "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
+                            "forget_source_bot = 'system', forget_source_bot_raw = 'system', "
+                            "forget_written_by = 'system' "
+                            f"WHERE id IN ({marks}) AND forgotten_at IS NULL AND legal_hold = 0",
+                            [stamp, reason, *ids],
+                        )
+                    self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        retired = sorted(set(note_ids) | set(event_ids))
+        if not dry_run and retired:
+            self.record_audit_event(
+                action="retention_applied",
+                tool="upkeep",
+                client_id="system",
+                actor_bot="system",
+                target_ids=retired,
+                detail=f"notes={len(note_ids)} events={len(event_ids)}",
+                emit_sink=True,
+            )
+        return {
+            "dry_run": bool(dry_run),
+            "notes": len(note_ids),
+            "events": len(event_ids),
+            "total": len(retired),
+        }
+
+    def hard_purge_detailed(self: _PgHost, memory_id: str) -> dict[str, Any]:
+        revived: list[str] = []
+        purged = False
+        with self._lock:
+            try:
+                row = self._fetchone(
+                    "SELECT id, superseded_by, legal_hold FROM memories WHERE id = %s",
+                    [memory_id],
+                )
+                if row is not None and row.get("legal_hold"):
+                    raise ValueError(
+                        f"Memory {memory_id} is under legal hold and cannot be deleted"
+                    )
+                successor = row.get("superseded_by") if row is not None else None
+                if successor == memory_id:
+                    successor = None
+                preds = self._fetchall(
+                    "SELECT id FROM memories WHERE superseded_by = %s AND id != %s",
+                    [memory_id, memory_id],
+                )
+                pred_ids = [str(r["id"]) for r in preds]
+                if pred_ids:
+                    self._execute(
+                        "UPDATE memories SET superseded_by = %s WHERE superseded_by = %s AND id != %s",
+                        [successor, memory_id, memory_id],
+                    )
+                    if successor is None:
+                        revived = pred_ids
+                self._execute(
+                    "UPDATE ingest_log SET memory_id = NULL WHERE memory_id = %s", [memory_id]
+                )
+                _scrub_pg_aux_tables(self, delete_ids={memory_id})
+                if row is not None:
+                    self._execute("DELETE FROM memories WHERE id = %s", [memory_id])
+                    purged = True
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {"purged": purged, "revived": revived}
+
+    def purge_subject(
+        self: _PgHost,
+        *,
+        entity: str | None = None,
+        principal: str | None = None,
+        dry_run: bool = True,
+        client_id: str = "fleet",
+        actor_bot: str = "system",
+    ) -> dict[str, Any]:
+        ent_ref = (entity or "").strip() or None
+        prin_ref = (principal or "").strip() or None
+        if ent_ref is None and prin_ref is None:
+            raise ValueError("Provide entity and/or principal to purge_subject.")
+        with self._lock:
+            try:
+                entity_id: str | None = None
+                entity_name_keys: list[str] = []
+                if ent_ref is not None:
+                    entity_id = self._resolve_entity_id(ent_ref)
+                    if entity_id is not None:
+                        erow_meta = self._fetchone(
+                            "SELECT name FROM entities WHERE id = %s", [entity_id]
+                        )
+                        if erow_meta is not None and erow_meta.get("name"):
+                            entity_name_keys.append(str(erow_meta["name"]))
+                    if entity_id is None and prin_ref is None:
+                        return {
+                            "dry_run": bool(dry_run),
+                            "matched": 0,
+                            "purged": 0,
+                            "summaries_purged": 0,
+                            "entity_deleted": False,
+                        }
+                matched_map: dict[str, dict[str, Any]] = {}
+                if entity_id is not None:
+                    erows = self._fetchall(
+                        "SELECT m.* FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
+                        "WHERE me.entity_id = %s",
+                        [entity_id],
+                    )
+                    for r in erows:
+                        matched_map[str(r["id"])] = r
+                if prin_ref is not None:
+                    prows = self._fetchall(
+                        "SELECT * FROM memories WHERE principal = %s", [prin_ref]
+                    )
+                    for r in prows:
+                        matched_map[str(r["id"])] = r
+
+                summary_ids: set[str] = set()
+                for r in matched_map.values():
+                    if r.get("hidden_by"):
+                        summary_ids.add(str(r["hidden_by"]))
+                all_delete_ids = set(matched_map) | summary_ids
+                for sid in list(summary_ids):
+                    srow = self._fetchone("SELECT * FROM memories WHERE id = %s", [sid])
+                    if srow is not None:
+                        matched_map[sid] = srow
+                for mid in sorted(all_delete_ids):
+                    row = matched_map.get(mid)
+                    if row is not None and row.get("legal_hold"):
+                        raise ValueError(
+                            f"Cannot purge subject: memory {mid} is under legal hold."
+                        )
+
+                if dry_run:
+                    return {
+                        "dry_run": True,
+                        "matched": len(all_delete_ids),
+                        "purged": 0,
+                        "summaries_purged": len(summary_ids),
+                        "entity_deleted": False,
+                    }
+
+                # Relink supersede chains around every deleted node.
+                for mid in sorted(all_delete_ids):
+                    row = matched_map.get(mid)
+                    succ = str(row["superseded_by"]) if (row and row.get("superseded_by")) else None
+                    seen_s = {mid}
+                    while succ and succ in all_delete_ids and succ not in seen_s:
+                        seen_s.add(succ)
+                        s_row = matched_map.get(succ)
+                        succ = str(s_row["superseded_by"]) if (s_row and s_row.get("superseded_by")) else None
+                    if succ in seen_s:
+                        succ = None
+                    self._execute(
+                        "UPDATE memories SET superseded_by = %s WHERE superseded_by = %s",
+                        [succ, mid],
+                    )
+                for sid in sorted(summary_ids):
+                    self._execute(
+                        "UPDATE memories SET hidden_by = NULL WHERE hidden_by = %s", [sid]
+                    )
+
+                for mid in sorted(all_delete_ids):
+                    self._execute(
+                        "UPDATE ingest_log SET memory_id = NULL WHERE memory_id = %s", [mid]
+                    )
+                    self._execute("DELETE FROM memories WHERE id = %s", [mid])
+
+                entity_deleted = False
+                if entity_id is not None:
+                    self._execute("DELETE FROM entities WHERE id = %s", [entity_id])
+                    entity_deleted = True
+                _scrub_pg_aux_tables(
+                    self,
+                    delete_ids=all_delete_ids,
+                    entity_id=entity_id,
+                    entity_name_keys=entity_name_keys,
+                    entity_deleted=entity_deleted,
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+
+        digest = _subject_hash(entity_id=entity_id, principal=prin_ref)
+        self.record_audit_event(
+            action="subject_purged",
+            tool="purge_subject",
+            client_id=client_id,
+            actor_bot=actor_bot,
+            target_ids=[],
+            detail=(
+                f"subject_hash={digest} purged={len(all_delete_ids)} "
+                f"summaries={len(summary_ids)} entity_deleted={int(entity_deleted)}"
+            ),
+            emit_sink=True,
+        )
+        return {
+            "dry_run": False,
+            "matched": len(all_delete_ids),
+            "purged": len(all_delete_ids),
+            "summaries_purged": len(summary_ids),
+            "entity_deleted": entity_deleted,
+        }

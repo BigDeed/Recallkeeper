@@ -33,7 +33,12 @@ class _FakeCursor:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         self._conn.queries.append((sql, params))
-        if "SELECT %s" in sql or sql.lstrip().startswith("CREATE EXTENSION"):
+        if (
+            "SELECT %s" in sql
+            or sql.lstrip().startswith("CREATE EXTENSION")
+            or sql.startswith("ALTER TABLE memories ADD COLUMN")
+            or sql.startswith("SELECT pg_advisory_xact_lock(")
+        ):
             self._rows = []
             return
         if "FROM memories m WHERE m.content_hash" in sql:
@@ -74,6 +79,9 @@ class _FakeCursor:
         if sql.startswith("SELECT * FROM memories WHERE superseded_by = %s"):
             self._rows = [dict(r) for r in self._conn.memories.values() if r.get("superseded_by") == params[0]]
             return
+        if sql.startswith("SELECT entity_id FROM memory_entities"):
+            self._rows = []
+            return
         if sql.startswith("INSERT INTO memory_entities"):
             self._rows = []
             return
@@ -91,6 +99,15 @@ class _FakeCursor:
                 if r.get("forgotten_at") is None and str(params[0]).lower() in str(r["content"]).lower()
             ]
             return
+        if "SELECT * FROM pending_review" in sql or "SELECT memory_ids FROM pending_review" in sql or "SELECT id, memory_ids, summary FROM pending_review" in sql:
+            self._rows = []
+            return
+        if "SELECT * FROM audit_runs" in sql:
+            self._rows = []
+            return
+        if "m.scope = 'project' AND m.scope_key = %s" in sql:
+            self._rows = []
+            return
         if "m.kind IN ('decision', 'rule')" in sql:
             self._rows = [
                 dict(r)
@@ -103,12 +120,19 @@ class _FakeCursor:
             active = [r for r in vals if not r.get("forgotten_at") and not r.get("superseded_by")]
             self._rows = [{"total": len(vals), "active": len(active)}]
             return
-        if "GROUP BY m.kind" in sql:
+        if "GROUP BY 1" in sql:
             counts: dict[str, int] = {}
             for r in self._conn.memories.values():
-                if not r.get("forgotten_at") and not r.get("superseded_by"):
-                    counts[str(r["kind"])] = counts.get(str(r["kind"]), 0) + 1
+                if not r.get("forgotten_at"):
+                    key = "note" if r.get("note") else str(r["kind"])
+                    counts[key] = counts.get(key, 0) + 1
             self._rows = [{"kind": k, "cnt": v} for k, v in counts.items()]
+            return
+        if "COUNT(DISTINCT me.entity_id)" in sql or "SELECT COUNT(*) AS cnt FROM entities" in sql:
+            self._rows = [{"cnt": 0}]
+            return
+        if "SELECT COUNT(*) AS cnt FROM memory_entities" in sql:
+            self._rows = [{"cnt": 0}]
             return
         if sql.startswith("SELECT entry_hash FROM access_audit_log"):
             if not self._conn.audit:
@@ -286,7 +310,7 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
     secret_dsn = "postgresql://svc:hidden-pw@db.example.com/rk"
     conn = _FakeConn(secret_dsn)
     emb = _FixedEmbeddings(model_name="fixed", enabled=True, _model=types.SimpleNamespace())
-    store = PostgresMemoryStore(secret_dsn, emb, connect_fn=lambda _u: conn)
+    store = PostgresMemoryStore(secret_dsn, emb, connect_fn=lambda _u: conn, vector_dim=3)
     eng_policy = ClientPolicy(
         client_id="eng-worker",
         allowed_bots=frozenset({"pike"}),
@@ -345,12 +369,17 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
             briefed = store.brief(viewer="pike", client_id="eng-worker", topic="rotation")
             assert briefed["recent"] and briefed["recent"][0]["id"] == mid
             bubbled = store.bubble(project="api", topic="rotation", viewer="pike", client_id="eng-worker")
-            assert bubbled["core"] and bubbled["core"][0]["id"] == mid
-            # 16-hex bubble cursor must not crash decisions(), and denied tools must not query.
+            assert bubbled["version"] == 1 and bubbled["details"]
+            assert any("rotation" in item["text"] for item in bubbled["details"])
+            # 16-hex bubble cursor returns unchanged mode, and denied tools must not query.
             bubbled_cursor = store.bubble(
-                project="api", topic="rotation", viewer="pike", client_id="eng-worker", since="0123456789abcdef"
+                project="api",
+                topic="rotation",
+                viewer="pike",
+                client_id="eng-worker",
+                since=bubbled["cursor"],
             )
-            assert bubbled_cursor["core"] and bubbled_cursor["core"][0]["id"] == mid
+            assert bubbled_cursor["mode"] == "unchanged" and bubbled_cursor["details"] == []
             q_before = len(conn.queries)
             denied_brief = store.bubble(
                 project="api",
@@ -359,7 +388,7 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
                 client_id="eng-worker",
                 denied=frozenset({"brief"}),
             )
-            assert denied_brief["core"] == [] and denied_brief["rules"] == []
+            assert denied_brief["status"] == "unavailable" and denied_brief["core"] == []
             assert len(conn.queries) == q_before
             denied_both = store.bubble(
                 project="api",
@@ -368,7 +397,7 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
                 client_id="eng-worker",
                 denied=frozenset({"decisions", "recall"}),
             )
-            assert denied_both["core"] == [] and denied_both["rules"] == []
+            assert denied_both["status"] == "unavailable" and denied_both["core"] == []
             assert len(conn.queries) == q_before
             denied_rec = store.bubble(
                 project="api",
@@ -377,7 +406,7 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
                 client_id="eng-worker",
                 denied=frozenset({"recall"}),
             )
-            assert denied_rec["core"] == [] and denied_rec["recent"] == []
+            assert denied_rec["details"] == [] and denied_rec["status"] == "partial"
             denied_dec = store.bubble(
                 project="api",
                 topic="rotation",
@@ -385,7 +414,7 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
                 client_id="eng-worker",
                 denied=frozenset({"decisions"}),
             )
-            assert denied_dec["rules"] == [] and denied_dec["core"]
+            assert denied_dec["core"] == [] and denied_dec["details"]
         with pytest.raises(ValueError, match="Memory not found"):
             store.history("nonexistent-id", viewer="pike", client_id="eng-worker")
         assert store.decisions(viewer="pike", client_id="eng-worker") == []

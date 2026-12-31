@@ -6,14 +6,14 @@ scope, classification, provenance, secrets-guard, and hash-chained compliance au
 
 from __future__ import annotations
 
-import importlib
 import json
 import logging
+import math
 import threading
-import urllib.parse
 import uuid
-from collections.abc import Callable, Sequence
-from datetime import date, datetime, timezone, tzinfo
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -24,6 +24,7 @@ from recallkeeper_mcp.compliance import (
     _compute_entry_hash,
     _sanitize_detail,
     _utc_now,
+    emit_audit_sink,
 )
 from recallkeeper_mcp.config import RecallFloor
 from recallkeeper_mcp.dates import (
@@ -34,16 +35,26 @@ from recallkeeper_mcp.dates import (
 )
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.kinds import parse_kind
-from recallkeeper_mcp.provenance import decide_kind
+from recallkeeper_mcp.postgres_ops import PostgresOpsMixin
+from recallkeeper_mcp.postgres_pool import (
+    SENSITIVE_DSN_PARAMS,
+    PostgresConnectionPool,
+    is_connection_error,
+    redact_dsn,
+    scrub_dsn,
+    validate_postgres_dsn,
+)
+from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind
 from recallkeeper_mcp.scopes import ScopeError, WriteScope, call_scope, current_call_scope, visibility_now
 from recallkeeper_mcp.secrets_guard import check_no_secrets
-from recallkeeper_mcp.sensitivity import parse_sensitivity, classify
+from recallkeeper_mcp.sensitivity import classify, parse_sensitivity, rank
 from recallkeeper_mcp.store_locks import content_hash, parse_tags, utc_now_iso
 from recallkeeper_mcp.visibility import FLEET_CLIENT_ID, _projects_of, _teams_of, report_scope_for, scope_for
 
 log = logging.getLogger(__name__)
 
 _RRF_K = 60
+_AUDIT_LOCK_ID = 72819401
 
 def _validate_vector_dim(vector_dim: int) -> int:
     if isinstance(vector_dim, bool) or not isinstance(vector_dim, int) or vector_dim <= 0:
@@ -89,6 +100,8 @@ CREATE TABLE IF NOT EXISTS memories (
     principal TEXT,
     legal_hold INTEGER NOT NULL DEFAULT 0,
     legal_hold_reason TEXT,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
     tsv tsvector GENERATED ALWAYS AS (
         to_tsvector(
             'english',
@@ -114,6 +127,92 @@ CREATE TABLE IF NOT EXISTS memory_entities (
     source TEXT NOT NULL DEFAULT 'auto',
     created_at TEXT NOT NULL,
     PRIMARY KEY (memory_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS pending_review (
+    id BIGSERIAL PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    flag_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    entity_id TEXT,
+    memory_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    summary TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolved_by TEXT,
+    resolution_note TEXT,
+    first_run_id BIGINT,
+    last_run_id BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS audit_runs (
+    id BIGSERIAL PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    flags_found INTEGER,
+    flags_new INTEGER,
+    flags_obsolete INTEGER,
+    trigger TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ingest_log (
+    ref_hash TEXT PRIMARY KEY,
+    source_ref TEXT NOT NULL,
+    source_bot TEXT NOT NULL,
+    memory_id TEXT,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    rating TEXT NOT NULL CHECK (rating IN ('right','wrong','unclear')),
+    about TEXT NOT NULL CHECK (about IN ('ask','recall','brief','other')),
+    confidence TEXT,
+    memory_id TEXT,
+    note TEXT,
+    written_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auto_changes (
+    id BIGSERIAL PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    description TEXT NOT NULL,
+    memory_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ref JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    actor TEXT NOT NULL DEFAULT 'system',
+    undone_at TEXT,
+    undone_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS summary_state (
+    scope TEXT PRIMARY KEY,
+    signature TEXT NOT NULL,
+    built_at TEXT NOT NULL,
+    summary_id TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS rejected_values (
+    id BIGSERIAL PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL,
+    subject_key TEXT,
+    value_key TEXT,
+    memory_id TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    written_by TEXT,
+    removed_at TEXT,
+    removed_by TEXT
 );
 
 CREATE TABLE IF NOT EXISTS access_audit_log (
@@ -147,70 +246,27 @@ CREATE INDEX IF NOT EXISTS idx_memories_expires ON memories (expires_at);
 CREATE INDEX IF NOT EXISTS idx_memories_principal ON memories (principal);
 CREATE INDEX IF NOT EXISTS idx_memories_legal_hold ON memories (legal_hold);
 CREATE INDEX IF NOT EXISTS idx_me_entity ON memory_entities (entity_id);
+CREATE INDEX IF NOT EXISTS idx_review_status ON pending_review (status);
+CREATE INDEX IF NOT EXISTS idx_ingest_ref ON ingest_log (source_ref);
 CREATE INDEX IF NOT EXISTS idx_access_audit_ts ON access_audit_log (ts);
 """
 
 
 POSTGRES_SCHEMA_SQL = postgres_schema_sql(384)
-_SENSITIVE_DSN_PARAMS = frozenset({"password", "sslpassword", "passfile"})
+_SENSITIVE_DSN_PARAMS = SENSITIVE_DSN_PARAMS
+_redact_dsn = redact_dsn
+_scrub_dsn = scrub_dsn
+_validate_postgres_dsn = validate_postgres_dsn
 
 
-def _redact_dsn(dsn: str) -> str:
-    """Format a Postgres DSN without credentials or query parameters for logs/errors/repr."""
-    try:
-        parts = urllib.parse.urlsplit(dsn)
-    except ValueError:
-        return "<invalid-dsn>"
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    if parts.username or parts.password:
-        netloc = f"<redacted>@{netloc}"
-    return f"{parts.scheme}://{netloc}{parts.path}"
-
-
-def _scrub_dsn(message: str, dsn: str) -> str:
-    out = message.replace(dsn, _redact_dsn(dsn))
-    try:
-        parts = urllib.parse.urlsplit(dsn)
-        if parts.password:
-            out = out.replace(parts.password, "<redacted>")
-            out = out.replace(urllib.parse.unquote(parts.password), "<redacted>")
-        for key, val in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
-            if key.lower() in _SENSITIVE_DSN_PARAMS and val:
-                out = out.replace(val, "<redacted>")
-                out = out.replace(urllib.parse.quote(val, safe=""), "<redacted>")
-    except ValueError:
-        pass
-    return out
-
-
-def _validate_postgres_dsn(dsn: str) -> str:
-    cleaned = (dsn or "").strip()
-    if not cleaned:
-        raise ValueError("Postgres DSN must not be empty")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError("Invalid Postgres DSN: must not contain whitespace or control chars")
-    try:
-        parts = urllib.parse.urlsplit(cleaned)
-        _ = parts.port
-    except ValueError:
-        raise ValueError("Invalid Postgres DSN") from None
-    scheme = parts.scheme.lower()
-    if scheme not in ("postgresql", "postgres"):
-        raise ValueError(
-            f"Invalid Postgres DSN scheme {scheme!r}: expected postgresql or postgres"
-        )
-    if not parts.hostname:
-        raise ValueError(f"Invalid Postgres DSN {_redact_dsn(cleaned)}: missing hostname")
-    return cleaned
-
-
-def _format_vector_literal(vec: Any) -> str:
+def _format_vector_literal(vec: Any, *, expected_dim: int | None = None) -> str:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
     if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
         raise ValueError("Embedding vector must be non-empty and contain only finite values")
+    if expected_dim is not None and int(arr.size) != expected_dim:
+        raise ValueError(
+            f"Embedding vector dimension {int(arr.size)} does not match expected {expected_dim}"
+        )
     return "[" + ",".join(f"{float(x):.8g}" for x in arr) + "]"
 
 
@@ -264,7 +320,63 @@ def _pg_visibility_sql(
     return _to_pg_placeholders(sql), params
 
 
-class PostgresMemoryStore:
+class _PooledTxLock:
+    """Reentrant write lock that binds one pooled Postgres connection for its outermost span."""
+
+    def __init__(self, store: PostgresMemoryStore) -> None:
+        self._store = store
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._conn: Any = None
+        self._owns_conn = False
+
+    def __enter__(self) -> _PooledTxLock:
+        self._rlock.acquire()
+        if self._depth == 0:
+            if self._store._closed:
+                self._rlock.release()
+                raise RuntimeError("PostgresMemoryStore is closed")
+            existing = getattr(self._store._tx_local, "conn", None)
+            if existing is not None:
+                self._conn = existing
+                self._owns_conn = False
+            else:
+                try:
+                    self._conn = self._store.pool.acquire()
+                except BaseException:
+                    self._rlock.release()
+                    raise
+                self._store._tx_local.conn = self._conn
+                self._owns_conn = True
+        self._depth += 1
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        _tb: Any,
+    ) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            conn = self._conn
+            owns = self._owns_conn
+            self._conn = None
+            self._owns_conn = False
+            if owns and conn is not None:
+                self._store._tx_local.conn = None
+                broken = exc is not None and is_connection_error(exc)
+                if not broken and exc is not None:
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001 - failed rollback marks conn broken
+                        log.debug("Postgres tx-lock rollback failed", exc_info=True)
+                        broken = True
+                self._store.pool.release(conn, broken=broken)
+        self._rlock.release()
+
+
+class PostgresMemoryStore(PostgresOpsMixin):
     """Optional Postgres + pgvector implementation of StorageBackend."""
 
     def __init__(
@@ -275,30 +387,29 @@ class PostgresMemoryStore:
         connect_fn: Callable[[str], Any] | None = None,
         init_schema: bool = False,
         vector_dim: int = 384,
+        pool_max_size: int = 10,
+        pool_timeout_s: float = 30.0,
     ) -> None:
         self.vector_dim = _validate_vector_dim(vector_dim)
         validated = _validate_postgres_dsn(dsn)
         self._dsn = validated
         self._safe_dsn = _redact_dsn(validated)
         self.embeddings = embeddings
-        self._lock = threading.RLock()
+        self._tx_local = threading.local()
         self._closed = False
-        if connect_fn is None:
-            try:
-                psycopg = importlib.import_module("psycopg")
-            except ModuleNotFoundError:
-                raise RuntimeError(
-                    "Postgres backend requires optional package 'psycopg' "
-                    "(pip install 'psycopg[binary]')"
-                ) from None
-            connector: Callable[[str], Any] = psycopg.connect
-        else:
-            connector = connect_fn
-        try:
-            self._conn = connector(validated)
-        except Exception as exc:  # noqa: BLE001 - never leak DSN password on connect failure
-            msg = _scrub_dsn(f"{type(exc).__name__}: {exc}", validated)
-            raise RuntimeError(f"Could not connect to Postgres {self._safe_dsn} ({msg})") from None
+        self._close_lock = threading.Lock()
+        self.pool = PostgresConnectionPool(
+            validated,
+            connect_fn=connect_fn,
+            max_size=pool_max_size,
+            timeout_s=pool_timeout_s,
+        )
+        self._lock = _PooledTxLock(self)
+        # Warm one connection eagerly so bad credentials/DSN fail fast on startup and single-conn
+        # unit-test harnesses keep self._conn populated.
+        first_conn = self.pool.acquire()
+        self._conn = first_conn
+        self.pool.release(first_conn)
         if init_schema:
             self.init_schema()
 
@@ -309,31 +420,69 @@ class PostgresMemoryStore:
         if self._closed:
             raise RuntimeError("PostgresMemoryStore is closed")
 
-    def _execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+    def _active_conn(self) -> Any:
         self._ensure_open()
-        cur = self._conn.cursor()
+        conn = getattr(self._tx_local, "conn", None)
+        return conn if conn is not None else self._conn
+
+    @contextmanager
+    def _acquire_read_conn(self) -> Iterator[Any]:
+        """Borrow a pooled connection for read-only queries without blocking on the write lock."""
+        self._ensure_open()
+        existing = getattr(self._tx_local, "conn", None)
+        if existing is not None:
+            yield existing
+            return
+        with self.pool.connection() as conn:
+            self._tx_local.conn = conn
+            try:
+                yield conn
+            finally:
+                self._tx_local.conn = None
+
+    def _execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        conn = self._active_conn()
+        cur = conn.cursor()
         cur.execute(sql, tuple(params))
         return cur
 
     def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-        cur = self._execute(sql, params)
-        rows = cur.fetchall()
-        desc = getattr(cur, "description", None)
-        return [_row_to_dict(r, desc) for r in rows]
+        self._ensure_open()
+        if getattr(self._tx_local, "conn", None) is not None:
+            cur = self._execute(sql, params)
+            rows = cur.fetchall()
+            desc = getattr(cur, "description", None)
+            return [_row_to_dict(r, desc) for r in rows]
+        with self.pool.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+            desc = getattr(cur, "description", None)
+            return [_row_to_dict(r, desc) for r in rows]
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
-        cur = self._execute(sql, params)
-        row = cur.fetchone()
-        if row is None:
-            return None
-        return _row_to_dict(row, getattr(cur, "description", None))
+        self._ensure_open()
+        if getattr(self._tx_local, "conn", None) is not None:
+            cur = self._execute(sql, params)
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return _row_to_dict(row, getattr(cur, "description", None))
+        with self.pool.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return _row_to_dict(row, getattr(cur, "description", None))
 
     def _commit(self) -> None:
-        self._conn.commit()
+        self._active_conn().commit()
 
     def _rollback(self) -> None:
         try:
-            self._conn.rollback()
+            conn = getattr(self._tx_local, "conn", None) or self._conn
+            conn.rollback()
         except Exception:  # noqa: BLE001 - best-effort rollback
             log.debug("Postgres rollback failed", exc_info=True)
 
@@ -341,20 +490,23 @@ class PostgresMemoryStore:
         with self._lock:
             try:
                 self._execute(postgres_schema_sql(self.vector_dim))
+                self._execute(
+                    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS use_count INTEGER NOT NULL DEFAULT 0"
+                )
+                self._execute(
+                    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS last_used_at TEXT"
+                )
                 self._commit()
             except Exception:
                 self._rollback()
                 raise
 
     def close(self) -> None:
-        with self._lock:
+        with self._close_lock:
             if self._closed:
                 return
             self._closed = True
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001 - best-effort close
-                log.debug("Postgres close failed", exc_info=True)
+        self.pool.close()
 
     def _can_view(self, row: dict[str, Any], viewer: str | None, client_id: str) -> bool:
         vis = scope_for(viewer, client_id)
@@ -422,6 +574,39 @@ class PostgresMemoryStore:
             params.extend(slugs)
         return sql, params
 
+    def _resolve_entity_id(self, ref: str) -> str | None:
+        cleaned = ref.strip()
+        if not cleaned:
+            return None
+        row = self._fetchone(
+            "SELECT id FROM entities WHERE id = %s OR LOWER(name) = LOWER(%s) LIMIT 1",
+            [cleaned, cleaned],
+        )
+        return str(row["id"]) if row is not None else None
+
+    def _can_view_entity(self, entity_id: str, viewer: str | None, client_id: str) -> bool:
+        if client_id == FLEET_CLIENT_ID:
+            return True
+        vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
+        row = self._fetchone(
+            "SELECT 1 FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+            "WHERE me.entity_id = %s AND m.forgotten_at IS NULL "
+            "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+            f"{vis_sql} LIMIT 1",
+            [entity_id, *vis_params],
+        )
+        return row is not None
+
+    @staticmethod
+    def _is_higher_authority(
+        existing: dict[str, Any], effective_kind: str, new_provenance: str
+    ) -> bool:
+        old_prov = str(existing.get("provenance") or "bot_inferred")
+        old_kind = "note" if existing.get("note") else str(existing.get("kind") or "fact")
+        if new_provenance == "owner_words" and old_prov != "owner_words":
+            return True
+        return effective_kind in GOVERNED_KINDS and old_kind not in GOVERNED_KINDS
+
     def remember_detailed(
         self,
         content: str,
@@ -444,7 +629,11 @@ class PostgresMemoryStore:
         entity_link_source: str = "manual",
         write_scope: WriteScope | None = None,
         principal: str | None = None,
+        _inherited_entity_ids: Sequence[str] = (),
+        _commit: bool = True,
     ) -> dict[str, Any]:
+        from recallkeeper_mcp.store import FUTURE_CREATED_AT_SLACK
+
         if kind != "note":
             parse_kind(kind)
         bot = require_bot(source_bot)
@@ -457,14 +646,26 @@ class PostgresMemoryStore:
         check_no_secrets(content, subject, " ".join(tag_list))
         check_no_secrets(ref, cards=False)
         decision = decide_kind(kind, provenance, ref, bot, enforce)
+        warnings: list[str] = list(decision.warnings)
         asked_sens = parse_sensitivity(sensitivity) if sensitivity else None
         auto_sens = classify(content, subject, [*tag_list, ref] if ref else tag_list)
-        from recallkeeper_mcp.sensitivity import rank
 
         sens = asked_sens if asked_sens and rank(asked_sens) > rank(auto_sens) else auto_sens
         sens_source = "explicit" if (asked_sens and sens == asked_sens and rank(asked_sens) > rank(auto_sens)) else "auto"
-        ts = utc_now_iso() if not created_at else normalize_created_at(created_at)
-        event_basis = ts if not created_at else parse_created_at(created_at).isoformat()
+        if not created_at:
+            ts = utc_now_iso()
+            event_basis = ts
+        else:
+            event_basis = parse_created_at(created_at).isoformat()
+            ts = normalize_created_at(created_at)
+            now_ts = utc_now_iso()
+            if datetime.fromisoformat(ts) > datetime.fromisoformat(now_ts) + FUTURE_CREATED_AT_SLACK:
+                warnings.append(
+                    f"created_at {ts} is in the future, so the row was stored with the time it "
+                    f"was written ({now_ts}) instead"
+                )
+                ts = now_ts
+                event_basis = now_ts
         ev_date, ev_src = resolve_event_date(content, event_basis, event_date)
         ch = content_hash(content)
         resolved_principal = principal if principal is not None else _policy_principal(client_id)
@@ -473,10 +674,36 @@ class PostgresMemoryStore:
         if vector is None and self.embeddings.enabled:
             vector = self.embeddings.embed_one(content)
         if vector is not None:
-            vec_literal = _format_vector_literal(vector)
+            vec_literal = _format_vector_literal(vector, expected_dim=self.vector_dim)
 
         with self._lock:
             try:
+                old: dict[str, Any] | None = None
+                if supersedes_id:
+                    old = self._fetchone(
+                        "SELECT * FROM memories WHERE id = %s FOR UPDATE", [supersedes_id]
+                    )
+                    if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
+                        raise ValueError(f"Memory not found: {supersedes_id}")
+                    if old.get("superseded_by"):
+                        raise ValueError(f"Memory already superseded: {supersedes_id}")
+                    if old.get("legal_hold"):
+                        raise ValueError(
+                            f"Memory {supersedes_id} is under legal hold and cannot be superseded"
+                        )
+                    old_sens = str(old.get("sensitivity") or "normal")
+                    if rank(old_sens) > rank(sens):
+                        sens = old_sens
+                        sens_source = "inherited"
+
+                resolved_entities: list[str] = []
+                for ref_ent in entities or ():
+                    eid = self._resolve_entity_id(str(ref_ent))
+                    if eid is None:
+                        raise ValueError(f"Unknown entity {ref_ent!r}")
+                    if eid not in resolved_entities:
+                        resolved_entities.append(eid)
+
                 cur_scope = current_call_scope()
                 with call_scope(
                     where.key if where.scope == "project" else cur_scope.project,
@@ -492,31 +719,42 @@ class PostgresMemoryStore:
                     f"{vis_sql}{same_sql} ORDER BY m.created_at, m.id LIMIT 1",
                     [ch, *vis_params, *same_params],
                 )
+                replaces: dict[str, Any] | None = None
                 if existing is not None:
-                    self._commit()
-                    return {
-                        "id": existing["id"],
-                        "duplicate": True,
-                        "kind": "note" if existing.get("note") else existing["kind"],
-                        "provenance": existing.get("provenance", "bot_inferred"),
-                        "downgraded_from": existing.get("requested_kind") if existing.get("note") else None,
-                        "warnings": [f"already stored as {existing['id']}"],
-                        "entities": list(entities or []),
-                        "sensitivity": existing.get("sensitivity", "normal"),
-                        "event_date": existing.get("event_date"),
-                        "event_date_source": existing.get("event_date_source"),
-                        "scope": existing.get("scope") or "shared",
-                        "expires_at": existing.get("expires_at"),
-                    }
+                    higher = self._is_higher_authority(
+                        existing, decision.effective_kind, decision.provenance
+                    )
+                    if supersedes_id and existing["id"] != supersedes_id:
+                        pass
+                    elif higher:
+                        if existing.get("legal_hold"):
+                            raise ValueError(
+                                f"Memory {existing['id']} is under legal hold and cannot be superseded"
+                            )
+                        replaces = existing
+                        old_sens = str(existing.get("sensitivity") or "normal")
+                        if rank(old_sens) > rank(sens):
+                            sens = old_sens
+                            sens_source = "inherited"
+                    else:
+                        if _commit:
+                            self._commit()
+                        return {
+                            "id": existing["id"],
+                            "duplicate": True,
+                            "kind": "note" if existing.get("note") else existing["kind"],
+                            "provenance": existing.get("provenance", "bot_inferred"),
+                            "downgraded_from": existing.get("requested_kind") if existing.get("note") else None,
+                            "warnings": [f"already stored as {existing['id']}"],
+                            "entities": resolved_entities,
+                            "sensitivity": existing.get("sensitivity", "normal"),
+                            "event_date": existing.get("event_date"),
+                            "event_date_source": existing.get("event_date_source"),
+                            "scope": existing.get("scope") or "shared",
+                            "expires_at": existing.get("expires_at"),
+                        }
 
                 memory_id = str(uuid.uuid4())
-                if supersedes_id:
-                    old = self._fetchone("SELECT * FROM memories WHERE id = %s", [supersedes_id])
-                    if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
-                        raise ValueError(f"Memory not found: {supersedes_id}")
-                    if old.get("superseded_by"):
-                        raise ValueError(f"Memory already superseded: {supersedes_id}")
-
                 self._execute(
                     "INSERT INTO memories ("
                     "id, content, kind, source_bot, source_bot_raw, subject, tags, content_hash, "
@@ -535,29 +773,47 @@ class PostgresMemoryStore:
                         resolved_principal, vec_literal,
                     ],
                 )
+                supersede_targets: list[str] = []
                 if supersedes_id:
-                    self._execute(
-                        "UPDATE memories SET superseded_by = %s WHERE id = %s AND superseded_by IS NULL",
-                        [memory_id, supersedes_id],
+                    supersede_targets.append(supersedes_id)
+                if replaces is not None and str(replaces["id"]) != supersedes_id:
+                    supersede_targets.append(str(replaces["id"]))
+                for target_id in supersede_targets:
+                    cur = self._execute(
+                        "UPDATE memories SET superseded_by = %s "
+                        "WHERE id = %s AND superseded_by IS NULL AND legal_hold = 0",
+                        [memory_id, target_id],
                     )
-                for eid in entities or ():
+                    rc = getattr(cur, "rowcount", None)
+                    if isinstance(rc, int) and rc >= 0 and rc != 1:
+                        raise ValueError(f"Failed to supersede memory: {target_id}")
+                for eid in resolved_entities:
                     self._execute(
                         "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
                         "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                         [memory_id, eid, entity_link_source, ts],
                     )
-                self._commit()
+                for eid in _inherited_entity_ids:
+                    self._execute(
+                        "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
+                        "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                        [memory_id, str(eid), "inherited", ts],
+                    )
+                if _commit:
+                    self._commit()
             except Exception:
-                self._rollback()
+                if _commit:
+                    self._rollback()
                 raise
+        all_entities = list(dict.fromkeys([*resolved_entities, *(str(e) for e in _inherited_entity_ids)]))
         return {
             "id": memory_id,
             "duplicate": False,
             "kind": decision.effective_kind,
             "provenance": decision.provenance,
             "downgraded_from": decision.requested_kind if decision.downgraded else None,
-            "warnings": list(decision.warnings),
-            "entities": list(entities or []),
+            "warnings": warnings,
+            "entities": all_entities,
             "sensitivity": sens,
             "event_date": ev_date,
             "event_date_source": ev_src,
@@ -582,8 +838,15 @@ class PostgresMemoryStore:
         bot = require_bot(source_bot)
         with self._lock:
             old = self._fetchone("SELECT * FROM memories WHERE id = %s", [old_id])
-        if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
-            raise ValueError(f"Memory not found: {old_id}")
+            if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
+                raise ValueError(f"Memory not found: {old_id}")
+            if old.get("legal_hold"):
+                raise ValueError(f"Memory {old_id} is under legal hold and cannot be superseded")
+            old_ent_rows = self._fetchall(
+                "SELECT entity_id FROM memory_entities WHERE memory_id = %s ORDER BY entity_id",
+                [old_id],
+            )
+        inherited_entities = [str(r["entity_id"]) for r in old_ent_rows]
         old_kind = "note" if old.get("note") else str(old["kind"])
         use_tags = tags if tags is not None else _parse_tags_value(old.get("tags"))
         use_principal = (
@@ -602,6 +865,7 @@ class PostgresMemoryStore:
             client_id=client_id,
             write_scope=WriteScope.from_row(old),
             principal=use_principal,
+            _inherited_entity_ids=inherited_entities,
         )
 
     def forget(
@@ -613,8 +877,12 @@ class PostgresMemoryStore:
         *,
         rejected: bool = False,
     ) -> dict[str, bool]:
+        from recallkeeper_mcp.client_policy import owner_level
+        from recallkeeper_mcp.rejections import value_keys
+
         check_no_secrets(reason)
         bot = require_bot(source_bot)
+        may_reject = bool(rejected and owner_level(client_id))
         with self._lock:
             try:
                 row = self._fetchone("SELECT * FROM memories WHERE id = %s", [memory_id])
@@ -623,6 +891,27 @@ class PostgresMemoryStore:
                 if row.get("legal_hold"):
                     raise ValueError(f"Memory {memory_id} is under legal hold and cannot be deleted")
                 now = utc_now_iso()
+                if may_reject:
+                    ch = str(row.get("content_hash") or content_hash(str(row["content"])))
+                    ent_rows = self._fetchall(
+                        "SELECT entity_id FROM memory_entities WHERE memory_id = %s ORDER BY entity_id",
+                        [memory_id],
+                    )
+                    subj_key, val_key = value_keys(
+                        str(row["content"]),
+                        row.get("subject"),
+                        [str(r["entity_id"]) for r in ent_rows],
+                    )
+                    key = f"{ch}:{subj_key or ''}:{val_key or ''}"
+                    self._execute(
+                        "INSERT INTO rejected_values ("
+                        "key, content_hash, subject_key, value_key, memory_id, reason, created_at, "
+                        "created_by, written_by"
+                        ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET "
+                        "reason = EXCLUDED.reason, removed_at = NULL, removed_by = NULL",
+                        [key, ch, subj_key, val_key, memory_id, reason, now, bot, client_id],
+                    )
                 self._execute(
                     "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
                     "forget_source_bot = %s, forget_source_bot_raw = %s, "
@@ -633,7 +922,7 @@ class PostgresMemoryStore:
             except Exception:
                 self._rollback()
                 raise
-        return {"rejected": False}
+        return {"rejected": may_reject}
 
     def _filter_sql(
         self,
@@ -678,27 +967,32 @@ class PostgresMemoryStore:
         k = max(1, min(int(limit), 100))
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
         flt_sql, flt_params = self._filter_sql(kind=kind, tags=tags, subject=subject)
-        if entity and entity.strip():
-            flt_sql += (
-                " AND EXISTS (SELECT 1 FROM memory_entities me "
-                "WHERE me.memory_id = m.id AND me.entity_id = %s)"
-            )
-            flt_params.append(entity.strip())
         active = "m.forgotten_at IS NULL"
         if not include_hidden:
             active += " AND m.hidden_by IS NULL"
         if not include_superseded:
             active += " AND m.superseded_by IS NULL"
-        where_sql = f"{active}{vis_sql}{flt_sql}"
-        base_params = [*vis_params, *flt_params]
 
         vec_rows: list[dict[str, Any]] = []
         qvec: Any = None
         if self.embeddings.enabled and query.strip():
             qvec = self.embeddings.embed_one(query)
-        with self._lock:
+        with self._acquire_read_conn():
+            if entity and entity.strip():
+                resolved_eid = self._resolve_entity_id(entity)
+                if resolved_eid is None or not self._can_view_entity(
+                    resolved_eid, viewer, client_id
+                ):
+                    raise ValueError(f"Unknown entity {entity!r}")
+                flt_sql += (
+                    " AND EXISTS (SELECT 1 FROM memory_entities me "
+                    "WHERE me.memory_id = m.id AND me.entity_id = %s)"
+                )
+                flt_params.append(resolved_eid)
+            where_sql = f"{active}{vis_sql}{flt_sql}"
+            base_params = [*vis_params, *flt_params]
             if qvec is not None:
-                vec_lit = _format_vector_literal(qvec)
+                vec_lit = _format_vector_literal(qvec, expected_dim=self.vector_dim)
                 vec_rows = self._fetchall(
                     "SELECT m.*, 1 - (m.embedding <=> %s::vector) AS cosine "
                     f"FROM memories m WHERE {where_sql} AND m.embedding IS NOT NULL "
@@ -721,7 +1015,10 @@ class PostgresMemoryStore:
         match_sets: dict[str, set[str]] = {}
         for rank_idx, row in enumerate(vec_rows, start=1):
             mid = str(row["id"])
-            cos = float(row.get("cosine") or 0.0)
+            raw_cos = row.get("cosine")
+            cos = 0.0 if raw_cos is None else float(raw_cos)
+            if not math.isfinite(cos):
+                continue
             if min_cosine is not None and cos < min_cosine:
                 continue
             by_id.setdefault(mid, row)
@@ -779,7 +1076,7 @@ class PostgresMemoryStore:
             params.append(normalize_created_at(since))
         sql += " ORDER BY m.created_at DESC, m.id LIMIT %s"
         params.append(k)
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall(sql, params)
         return [self._memory_item(r) for r in rows]
 
@@ -789,7 +1086,7 @@ class PostgresMemoryStore:
         viewer: str | None = None,
         client_id: str = "fleet",
     ) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._acquire_read_conn():
             start = self._fetchone("SELECT * FROM memories WHERE id = %s", [memory_id])
             if start is None or not self._can_view(start, viewer, client_id):
                 raise ValueError(f"Memory not found: {memory_id}")
@@ -825,83 +1122,9 @@ class PostgresMemoryStore:
             out.append(item)
         return out
 
-    def ask(
-        self,
-        question: str,
-        entity: str | None = None,
-        limit: int = 5,
-        viewer: str | None = None,
-        client_id: str = "fleet",
-        *,
-        today: date | None = None,
-        tz: tzinfo | None = None,
-        denied: frozenset[str] = frozenset(),
-    ) -> dict[str, Any]:
-        del today, tz
-        if "recall" in denied:
-            raise ValueError("This token may not use recall.")
-        hits = self.recall(question, limit=limit, entity=entity, viewer=viewer, client_id=client_id)
-        if not hits:
-            return {
-                "question": question,
-                "confidence": "don't know",
-                "current": None,
-                "earlier": [],
-                "sources": [],
-                "warnings": [],
-            }
-        best = hits[0]
-        confidence = "sure" if best.get("matched_by") == "both" else "pretty sure"
-        return {
-            "question": question,
-            "confidence": confidence,
-            "current": {"id": best["id"], "text": best["content"], "created_at": best["created_at"]},
-            "earlier": [{"id": h["id"], "text": h["content"], "created_at": h["created_at"]} for h in hits[1:]],
-            "sources": [h["id"] for h in hits],
-            "warnings": [],
-        }
-
-    def brief(
-        self,
-        viewer: str | None = None,
-        client_id: str = "fleet",
-        topic: str | None = None,
-        *,
-        now: datetime | None = None,
-        tz: tzinfo | None = None,
-        denied: frozenset[str] = frozenset(),
-    ) -> dict[str, Any]:
-        del now, tz
-        rules = None if "decisions" in denied else self.decisions(subject=topic, limit=10, viewer=viewer, client_id=client_id)
-        recent = (
-            self.recall(topic, limit=10, viewer=viewer, client_id=client_id)
-            if topic and "recall" not in denied
-            else ([] if "recall" not in denied else None)
-        )
-        return {"topic": topic, "rules": rules, "recent": recent, "warnings": []}
-
-    def bubble(
-        self,
-        *,
-        project: str,
-        topic: str,
-        budget: int = 1200,
-        viewer: str | None,
-        client_id: str,
-        denied: frozenset[str] = frozenset(),
-        since: str | None = None,
-    ) -> dict[str, Any]:
-        del budget, since  # bubble's `since` is a 16-hex cursor, not an ISO timestamp
-        if "brief" in denied or "bubble" in denied or {"recall", "decisions"} <= denied:
-            return {"project": project, "topic": topic, "core": [], "rules": [], "recent": [], "warnings": []}
-        with call_scope(project=project):
-            rules = [] if "decisions" in denied else self.decisions(limit=10, viewer=viewer, client_id=client_id)
-            core = [] if "recall" in denied else self.recall(topic, limit=8, viewer=viewer, client_id=client_id)
-        return {"project": project, "topic": topic, "core": core, "rules": rules, "recent": core[:4], "warnings": []}
-
     def stats(self, viewer: str | None = None, client_id: str = "fleet") -> dict[str, Any]:
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id, report=True)
-        with self._lock:
+        with self._acquire_read_conn():
             row = self._fetchone(
                 "SELECT COUNT(*) AS total, "
                 "COUNT(*) FILTER (WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL) AS active "
@@ -909,16 +1132,36 @@ class PostgresMemoryStore:
                 vis_params,
             )
             by_kind_rows = self._fetchall(
-                "SELECT m.kind, COUNT(*) AS cnt FROM memories m "
-                f"WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL{vis_sql} "
-                "GROUP BY m.kind",
+                "SELECT CASE WHEN m.note = 1 THEN 'note' ELSE m.kind END AS kind, COUNT(*) AS cnt "
+                f"FROM memories m WHERE m.forgotten_at IS NULL{vis_sql} "
+                "GROUP BY 1",
                 vis_params,
             )
+            if client_id == FLEET_CLIENT_ID:
+                ent_row = self._fetchone("SELECT COUNT(*) AS cnt FROM entities")
+                link_row = self._fetchone("SELECT COUNT(*) AS cnt FROM memory_entities")
+            else:
+                ent_row = self._fetchone(
+                    "SELECT COUNT(DISTINCT me.entity_id) AS cnt "
+                    "FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+                    f"WHERE m.forgotten_at IS NULL{vis_sql}",
+                    vis_params,
+                )
+                link_row = self._fetchone(
+                    "SELECT COUNT(*) AS cnt "
+                    "FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+                    f"WHERE TRUE{vis_sql}",
+                    vis_params,
+                )
         return {
             "backend": "postgres",
             "total": int((row or {}).get("total") or 0),
             "active": int((row or {}).get("active") or 0),
             "by_kind": {str(r["kind"]): int(r["cnt"]) for r in by_kind_rows},
+            "entities": int((ent_row or {}).get("cnt") or 0),
+            "entity_links": int((link_row or {}).get("cnt") or 0),
+            "embedding_model": self.embeddings.model_name,
+            "embeddings_enabled": self.embeddings.enabled,
             "scoped": client_id != FLEET_CLIENT_ID,
         }
 
@@ -935,12 +1178,14 @@ class PostgresMemoryStore:
         sensitivity: str | None = None,
         target_ids: Sequence[str] = (),
         detail: str = "",
+        emit_sink: bool = True,
     ) -> dict[str, Any]:
         ts = _utc_now()
         clean_detail = _sanitize_detail(detail)
         ids_list = [str(x) for x in target_ids if x]
         with self._lock:
             try:
+                self._execute("SELECT pg_advisory_xact_lock(%s)", [_AUDIT_LOCK_ID])
                 head = self._fetchone(
                     "SELECT entry_hash FROM access_audit_log ORDER BY seq DESC LIMIT 1"
                 )
@@ -974,7 +1219,7 @@ class PostgresMemoryStore:
             except Exception:
                 self._rollback()
                 raise
-        return {
+        event = {
             "seq": int((inserted or {}).get("seq") or 0),
             "ts": ts,
             "action": action,
@@ -990,9 +1235,12 @@ class PostgresMemoryStore:
             "prev_hash": prev_hash,
             "entry_hash": entry_hash,
         }
+        if emit_sink:
+            emit_audit_sink(event)
+        return event
 
     def verify_audit_chain(self) -> dict[str, Any]:
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall("SELECT * FROM access_audit_log ORDER BY seq ASC")
         prev = GENESIS_HASH
         for row in rows:
@@ -1054,7 +1302,3 @@ class PostgresMemoryStore:
             "broken_at_seq": None,
             "reason": None,
         }
-
-
-def _iso_today() -> date:
-    return datetime.now(timezone.utc).date()

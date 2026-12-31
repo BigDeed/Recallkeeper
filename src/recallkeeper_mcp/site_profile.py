@@ -42,11 +42,17 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import sys
 import threading
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import re._parser as _re_parser
+except ImportError:  # pragma: no cover - Python <3.11 fallback
+    import sre_parse as _re_parser
 
 PROFILE_FILE_NAME = "profile.toml"
 PROFILE_ENV = "PROFILE"
@@ -122,6 +128,24 @@ class SiteProfile:
     confidential_words: tuple[str, ...] = ()
     restricted_words: tuple[str, ...] = ()
     path: Path | None = field(default=None, compare=False)
+    classification_patterns: tuple[tuple[str, re.Pattern[str]], ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        compiled: list[tuple[str, re.Pattern[str]]] = []
+        for tier, words in (
+            ("restricted", self.restricted_words),
+            ("confidential", self.confidential_words),
+            ("internal", self.internal_words),
+        ):
+            if words:
+                pat = re.compile(
+                    r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in words) + r")(?![a-z0-9])",
+                    re.IGNORECASE,
+                )
+                compiled.append((tier, pat))
+        object.__setattr__(self, "classification_patterns", tuple(compiled))
 
     def teams_for_project(self, project: str) -> tuple[str, ...]:
         """Sorted team slugs that list `project`."""
@@ -212,7 +236,103 @@ def _keep_words(value: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(words))
 
 
+_REPEAT_OPS = (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT)
+
+
+def _branch_first(items: Any, ignore_case: bool) -> set[object] | None:
+    """Conservative leading-atom set for a regex branch; None means any/unknown."""
+    for op, av in items:
+        if op == _re_parser.AT:
+            continue
+        if op == _re_parser.LITERAL:
+            return {chr(av).lower() if ignore_case else chr(av)}
+        if op == _re_parser.IN:
+            if av and av[0][0] == _re_parser.NEGATE:
+                return None
+            out: set[object] = set()
+            for sub_op, sub_av in av:
+                if sub_op == _re_parser.LITERAL:
+                    out.add(chr(sub_av).lower() if ignore_case else chr(sub_av))
+                elif sub_op == _re_parser.RANGE:
+                    lo, hi = sub_av
+                    if hi - lo > 128:
+                        return None
+                    for code in range(lo, hi + 1):
+                        out.add(chr(code).lower() if ignore_case else chr(code))
+                else:
+                    return None
+            return out
+        if op == _re_parser.SUBPATTERN:
+            return _branch_first(av[3], ignore_case)
+        if op == _re_parser.BRANCH:
+            merged: set[object] = set()
+            for br in av[1]:
+                first = _branch_first(br, ignore_case)
+                if first is None:
+                    return None
+                merged.update(first)
+            return merged
+        if op in (*_REPEAT_OPS, _re_parser.POSSESSIVE_REPEAT):
+            if av[0] == 0:
+                return None
+            return _branch_first(av[2], ignore_case)
+        return None
+    return None
+
+
+def _check_regex_safety(raw_regex: str, table: str) -> None:
+    """Reject obvious catastrophic-backtracking patterns in operator-supplied DLP regexes.
+
+    Custom DLP patterns come from the operator-owned profile.toml (trusted config boundary).
+    This static AST check catches nested variable/unbounded quantifiers and overlapping
+    alternations inside unbounded repeats; it is not a formal ReDoS proof for arbitrary regexes.
+    """
+    try:
+        parsed = _re_parser.parse(raw_regex)
+    except (re.error, RecursionError) as exc:
+        raise ProfileError(f"{table}.regex is not a valid regex: {exc}") from None
+    ignore_case = bool(parsed.state.flags & re.IGNORECASE)
+
+    def walk(sub: Any, outer_max: int, in_unbounded: bool) -> None:
+        for op, av in sub:
+            if op in _REPEAT_OPS:
+                min_c, max_c, inner = av
+                is_unbounded = max_c == _re_parser.MAXREPEAT
+                is_variable = max_c > min_c and max_c > 1
+                if (is_variable and in_unbounded) or (is_unbounded and outer_max > 1):
+                    raise ProfileError(
+                        f"{table}.regex must not nest variable or unbounded quantifiers"
+                    )
+                walk(inner, max(outer_max, max_c), in_unbounded or is_unbounded)
+            elif op == _re_parser.POSSESSIVE_REPEAT:
+                walk(av[2], outer_max, in_unbounded)
+            elif op == _re_parser.SUBPATTERN:
+                walk(av[3], outer_max, in_unbounded)
+            elif op == _re_parser.BRANCH:
+                branches = av[1]
+                if in_unbounded and len(branches) > 1:
+                    seen_chars: set[object] = set()
+                    for br in branches:
+                        first = _branch_first(br, ignore_case)
+                        if first is None or (seen_chars & first):
+                            raise ProfileError(
+                                f"{table}.regex must not use overlapping alternatives inside an unbounded repeat"
+                            )
+                        seen_chars.update(first)
+                for br in branches:
+                    walk(br, outer_max, in_unbounded)
+            elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
+                walk(av[1], 1, False)
+            elif op == _re_parser.GROUPREF_EXISTS:
+                walk(av[1], outer_max, in_unbounded)
+                if av[2] is not None:
+                    walk(av[2], outer_max, in_unbounded)
+
+    walk(parsed, 1, False)
+
+
 def _dlp_patterns(value: Any) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """Validate operator-configured [[dlp.patterns]] entries (trusted profile.toml boundary)."""
     if value is None:
         return ()
     if not isinstance(value, list):
@@ -227,6 +347,7 @@ def _dlp_patterns(value: Any) -> tuple[tuple[str, re.Pattern[str]], ...]:
         raw_regex = entry.get("regex")
         if not isinstance(raw_regex, str) or not raw_regex:
             raise ProfileError(f"{table}.regex must be a non-empty string")
+        _check_regex_safety(raw_regex, table)
         try:
             compiled = re.compile(raw_regex)
         except re.error as exc:
@@ -449,6 +570,10 @@ def _check_aliases(profile: SiteProfile) -> None:
     for slug, (display, extra) in profile.registry().items():
         for name in (slug, display, *extra):
             key = _norm(name)
+            if not key:
+                raise ProfileError(
+                    f"The name {name!r} for {slug!r} must contain at least one letter or digit"
+                )
             other = seen.setdefault(key, slug)
             if other != slug:
                 raise ProfileError(
@@ -694,4 +819,11 @@ def reload_profile(path: Path | None = None, *, force: bool = False) -> SiteProf
         OWNER_ID = updated.owner_id
         OWNER_ENTITY = updated.owner_entity
         _PROFILE_STAT = stat_now
+        ask_mod = sys.modules.get("recallkeeper_mcp.ask")
+        if ask_mod is not None:
+            for cache_name in ("note_values", "_singular_words", "_item_words"):
+                cached_fn = getattr(ask_mod, cache_name, None)
+                clear = getattr(cached_fn, "cache_clear", None)
+                if callable(clear):
+                    clear()
         return PROFILE

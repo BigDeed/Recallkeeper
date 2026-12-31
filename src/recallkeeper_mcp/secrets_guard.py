@@ -45,6 +45,18 @@ _KEYWORD = re.compile(
     r"['\"`]?(?P<val>[^\s'\"`,;}]+))",
     re.IGNORECASE,
 )
+_QUOTED_KEYWORD = re.compile(
+    r"\b(?:passwords?|passwd|pwd|pw|passphrase|secret)\b"
+    r"['\"`]?[ \t]*(?:[:=][ \t\r\n]*|[ \t]+is[ \t\r\n]+)"
+    r"(?:'(?P<sq>[^'\r\n]{6,})'|\"(?P<dq>[^\"\r\n]{6,})\")",
+    re.IGNORECASE,
+)
+_QUOTED_PROSE_PREFIX = re.compile(
+    r"^(?:see|check|ask|stored|kept|saved|in|none|n/a|tbd|redacted|unknown|forgotten|not\s+set|rotated)\b",
+    re.IGNORECASE,
+)
+_DLP_WINDOW_CHARS = 16384
+_DLP_OVERLAP_CHARS = 1024
 _CARD = re.compile(r"(?<![\d.\-])\d(?:[ \-.]?\d){12,18}(?![\d.\-])")
 _CARD_BRAND = re.compile(r"\b(?:visa|mastercard|mc|amex|discover|card)\b[\s:#-]*$", re.IGNORECASE)
 
@@ -74,6 +86,21 @@ def _keyword_value_is_secret(key: str, val: str) -> bool:
     return bool(re.search(r"[\d\W_]", val)) or len(val) >= 16
 
 
+def _match_dlp(pattern: re.Pattern[str], text: str) -> bool:
+    """Scan text against an operator-supplied DLP pattern in bounded overlapping windows.
+
+    Patterns are validated at profile load time (trusted operator config boundary); windowing
+    bounds each single regex search while preserving matches across window edges.
+    """
+    if len(text) <= _DLP_WINDOW_CHARS:
+        return pattern.search(text) is not None
+    step = _DLP_WINDOW_CHARS - _DLP_OVERLAP_CHARS
+    for start in range(0, len(text), step):
+        if pattern.search(text[start : start + _DLP_WINDOW_CHARS]) is not None:
+            return True
+    return False
+
+
 def find_secret(text: str, *, cards: bool = True) -> str | None:
     """The kind of secret the text appears to hold, or None.
 
@@ -87,10 +114,14 @@ def find_secret(text: str, *, cards: bool = True) -> str | None:
     from recallkeeper_mcp.site_profile import current_profile
 
     for label, pattern in current_profile().dlp_patterns:
-        if pattern.search(text):
+        if _match_dlp(pattern, text):
             return label
     for m in _KEYWORD.finditer(text):
         if _keyword_value_is_secret(m["key"], m["val"]):
+            return "password, PIN or token"
+    for m in _QUOTED_KEYWORD.finditer(text):
+        val = (m["sq"] if m["sq"] is not None else m["dq"]).strip()
+        if len(val) >= 6 and any(ch.isspace() for ch in val) and not _QUOTED_PROSE_PREFIX.match(val):
             return "password, PIN or token"
     for m in _CARD.finditer(text):
         raw = m[0]

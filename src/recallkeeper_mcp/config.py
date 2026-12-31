@@ -290,6 +290,7 @@ class Settings:
     oidc_client_id: str | None = None
     oidc_client_secret_file: Path | None = None
     oidc_claim_map_file: Path | None = None
+    oidc_redirect_uri: str | None = None
     # Lifetimes and the consent failure cap. Not environment variables: the HTTP server uses
     # these defaults, and tests pass shorter values on the Settings they build.
     oauth_access_ttl: int = 3600
@@ -301,7 +302,7 @@ class Settings:
         parts: list[str] = []
         for field in fields(self):
             value = getattr(self, field.name)
-            if field.name == "oauth_owner_passphrase":
+            if field.name in ("oauth_owner_passphrase", "database_url", "webhook_url"):
                 value = "<set>" if value else None
             parts.append(f"{field.name}={value!r}")
         return "Settings(" + ", ".join(parts) + ")"
@@ -399,6 +400,7 @@ def load_settings() -> Settings:
         oidc_client_id=(env("OIDC_CLIENT_ID") or "").strip() or None,
         oidc_client_secret_file=_opt_path("OIDC_CLIENT_SECRET_FILE"),
         oidc_claim_map_file=_opt_path("OIDC_CLAIM_MAP_FILE"),
+        oidc_redirect_uri=(env("OIDC_REDIRECT_URI") or "").strip() or None,
     )
 
 

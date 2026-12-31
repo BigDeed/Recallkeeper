@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import threading
 import time
 import anyio
 import anyio.to_thread
@@ -30,6 +31,7 @@ from recallkeeper_mcp.oauth_flow import (
     install_resource_metadata,
     register_oauth_routes,
 )
+from recallkeeper_mcp.oidc_auth import build_oidc_verifier
 from recallkeeper_mcp.bots import registry_listing
 from recallkeeper_mcp.client_policy import (
     FLEET_CLIENT_ID,
@@ -57,20 +59,22 @@ from recallkeeper_mcp.secrets_guard import SecretFound
 from recallkeeper_mcp.config import Settings, env, load_settings, owner_name
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.metrics import MetricsRegistry
-from recallkeeper_mcp.rate_limit import RateLimitMiddleware
+from recallkeeper_mcp.oauth_store import is_postgres_url
+from recallkeeper_mcp.rate_limit import PostgresRateLimitBackend, RateLimitMiddleware
 from recallkeeper_mcp.scheduler import start_scheduler
 from recallkeeper_mcp.migrations import SchemaVersionError
 from recallkeeper_mcp.bubbles import DEFAULT_BUDGET
 from recallkeeper_mcp.scopes import ScopeError, call_scope, parse_session, resolve_write_scope
-from recallkeeper_mcp.store import MemoryStore
+from recallkeeper_mcp.storage_backend import StorageBackend, _sqlite_path_from_url, open_storage_backend
 from recallkeeper_mcp.toolsets import ALL_TOOLS, TOOL_HINTS, ToolsetError
 
 logger = logging.getLogger(__name__)
 
-_store: MemoryStore | None = None
+_store: StorageBackend | None = None
 _settings: Settings | None = None
 _verifier: FileTokenVerifier | None = None
 _profile_reload_pending = False
+_profile_reload_lock = threading.Lock()
 
 
 def request_profile_reload() -> None:
@@ -84,20 +88,29 @@ def consume_pending_profile_reload() -> bool:
     global _profile_reload_pending
     if not _profile_reload_pending:
         return False
-    _profile_reload_pending = False
-    try:
-        from recallkeeper_mcp import site_profile
+    with _profile_reload_lock:
+        if not _profile_reload_pending:
+            return False
+        _profile_reload_pending = False
+        try:
+            from recallkeeper_mcp import site_profile
 
-        reload_fn = getattr(site_profile, "reload_profile", None)
-        if callable(reload_fn):
-            reload_fn(force=True)
-        return True
-    except Exception:
-        logger.exception("Could not reload site profile after SIGHUP")
+            reload_fn = getattr(site_profile, "reload_profile", None)
+            if callable(reload_fn):
+                reload_fn(force=True)
+            return True
+        except Exception:
+            logger.exception("Could not reload site profile after SIGHUP")
+            return False
+
+
+async def _consume_pending_profile_reload_async() -> bool:
+    if not _profile_reload_pending:
         return False
+    return await anyio.to_thread.run_sync(consume_pending_profile_reload)
 
 
-def get_store() -> MemoryStore:
+def get_store() -> StorageBackend:
     if _store is None:
         raise RuntimeError("Memory store not initialized")
     return _store
@@ -202,7 +215,7 @@ def server_instructions(owner: str | None = None, tools: frozenset[str] | None =
 
 def create_mcp_server(
     settings: Settings,
-    store: MemoryStore,
+    store: StorageBackend,
     verifier: FileTokenVerifier | None = None,
     *,
     stdio: bool = False,
@@ -217,7 +230,14 @@ def create_mcp_server(
     if stdio:
         return _register_tools(_stdio_mcp(settings, store), settings, store, None)
 
-    verifier = verifier or FileTokenVerifier(settings.token_file, settings.tokens_dir)
+    if verifier is None:
+        try:
+            oidc_verifier = build_oidc_verifier(settings)
+        except ValueError as exc:
+            raise OAuthConfigError(str(exc)) from None
+        verifier = FileTokenVerifier(
+            settings.token_file, settings.tokens_dir, oidc_verifier=oidc_verifier
+        )
     install_policies(verifier.policies)
     token_verifier: FileTokenVerifier | DualTokenVerifier = verifier
     if settings.oauth_enabled:
@@ -259,13 +279,14 @@ def create_mcp_server(
         transport_security=_transport_security(settings),
     )
     if oauth_service is not None:
+        setattr(mcp, "_recallkeeper_oauth_store", oauth_service.store)
         register_oauth_routes(mcp, oauth_service)
         install_resource_metadata(mcp, oauth_service)
     return _register_tools(mcp, settings, store, token_verifier)
 
 
 @asynccontextmanager
-async def _background_work(store: MemoryStore, settings: Settings) -> AsyncIterator[None]:
+async def _background_work(store: StorageBackend, settings: Settings) -> AsyncIterator[None]:
     """Run the maintenance threads for the life of the process, then checkpoint and close."""
     scheduler = None
     try:
@@ -297,7 +318,7 @@ async def _background_work(store: MemoryStore, settings: Settings) -> AsyncItera
         store.close()
 
 
-def _stdio_mcp(settings: Settings, store: MemoryStore) -> FastMCP:
+def _stdio_mcp(settings: Settings, store: StorageBackend) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_app: FastMCP) -> AsyncIterator[None]:
         # One stdio session is one process, so this runs once: start to client disconnect.
@@ -312,7 +333,7 @@ def _stdio_mcp(settings: Settings, store: MemoryStore) -> FastMCP:
 def _register_tools(
     mcp: FastMCP,
     settings: Settings,
-    store: MemoryStore,
+    store: Any,
     verifier: FileTokenVerifier | DualTokenVerifier | None,
 ) -> FastMCP:
 
@@ -321,16 +342,54 @@ def _register_tools(
     metrics = MetricsRegistry()
     setattr(mcp, "_recallkeeper_metrics", metrics)
 
-    def _audit_target_ids(tool_name: str, out: Any) -> list[str]:
-        if not isinstance(out, dict):
-            return []
-        if isinstance(out.get("id"), str) and out["id"]:
-            return [out["id"]]
-        if tool_name == "recall" and isinstance(out.get("results"), list):
-            return [
-                str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
-            ][:50]
-        return []
+    def _audit_target_ids(
+        tool_name: str,
+        out: Any,
+        kwargs: dict[str, Any] | None = None,
+    ) -> list[str]:
+        ids: list[str] = []
+        if isinstance(out, dict):
+            if isinstance(out.get("id"), str) and out["id"]:
+                ids = [out["id"]]
+            elif tool_name == "recall" and isinstance(out.get("results"), list):
+                ids = [
+                    str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "ask":
+                ids = _ask_ids(out)[:50]
+            elif tool_name == "history" and isinstance(out.get("chain"), list):
+                ids = [
+                    str(r["id"]) for r in out["chain"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "decisions" and isinstance(out.get("decisions"), list):
+                ids = [
+                    str(r["id"]) for r in out["decisions"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "about":
+                ent = out.get("entity")
+                if isinstance(ent, dict) and ent.get("id"):
+                    ids.append(str(ent["id"]))
+                if isinstance(out.get("memories"), list):
+                    ids.extend(
+                        str(r["id"]) for r in out["memories"] if isinstance(r, dict) and r.get("id")
+                    )
+                ids = ids[:50]
+            elif tool_name == "timeline" and isinstance(out.get("events"), list):
+                ids = [
+                    str(r["id"]) for r in out["events"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "ingest" and isinstance(out.get("results"), list):
+                ids = [
+                    str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+        if not ids and kwargs:
+            for key in ("id", "old_id", "card_id", "receipt_id", "entity", "memory_id"):
+                val = kwargs.get(key)
+                if isinstance(val, str) and val.strip():
+                    ids.append(val.strip())
+                elif isinstance(val, int) and not isinstance(val, bool):
+                    ids.append(str(val))
+        return ids[:50]
 
     def _audit_actor(kwargs: dict[str, Any]) -> str | None:
         for key in ("source_bot", "as_bot", "answered_by", "resolved_by"):
@@ -340,9 +399,12 @@ def _register_tools(
         return None
 
     def _is_policy_denial(exc: BaseException) -> bool:
-        return isinstance(exc, PermissionError) or (
-            isinstance(exc, ValueError) and str(exc).startswith("Token client ")
-        )
+        if isinstance(exc, PermissionError):
+            return True
+        if isinstance(exc, ValueError):
+            msg = str(exc)
+            return msg.startswith("Token client ") or "legal hold" in msg.lower()
+        return False
 
     def _write_audit_sync(
         *,
@@ -374,8 +436,16 @@ def _register_tools(
                 detail=detail,
             )
         except Exception:
+            metrics.record_audit_failure()
             if best_effort:
-                logger.debug("Could not record audit event for %s", tool_name, exc_info=True)
+                if action == "mutate":
+                    logger.error(
+                        "Post-commit audit event failed for %s", tool_name, exc_info=True
+                    )
+                else:
+                    logger.warning(
+                        "Could not record audit event for %s", tool_name, exc_info=True
+                    )
                 return
             raise
 
@@ -428,7 +498,7 @@ def _register_tools(
 
                 @functools.wraps(fn)
                 async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
-                    consume_pending_profile_reload()
+                    await _consume_pending_profile_reload_async()
                     start = time.monotonic()
                     status = "ok"
                     policy_snap = try_current_policy()
@@ -442,20 +512,22 @@ def _register_tools(
                             tool_name=tool_name,
                             policy=policy_snap,
                             actor_bot=actor,
+                            target_ids=_audit_target_ids(tool_name, None, kwargs),
                             detail="SecretFound",
-                            best_effort=not is_mutator,
+                            best_effort=True,
                         )
                         raise
                     except BaseException as exc:
                         status = "error"
-                        if _is_policy_denial(exc):
+                        if _is_policy_denial(exc) or isinstance(exc, ScopeError):
                             await _record_audit(
-                                action="policy_denied",
+                                action="policy_denied" if _is_policy_denial(exc) else "scope_denied",
                                 tool_name=tool_name,
                                 policy=policy_snap,
                                 actor_bot=actor,
+                                target_ids=_audit_target_ids(tool_name, None, kwargs),
                                 detail=str(exc)[:200],
-                                best_effort=not is_mutator,
+                                best_effort=True,
                             )
                         raise
                     else:
@@ -472,9 +544,9 @@ def _register_tools(
                                 scope_name=out_scope if isinstance(out_scope, str) else None,
                                 scope_key=scope_key,
                                 sensitivity=out_sens if isinstance(out_sens, str) else None,
-                                target_ids=_audit_target_ids(tool_name, out),
+                                target_ids=_audit_target_ids(tool_name, out, kwargs),
                                 detail="dry_run" if kwargs.get("dry_run") else "",
-                                best_effort=not is_mutator,
+                                best_effort=True,
                             )
                         return out
                     finally:
@@ -567,7 +639,7 @@ def _register_tools(
 
     async def health(request: Request) -> JSONResponse:
         assert verifier is not None  # registered for HTTP only, see below
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         # Without a valid Bearer token: liveness only (no counts by bot, sensitivity or queue).
         # ok is false when auth is degraded (for example the primary token is unreadable).
         body: dict[str, Any] = {
@@ -576,7 +648,7 @@ def _register_tools(
             "embeddings_enabled": store.embeddings.enabled,
             # Checked on every call, so a database file deleted (or emptied) while running
             # shows up.
-            "database_present": not dbguard.database_missing(store.db_path),
+            "database_present": bool(store.database_present()),
         }
         header = request.headers.get("authorization", "")
         scheme, _, bearer = header.partition(" ")
@@ -585,6 +657,7 @@ def _register_tools(
             return JSONResponse(body)
         access = await verifier.verify_token(bearer)
         if access is None:
+            metrics.record_auth_failure()
             return JSONResponse(body)
         try:
             policy = get_policy(access.client_id)
@@ -603,21 +676,16 @@ def _register_tools(
         return JSONResponse(data)
 
     async def livez(_request: Request) -> JSONResponse:
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         return JSONResponse({"ok": True, "version": __version__})
-
-    def _probe_db() -> bool:
-        with store._read_scope():
-            row = store._conn.execute("SELECT 1").fetchone()
-        return row is not None and int(row[0]) == 1
 
     async def readyz(_request: Request) -> JSONResponse:
         assert verifier is not None
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         ready = False
-        if bool(verifier.healthy) and not dbguard.database_missing(store.db_path):
+        if bool(verifier.healthy) and bool(store.database_present()):
             try:
-                ready = bool(await _db_read(_probe_db))
+                ready = bool(await _db_read(store.probe_ready))
             except Exception:
                 ready = False
         return JSONResponse(
@@ -625,18 +693,9 @@ def _register_tools(
             status_code=200 if ready else 503,
         )
 
-    def _read_metrics_gauges() -> tuple[int, int]:
-        with store._read_scope():
-            row = store._conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE forgotten_at IS NULL"
-            ).fetchone()
-            total = int(row[0]) if row is not None else 0
-            missing = store._count_missing_embeddings()
-        return total, missing
-
     async def metrics_endpoint(request: Request) -> Response:
         assert verifier is not None
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         if not settings.metrics_public:
             header = request.headers.get("authorization", "")
             scheme, _, bearer = header.partition(" ")
@@ -656,9 +715,9 @@ def _register_tools(
                 return JSONResponse({"error": "Forbidden"}, status_code=403)
         memories_total: int | None = None
         embeddings_missing: int | None = None
-        if not dbguard.database_missing(store.db_path):
+        if bool(store.database_present()):
             try:
-                memories_total, embeddings_missing = await _db_read(_read_metrics_gauges)
+                memories_total, embeddings_missing = await _db_read(store.metrics_gauges)
             except Exception:
                 memories_total = None
                 embeddings_missing = None
@@ -1309,20 +1368,26 @@ def _validate_bounded_text(content: str, settings: Settings, *, allow_empty: boo
         raise ValueError(f"content exceeds {settings.max_content_bytes} bytes")
 
 
-def _open_store(cfg: Settings) -> MemoryStore:
+def _open_store(cfg: Settings) -> StorageBackend:
     global _store, _settings
-    # MemoryStore refuses a missing database in a used folder (dbguard). Check before the
-    # embedding model is built, so a refusal is quick.
-    dbguard.check_database(cfg.db_path)
+    raw_url = (cfg.database_url or "").strip()
+    if not raw_url:
+        # MemoryStore refuses a missing database in a used folder (dbguard). Check before
+        # the embedding model is built, so a refusal is quick.
+        dbguard.check_database(cfg.db_path)
+    elif raw_url.lower().startswith("sqlite:"):
+        sqlite_path = _sqlite_path_from_url(raw_url, cfg.db_path)
+        if str(sqlite_path) != ":memory:":
+            dbguard.check_database(sqlite_path)
     embeddings = EmbeddingService.create(allow_download=False)
-    store = MemoryStore(cfg.db_path, embeddings, recall_floor=cfg.recall_floor)
+    store = open_storage_backend(cfg, embeddings)
     _settings = cfg
     _store = store
     _warn_unregistered_authors(store)
     return store
 
 
-def _warn_unregistered_authors(store: MemoryStore) -> None:
+def _warn_unregistered_authors(store: StorageBackend) -> None:
     """Say so when stored memories were written by bots this install does not know.
 
     That is what an upgrade from a version with a built-in bot list looks like before the
@@ -1348,11 +1413,19 @@ def build_app(settings: Settings | None = None) -> tuple[FastMCP, Settings]:
     cfg = settings or load_settings()
     _ = cfg.tools  # an unknown toolset name stops here, before the database is opened
     _ = cfg.session_ttl_hours  # so does a bad RECALLKEEPER_SESSION_TTL_HOURS
+    try:
+        oidc_verifier = build_oidc_verifier(cfg)
+    except ValueError as exc:
+        raise OAuthConfigError(str(exc)) from None
     store = _open_store(cfg)
-    verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir)
-    install_policies(verifier.policies)
-    _verifier = verifier
-    mcp = create_mcp_server(cfg, store, verifier=verifier)
+    try:
+        verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir, oidc_verifier=oidc_verifier)
+        install_policies(verifier.policies)
+        _verifier = verifier
+        mcp = create_mcp_server(cfg, store, verifier=verifier)
+    except BaseException:
+        store.close()
+        raise
     return mcp, cfg
 
 
@@ -1405,24 +1478,46 @@ def build_stdio_app(settings: Settings | None = None) -> tuple[FastMCP, Settings
     return create_mcp_server(cfg, store, stdio=True), cfg
 
 
-def build_http_app(mcp: FastMCP, settings: Settings, store: MemoryStore) -> Any:
+def build_http_app(
+    mcp: FastMCP,
+    settings: Settings,
+    store: StorageBackend,
+    *,
+    rate_limit_backend: PostgresRateLimitBackend | None = None,
+) -> Any:
     """Build the ASGI app: rate limiting plus a process-level shutdown that checkpoints the WAL
     and closes the store. uvicorn runs the app lifespan shutdown on SIGTERM."""
     app = mcp.streamable_http_app()
+    metrics = getattr(mcp, "_recallkeeper_metrics", None)
+    owned_rl: PostgresRateLimitBackend | None = None
+    active_rl = rate_limit_backend
+    if active_rl is None and is_postgres_url(settings.database_url):
+        owned_rl = PostgresRateLimitBackend(str(settings.database_url).strip())
+        active_rl = owned_rl
     app.add_middleware(
         RateLimitMiddleware,
         max_per_minute=settings.rate_limit_per_minute,
         trust_proxy=settings.trust_proxy,
+        backend=active_rl,
+        on_rate_limited=metrics.record_rate_limited if metrics is not None else None,
+        on_auth_failure=metrics.record_auth_failure if metrics is not None else None,
     )
 
     original = app.router.lifespan_context
+    oauth_store = getattr(mcp, "_recallkeeper_oauth_store", None)
 
     @asynccontextmanager
     async def lifespan(inner_app: Any) -> AsyncIterator[Any]:
-        async with _background_work(store, settings):
-            # The original lifespan starts the MCP session manager; keep it inside.
-            async with original(inner_app) as state:
-                yield state
+        try:
+            async with _background_work(store, settings):
+                # The original lifespan starts the MCP session manager; keep it inside.
+                async with original(inner_app) as state:
+                    yield state
+        finally:
+            if owned_rl is not None:
+                owned_rl.close()
+            if oauth_store is not None and hasattr(oauth_store, "close"):
+                oauth_store.close()
 
     app.router.lifespan_context = lifespan
     return app

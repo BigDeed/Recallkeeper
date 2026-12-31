@@ -11,20 +11,68 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from recallkeeper_mcp import dblock
 
+logger = logging.getLogger(__name__)
+
 MAX_CLIENTS = 200
 MAX_GRANTS = 500
 MAX_TRANSACTIONS = 100
 _EMPTY_KEYS = ("clients", "transactions", "grants", "codes", "tokens")
+
+
+def is_postgres_url(raw_url: str | None) -> bool:
+    """Return True when raw_url uses the postgresql:// or postgres:// scheme."""
+    text = (raw_url or "").strip()
+    if not text:
+        return False
+    return urllib.parse.urlsplit(text).scheme.lower() in ("postgresql", "postgres")
+
+
+def _empty_state() -> dict[str, Any]:
+    return {key: {} for key in _EMPTY_KEYS}
+
+
+def _parse_state(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeError:
+            return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in _EMPTY_KEYS:
+        if key in data and not isinstance(data[key], dict):
+            return None
+        data.setdefault(key, {})
+    return data
+
+
+def _extract_first_col(row: Any) -> Any:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()), None)
+    return row[0]
 
 
 def _now() -> float:
@@ -62,136 +110,31 @@ class OAuthLimit(Exception):
     """A cap on stored clients, grants or consent transactions was reached."""
 
 
-class OAuthStore:
-    """The `oauth/state.json` file inside a data directory."""
+class _BaseOAuthStore:
+    """Shared OAuth 2.1 validation, PKCE, rotation, replay-detection, and pruning logic."""
 
     def __init__(
         self,
-        data_dir: Path,
         *,
-        create: bool = True,
         access_ttl: int = 3600,
         code_ttl: int = 60,
         refresh_ttl: int = 30 * 24 * 3600,
     ) -> None:
-        self.data_dir = data_dir
-        self.directory = data_dir / "oauth"
-        self.path = self.directory / "state.json"
         self.access_ttl = access_ttl
         self.code_ttl = code_ttl
         self.refresh_ttl = refresh_ttl
-        self._thread = threading.Lock()
-        self._ready = True
-        if create:
-            self._ensure_dir()
-        elif not self.path.is_file() or self.path.is_symlink():
-            self._ready = False
 
-    def _ensure_dir(self) -> None:
-        if self.directory.is_symlink():
-            raise ValueError("OAuth data directory must not be a symlink")
-        self.directory.mkdir(parents=True, exist_ok=True)
-        _chmod(self.directory, 0o700)
-
-    def _acquire_lock(self, *, exclusive: bool) -> int | None:
-        if not self.directory.is_dir():
-            return None
-        lock_file = self.directory / ".lock"
-        if not exclusive and not lock_file.exists():
-            return None
-        if lock_file.is_symlink():
-            raise ValueError("OAuth lock file must not be a symlink")
-        mode = dblock._EXCLUSIVE if exclusive else dblock._SHARED
-        try:
-            fd = dblock._lock(lock_file, mode, timeout_s=10.0, poll_s=0.02)
-        except PermissionError:
-            if not exclusive:
-                return None
-            raise
-        if fd is None:
-            raise ValueError("OAuth state file is busy")
-        if exclusive:
-            _chmod(lock_file, 0o600)
-        return fd
-
-    def _read(self) -> dict[str, Any] | None:
-        """The state object, an empty one when the file is absent, or None when it is unusable.
-
-        None means the caller must not replace the file. A corrupt or symlinked state file
-        fails closed instead of being overwritten with an empty store.
-        """
-        if not self.path.exists():
-            return {key: {} for key in _EMPTY_KEYS}
-        if self.path.is_symlink() or not self.path.is_file():
-            return None
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeError):
-            return None
-        if not isinstance(data, dict):
-            return None
-        for key in _EMPTY_KEYS:
-            if key in data and not isinstance(data[key], dict):
-                return None
-            data.setdefault(key, {})
-        return data
-
-    def _write(self, data: dict[str, Any]) -> None:
-        self._ensure_dir()
-        if self.path.is_symlink():
-            raise ValueError("OAuth state file must not be a symlink")
-        text = json.dumps(data, separators=(",", ":"), sort_keys=True)
-        tmp_name = f".state.json.tmp.{os.getpid()}"
-        tmp = self.directory / tmp_name
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(tmp, flags, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-        _chmod(tmp, 0o600)
-        os.replace(tmp, self.path)
-        _chmod(self.path, 0o600)
+    def _has_backing(self) -> bool:
+        return True
 
     def _read_locked(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
-        if not self._ready and not self.path.is_file():
-            return fn({key: {} for key in _EMPTY_KEYS})
-        with self._thread:
-            fd = self._acquire_lock(exclusive=False)
-            try:
-                data = self._read()
-                if data is None:
-                    raise ValueError("OAuth state file is unreadable")
-                return fn(data)
-            finally:
-                if fd is not None:
-                    dblock.release(fd)
+        raise NotImplementedError
 
     def _mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
-        if not self._ready and not self.path.is_file():
-            return fn({key: {} for key in _EMPTY_KEYS})
-        with self._thread:
-            fd = self._acquire_lock(exclusive=True)
-            try:
-                data = self._read()
-                if data is None:
-                    raise ValueError("OAuth state file is unreadable")
-                self._purge(data)
-                result = fn(data)
-                self._write(data)
-                return result
-            finally:
-                if fd is not None:
-                    dblock.release(fd)
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
 
     def _purge(self, data: dict[str, Any]) -> None:
         """Drop expired rows, but keep reuse tombstones while the grant still has live tokens.
@@ -512,7 +455,7 @@ class OAuthStore:
                         }
                     )
 
-        if not self.path.is_file():
+        if not self._has_backing():
             return []
         self._read_locked(apply)
         rows.sort(key=lambda row: (bool(row["revoked"]), str(row["created_at"])))
@@ -533,13 +476,289 @@ class OAuthStore:
                     grant["revoked_at"] = int(_now())
                     count += 1
 
-        if not self._ready and not self.path.is_file():
+        if not self._has_backing():
             return 0
         self._mutate(apply)
         return count
 
     def revoke_bot(self, bot_client_id: str) -> int:
         return self.revoke(bot_client_id)
+
+
+class OAuthStore(_BaseOAuthStore):
+    """The `oauth/state.json` file inside a data directory."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        create: bool = True,
+        access_ttl: int = 3600,
+        code_ttl: int = 60,
+        refresh_ttl: int = 30 * 24 * 3600,
+    ) -> None:
+        super().__init__(access_ttl=access_ttl, code_ttl=code_ttl, refresh_ttl=refresh_ttl)
+        self.data_dir = data_dir
+        self.directory = data_dir / "oauth"
+        self.path = self.directory / "state.json"
+        self._thread = threading.Lock()
+        self._ready = True
+        if create:
+            self._ensure_dir()
+        elif not self.path.is_file() or self.path.is_symlink():
+            self._ready = False
+
+    def _has_backing(self) -> bool:
+        return self._ready or self.path.is_file()
+
+    def _ensure_dir(self) -> None:
+        if self.directory.is_symlink():
+            raise ValueError("OAuth data directory must not be a symlink")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        _chmod(self.directory, 0o700)
+
+    def _acquire_lock(self, *, exclusive: bool) -> int | None:
+        if not self.directory.is_dir():
+            return None
+        lock_file = self.directory / ".lock"
+        if not exclusive and not lock_file.exists():
+            return None
+        if lock_file.is_symlink():
+            raise ValueError("OAuth lock file must not be a symlink")
+        mode = dblock._EXCLUSIVE if exclusive else dblock._SHARED
+        try:
+            fd = dblock._lock(lock_file, mode, timeout_s=10.0, poll_s=0.02)
+        except PermissionError:
+            if not exclusive:
+                return None
+            raise
+        if fd is None:
+            raise ValueError("OAuth state file is busy")
+        if exclusive:
+            _chmod(lock_file, 0o600)
+        return fd
+
+    def _read(self) -> dict[str, Any] | None:
+        """The state object, an empty one when the file is absent, or None when it is unusable.
+
+        None means the caller must not replace the file. A corrupt or symlinked state file
+        fails closed instead of being overwritten with an empty store.
+        """
+        if not self.path.exists():
+            return _empty_state()
+        if self.path.is_symlink() or not self.path.is_file():
+            return None
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None
+        return _parse_state(raw)
+
+    def _write(self, data: dict[str, Any]) -> None:
+        self._ensure_dir()
+        if self.path.is_symlink():
+            raise ValueError("OAuth state file must not be a symlink")
+        text = json.dumps(data, separators=(",", ":"), sort_keys=True)
+        tmp_name = f".state.json.tmp.{os.getpid()}"
+        tmp = self.directory / tmp_name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        _chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        _chmod(self.path, 0o600)
+
+    def _read_locked(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+        if not self._has_backing():
+            return fn(_empty_state())
+        with self._thread:
+            fd = self._acquire_lock(exclusive=False)
+            try:
+                data = self._read()
+                if data is None:
+                    raise ValueError("OAuth state file is unreadable")
+                return fn(data)
+            finally:
+                if fd is not None:
+                    dblock.release(fd)
+
+    def _mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+        if not self._has_backing():
+            return fn(_empty_state())
+        with self._thread:
+            fd = self._acquire_lock(exclusive=True)
+            try:
+                data = self._read()
+                if data is None:
+                    raise ValueError("OAuth state file is unreadable")
+                self._purge(data)
+                result = fn(data)
+                self._write(data)
+                return result
+            finally:
+                if fd is not None:
+                    dblock.release(fd)
+
+
+class PostgresOAuthStore(_BaseOAuthStore):
+    """Shared multi-replica OAuth 2.1 state stored in Postgres `oauth_state`."""
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        connect_fn: Callable[[str], Any] | None = None,
+        access_ttl: int = 3600,
+        code_ttl: int = 60,
+        refresh_ttl: int = 30 * 24 * 3600,
+    ) -> None:
+        cleaned = (dsn or "").strip()
+        if not cleaned or not is_postgres_url(cleaned):
+            raise ValueError("PostgresOAuthStore requires a postgresql:// or postgres:// URL")
+        super().__init__(access_ttl=access_ttl, code_ttl=code_ttl, refresh_ttl=refresh_ttl)
+        self._dsn = cleaned
+        self._connect_fn = connect_fn
+        self._lock = threading.Lock()
+        self._conn: Any = None
+        self._schema_ready = False
+
+    def __repr__(self) -> str:
+        return (
+            f"PostgresOAuthStore(access_ttl={self.access_ttl}, "
+            f"code_ttl={self.code_ttl}, refresh_ttl={self.refresh_ttl})"
+        )
+
+    def _open_conn(self) -> Any:
+        if self._conn is not None:
+            return self._conn
+        try:
+            if self._connect_fn is not None:
+                conn = self._connect_fn(self._dsn)
+            else:
+                import psycopg
+
+                conn = psycopg.connect(self._dsn)
+        except Exception:
+            logger.error("Could not connect to Postgres OAuth state backend")
+            raise ValueError("OAuth state store is unavailable") from None
+        self._conn = conn
+        return conn
+
+    def _drop_conn(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _ensure_schema(self, conn: Any) -> None:
+        if self._schema_ready:
+            return
+        cur = conn.cursor()
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS oauth_state ("
+            "id INTEGER PRIMARY KEY, "
+            "state_json JSONB NOT NULL, "
+            "updated_at DOUBLE PRECISION NOT NULL"
+            ")"
+        )
+        cur.execute(
+            "INSERT INTO oauth_state (id, state_json, updated_at) "
+            "VALUES (1, %s::jsonb, %s) ON CONFLICT (id) DO NOTHING",
+            (json.dumps(_empty_state(), separators=(",", ":"), sort_keys=True), _now()),
+        )
+        conn.commit()
+        self._schema_ready = True
+
+    def _read_locked(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+        with self._lock:
+            try:
+                conn = self._open_conn()
+                self._ensure_schema(conn)
+                cur = conn.cursor()
+                cur.execute("SELECT state_json FROM oauth_state WHERE id = 1")
+                raw = _extract_first_col(cur.fetchone())
+                conn.commit()
+            except ValueError:
+                self._drop_conn()
+                raise
+            except Exception:
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                self._drop_conn()
+                logger.error("Failed reading Postgres OAuth state")
+                raise ValueError("OAuth state store is unreadable") from None
+            data = _parse_state(raw)
+            if data is None:
+                raise ValueError("OAuth state store is unreadable")
+            return fn(data)
+
+    def _mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
+        with self._lock:
+            try:
+                conn = self._open_conn()
+                self._ensure_schema(conn)
+                cur = conn.cursor()
+                cur.execute("SELECT state_json FROM oauth_state WHERE id = 1 FOR UPDATE")
+                raw = _extract_first_col(cur.fetchone())
+                if raw is None:
+                    cur.execute(
+                        "INSERT INTO oauth_state (id, state_json, updated_at) "
+                        "VALUES (1, %s::jsonb, %s) ON CONFLICT (id) DO NOTHING",
+                        (json.dumps(_empty_state(), separators=(",", ":"), sort_keys=True), _now()),
+                    )
+                    cur.execute("SELECT state_json FROM oauth_state WHERE id = 1 FOR UPDATE")
+                    raw = _extract_first_col(cur.fetchone())
+                data = _parse_state(raw)
+                if data is None:
+                    conn.rollback()
+                    raise ValueError("OAuth state store is unreadable")
+                self._purge(data)
+                result = fn(data)
+                text = json.dumps(data, separators=(",", ":"), sort_keys=True)
+                cur.execute(
+                    "UPDATE oauth_state SET state_json = %s::jsonb, updated_at = %s WHERE id = 1",
+                    (text, _now()),
+                )
+                conn.commit()
+                return result
+            except (OAuthLimit, ValueError):
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                raise
+            except Exception:
+                try:
+                    if self._conn is not None:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                self._drop_conn()
+                logger.error("Failed updating Postgres OAuth state")
+                raise ValueError("OAuth state store is unreadable") from None
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop_conn()
 
 
 def revoke_bot_if_present(data_dir: Path, bot_client_id: str) -> int:

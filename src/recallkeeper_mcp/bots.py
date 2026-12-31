@@ -30,11 +30,14 @@ def _build_aliases(reg: dict[str, tuple[str, tuple[str, ...]]]) -> dict[str, str
     aliases: dict[str, str] = {}
     for slug, (display, extra) in reg.items():
         for name in (slug, display, *extra):
-            aliases[_norm(name)] = slug
+            key = _norm(name)
+            if key:
+                aliases[key] = slug
     return aliases
 
 
 _ALIASES: dict[str, str] = _build_aliases(REGISTRY)
+_PRIVILEGED: frozenset[str] = current_profile().privileged_viewers()
 
 # Slugs this bot was stored under before the rename. Read paths match these as well as the
 # current slug, so old rows stay visible to their author and to a privileged viewer.
@@ -42,9 +45,11 @@ LEGACY_AUTHOR_ALIASES: dict[str, tuple[str, ...]] = {"recallkeeper": ("neuralink
 
 
 def refresh_registry(profile: SiteProfile) -> None:
-    """Update REGISTRY and alias lookup in place from `profile` without emptying REGISTRY."""
+    """Update REGISTRY, alias lookup, and privileged viewers atomically under _LOCK."""
+    global _PRIVILEGED
     new_reg = profile.registry()
     new_aliases = _build_aliases(new_reg)
+    new_privileged = profile.privileged_viewers()
     with _LOCK:
         stale = [k for k in REGISTRY if k not in new_reg]
         REGISTRY.update(new_reg)
@@ -54,6 +59,7 @@ def refresh_registry(profile: SiteProfile) -> None:
         _ALIASES.update(new_aliases)
         for k in stale_aliases:
             del _ALIASES[k]
+        _PRIVILEGED = new_privileged
 
 
 def valid_ids() -> list[str]:
@@ -66,6 +72,8 @@ def canonical_bot(value: str | None) -> str | None:
     if value is None:
         return None
     key = _norm(value)
+    if not key:
+        return None
     with _LOCK:
         return _ALIASES.get(key)
 
@@ -96,14 +104,14 @@ def author_match_slugs(bot: str) -> list[str]:
 
 
 def registry_listing() -> list[dict[str, object]]:
-    privileged = current_profile().privileged_viewers()
     with _LOCK:
         items = sorted(REGISTRY.items())
+        privileged = _PRIVILEGED
     return [
         {
             "id": slug,
             "name": display,
-            "aliases": sorted({_norm(a) for a in (display, *extra)} - {slug}),
+            "aliases": sorted({k for a in (display, *extra) if (k := _norm(a))} - {slug}),
             "privileged": slug in privileged,
         }
         for slug, (display, extra) in items
