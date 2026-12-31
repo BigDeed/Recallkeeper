@@ -121,6 +121,7 @@ def _live(row: Any) -> bool:
         and row["superseded_by"] is None
         and row["hidden_by"] is None
         and row["sensitivity"] == "normal"
+        and not row["legal_hold"]
     )
 
 
@@ -139,9 +140,20 @@ def apply_owner_updates(
     if dry_run:
         with store._read_scope():
             scan = scan_conflicts(store, focus=focus)
+            old_ids = sorted({old for old, _new in scan.owner_update_pairs})
+            held: set[str] = set()
+            if old_ids:
+                marks = ",".join("?" * len(old_ids))
+                held = {
+                    r[0]
+                    for r in store._conn.execute(
+                        f"SELECT id FROM memories WHERE legal_hold != 0 AND id IN ({marks})",
+                        old_ids,
+                    )
+                }
         return {
             "dry_run": True,
-            "would_replace": len({old for old, _new in scan.owner_update_pairs}),
+            "would_replace": sum(1 for oid in old_ids if oid not in held),
         }
     out: dict[str, Any] = {"replaced": 0, "pairs": []}
     with store._read_scope():
@@ -172,14 +184,22 @@ def apply_owner_updates(
             if old_id in done or not _live(old) or not _live(new):
                 continue
             current = conn.execute(
-                "SELECT superseded_by, forgotten_at FROM memories WHERE id = ?", (old_id,)
+                "SELECT superseded_by, forgotten_at, legal_hold FROM memories WHERE id = ?", (old_id,)
             ).fetchone()
-            if current is None or current["superseded_by"] or current["forgotten_at"]:
+            if (
+                current is None
+                or current["superseded_by"]
+                or current["forgotten_at"]
+                or current["legal_hold"]
+            ):
                 continue
-            conn.execute(
-                "UPDATE memories SET superseded_by = ? WHERE id = ? AND superseded_by IS NULL",
+            cur = conn.execute(
+                "UPDATE memories SET superseded_by = ? "
+                "WHERE id = ? AND superseded_by IS NULL AND legal_hold = 0",
                 (new_id, old_id),
             )
+            if cur.rowcount != 1:
+                continue
             conn.execute(
                 "UPDATE pending_review SET status = 'obsolete', resolved_at = ?, "
                 "resolved_by = 'system', resolution_note = ? "

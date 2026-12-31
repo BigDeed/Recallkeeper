@@ -24,7 +24,8 @@ from recallkeeper_mcp.store_fts import (
     _lru_get,
     _lru_set,
 )
-from recallkeeper_mcp.sensitivity import PRIVILEGED_VIEWERS, resolve_viewer
+from recallkeeper_mcp.sensitivity import resolve_viewer
+from recallkeeper_mcp.site_profile import current_profile
 from recallkeeper_mcp.store_locks import _StoreMixinHost, _read_locked, normalize_content, parse_tags
 from recallkeeper_mcp.vector_index import VectorSnapshot, floor_passes, stable_top, z_stats
 
@@ -1012,8 +1013,11 @@ class StoreSearchMixin(_StoreMixinHost):
         from recallkeeper_mcp.client_policy import owner_level
 
         # Which token wrote each row (R3-b) is shown only to an owner-level token used by a
-        # privileged viewer (sensitivity.PRIVILEGED_VIEWERS).
-        show_writer = resolve_viewer(viewer).bot in PRIVILEGED_VIEWERS and owner_level(client_id)
+        # privileged viewer (current_profile().privileged_viewers()).
+        show_writer = (
+            resolve_viewer(viewer).bot in current_profile().privileged_viewers()
+            and owner_level(client_id)
+        )
         chain: list[dict[str, Any]] = []
         for _depth, r in found:
             item = self._row_to_dict(r)

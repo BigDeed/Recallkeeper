@@ -35,7 +35,7 @@ from recallkeeper_mcp.dates import FORWARD_CUES, cue_before, find_dates
 from recallkeeper_mcp.embeddings import unpack_vector
 from recallkeeper_mcp.sensitivity import resolve_viewer
 from recallkeeper_mcp.series import routine_checks, wording_similarity
-from recallkeeper_mcp.site_profile import OWNER_ENTITY, PROFILE
+from recallkeeper_mcp.site_profile import current_profile
 
 if TYPE_CHECKING:
     from recallkeeper_mcp.store import MemoryStore
@@ -50,8 +50,12 @@ STATUSES = ("pending", "dismissed", "resolved", "obsolete")
 
 RESTRICTIVE = (
     "read-only", "readonly", "stays off", "never", "must not", "do not", "not allowed",
-    "no autopay", f"until {PROFILE.owner_name.lower()} asks",
+    "no autopay",
 )
+
+
+def _restrictive_cues() -> tuple[str, ...]:
+    return (*RESTRICTIVE, f"until {current_profile().owner_name.lower()} asks")
 PERMISSIVE = (
     "explicitly answered yes", "answered yes", "enabled", "approved", "turned on", "allowed",
 )
@@ -208,6 +212,8 @@ def scan_conflicts(store: MemoryStore, focus: str | None = None) -> ConflictScan
         pairs: Any = ((m, r) for m in mine for r in rows if r["id"] != focus)
     else:
         pairs = combinations(rows, 2)
+    owner_ent = current_profile().owner_entity
+    restrictive = _restrictive_cues()
     for a, b in pairs:
         if a["vec"] is None or b["vec"] is None:
             continue
@@ -215,8 +221,8 @@ def scan_conflicts(store: MemoryStore, focus: str | None = None) -> ConflictScan
         same_subject = bool(a["subject"]) and a["subject"] == b["subject"]
         if not shared and not same_subject:
             continue
-        pa = (a["entities"] & person_ids) - {OWNER_ENTITY}
-        pb = (b["entities"] & person_ids) - {OWNER_ENTITY}
+        pa = (a["entities"] & person_ids) - {owner_ent}
+        pb = (b["entities"] & person_ids) - {owner_ent}
         if pa and pb and not (pa & pb):
             continue
         cos = float(
@@ -279,9 +285,9 @@ def scan_conflicts(store: MemoryStore, focus: str | None = None) -> ConflictScan
             )
         elif (
             cos >= REVERSAL_COSINE
-            and _has(older["content"], RESTRICTIVE)
+            and _has(older["content"], restrictive)
             and _has(newer["content"], PERMISSIVE)
-            and not _has(newer["content"], RESTRICTIVE)
+            and not _has(newer["content"], restrictive)
             and older["effective_kind"] != "event"
         ):
             if is_owner_update(older, newer, blocked):
@@ -305,6 +311,7 @@ def scan_conflicts(store: MemoryStore, focus: str | None = None) -> ConflictScan
 
 
 def find_stale_dated(store: MemoryStore, today: date) -> list[dict[str, Any]]:
+    owner_ent = current_profile().owner_entity
     findings = []
     for r in _active_rows(store):
         for f in find_dates(r["content"]):
@@ -315,7 +322,7 @@ def find_stale_dated(store: MemoryStore, today: date) -> list[dict[str, Any]]:
                     {
                         "flag_type": "stale_dated",
                         "severity": "low" if r["effective_kind"] == "event" else "medium",
-                        "entity_id": (sorted(r["entities"] - {OWNER_ENTITY}) or [None])[0],
+                        "entity_id": (sorted(r["entities"] - {owner_ent}) or [None])[0],
                         "memory_ids": [r["id"]],
                         "summary": (
                             f"Memory {_short(r)} mentions '{cue} {f.iso}', which passed {days} days "
@@ -329,6 +336,7 @@ def find_stale_dated(store: MemoryStore, today: date) -> list[dict[str, Any]]:
 
 
 def find_stale_events(store: MemoryStore, today: date) -> list[dict[str, Any]]:
+    owner_ent = current_profile().owner_entity
     findings = []
     for r in _active_rows(store):
         if r["effective_kind"] != "event" or not r["when_date"]:
@@ -343,7 +351,7 @@ def find_stale_events(store: MemoryStore, today: date) -> list[dict[str, Any]]:
                 {
                     "flag_type": "stale_event",
                     "severity": "low",
-                    "entity_id": (sorted(r["entities"] - {OWNER_ENTITY}) or [None])[0],
+                    "entity_id": (sorted(r["entities"] - {owner_ent}) or [None])[0],
                     "memory_ids": [r["id"]],
                     "summary": (
                         f"Event {_short(r)} is {age} days old and still active. "
@@ -356,6 +364,7 @@ def find_stale_events(store: MemoryStore, today: date) -> list[dict[str, Any]]:
 
 
 def find_stale_series(store: MemoryStore) -> list[dict[str, Any]]:
+    owner_ent = current_profile().owner_entity
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in _active_rows(store):
         if r["subject"] and r["effective_kind"] in ("event", "fact", "note"):
@@ -370,7 +379,7 @@ def find_stale_series(store: MemoryStore) -> list[dict[str, Any]]:
             {
                 "flag_type": "stale_series",
                 "severity": "low",
-                "entity_id": (sorted(newest["entities"] - {OWNER_ENTITY}) or [None])[0],
+                "entity_id": (sorted(newest["entities"] - {owner_ent}) or [None])[0],
                 "memory_ids": [r["id"] for r in older],
                 "summary": (
                     f"{len(older)} older entries from {bot} share the subject '{subject}' with a "
@@ -389,6 +398,7 @@ def find_stale_series(store: MemoryStore) -> list[dict[str, Any]]:
 
 
 def find_unverified_rules(store: MemoryStore) -> list[dict[str, Any]]:
+    owner_ent = current_profile().owner_entity
     findings = []
     for r in _active_rows(store):
         if r["effective_kind"] in ("rule", "decision") and r["provenance"] != "owner_words":
@@ -396,7 +406,7 @@ def find_unverified_rules(store: MemoryStore) -> list[dict[str, Any]]:
                 {
                     "flag_type": "unverified_rule",
                     "severity": "info",
-                    "entity_id": (sorted(r["entities"] - {OWNER_ENTITY}) or [None])[0],
+                    "entity_id": (sorted(r["entities"] - {owner_ent}) or [None])[0],
                     "memory_ids": [r["id"]],
                     "summary": (
                         f"{r['effective_kind'].capitalize()} {_short(r)} by {r['source_bot']} is not "

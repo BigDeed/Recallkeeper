@@ -30,11 +30,12 @@ import time
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+import jwt
 from mcp.server.auth.provider import AccessToken
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from recallkeeper_mcp.auth import FileTokenVerifier
+from recallkeeper_mcp.auth import FileTokenVerifier, read_token_file
 from recallkeeper_mcp.config import Settings
 from recallkeeper_mcp.oauth_config import (
     OAuthConfigError,
@@ -49,6 +50,7 @@ from recallkeeper_mcp.oauth_config import (
 from recallkeeper_mcp.oauth_store import OAuthLimit, OAuthStore
 from recallkeeper_mcp.oidc_auth import (
     OidcVerifier,
+    _validate_endpoint_url,
     build_oidc_login_url,
     exchange_oidc_code,
     generate_pkce_pair,
@@ -265,6 +267,7 @@ class OAuthService:
         self._oidc_txns: dict[str, tuple[str, str, float]] = {}
         self.failures = AttemptLimiter(failure_limit)
         self.transactions = AttemptLimiter(30)
+        self.oidc_logins = AttemptLimiter(20, window=600.0)
 
     @property
     def resource_metadata_url(self) -> str:
@@ -615,9 +618,18 @@ class OAuthService:
         )
         return HTMLResponse(page, status_code=status, headers=self._headers())
 
+    @staticmethod
+    def _oidc_cookie_name(state: str) -> str:
+        tag = hashlib.sha256(state.encode("utf-8")).hexdigest()[:12]
+        return f"{_OIDC_COOKIE}_{tag}"
+
     async def oidc_login(self, request: Request) -> Response:
         if self.oidc_verifier is None or not self.oidc_client_id:
             return self._error(404, "not_found", "OIDC login is not enabled")
+        peer = _trusted_client_ip(request, trust_proxy=self.trust_proxy)
+        if self.oidc_logins.reached(peer):
+            return self._error(429, "temporarily_unavailable", "too many sign-in attempts")
+        self.oidc_logins.add(peer)
         now = time.monotonic()
         self._oidc_txns = {k: v for k, v in self._oidc_txns.items() if v[2] > now}
         if len(self._oidc_txns) >= _MAX_OIDC_TXNS:
@@ -625,7 +637,7 @@ class OAuthService:
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier, challenge = generate_pkce_pair()
-        auth_url = self.oidc_authorize_url or f"{self.oidc_verifier.issuer}/authorize"
+        auth_url = self.oidc_authorize_url or f"{self.oidc_verifier.issuer.rstrip('/')}/authorize"
         try:
             target = build_oidc_login_url(
                 authorization_endpoint=auth_url,
@@ -640,7 +652,7 @@ class OAuthService:
         self._oidc_txns[state] = (nonce, verifier, now + 600.0)
         response = RedirectResponse(target, status_code=302, headers=self._headers())
         response.set_cookie(
-            _OIDC_COOKIE,
+            self._oidc_cookie_name(state),
             state,
             max_age=600,
             httponly=True,
@@ -656,15 +668,20 @@ class OAuthService:
         query = request.query_params
         state = query.get("state") or ""
         code = query.get("code") or ""
-        cookie_state = request.cookies.get(_OIDC_COOKIE, "")
+        cookie_name = self._oidc_cookie_name(state) if state else _OIDC_COOKIE
+        if cookie_name in request.cookies:
+            cookie_state = request.cookies.get(cookie_name, "")
+            used_cookie = cookie_name
+        else:
+            cookie_state = request.cookies.get(_OIDC_COOKIE, "")
+            used_cookie = _OIDC_COOKIE
+        # Never clear pending cookies on state mismatch (prevents cross-site logout DoS).
         if not state or not _same(state, cookie_state):
-            resp = self._error(400, "invalid_request", "OIDC state mismatch")
-            resp.delete_cookie(_OIDC_COOKIE, path="/oauth/oidc")
-            return resp
+            return self._error(400, "invalid_request", "OIDC state mismatch")
         pending = self._oidc_txns.pop(state, None)
         if pending is None or pending[2] <= time.monotonic():
             resp = self._error(400, "invalid_request", "OIDC sign-in session expired or invalid")
-            resp.delete_cookie(_OIDC_COOKIE, path="/oauth/oidc")
+            resp.delete_cookie(used_cookie, path="/oauth/oidc")
             return resp
         try:
             valid_code = validate_oidc_callback(
@@ -672,10 +689,10 @@ class OAuthService:
             )
         except ValueError:
             resp = self._error(400, "invalid_request", "OIDC state mismatch")
-            resp.delete_cookie(_OIDC_COOKIE, path="/oauth/oidc")
+            resp.delete_cookie(used_cookie, path="/oauth/oidc")
             return resp
         nonce, code_verifier, _exp = pending
-        token_url = self.oidc_token_url or f"{self.oidc_verifier.issuer}/token"
+        token_url = self.oidc_token_url or f"{self.oidc_verifier.issuer.rstrip('/')}/token"
         oidc_verifier = self.oidc_verifier
         try:
             access, policy = await anyio.to_thread.run_sync(
@@ -692,12 +709,31 @@ class OAuthService:
             )
         except Exception:
             resp = self._error(403, "access_denied", "OIDC sign-in was rejected")
-            resp.delete_cookie(_OIDC_COOKIE, path="/oauth/oidc")
+            resp.delete_cookie(used_cookie, path="/oauth/oidc")
             return resp
-        self.static._remember_oidc_policy(policy, access.expires_at)
+        issued_at: int | float | None = None
+        if isinstance(access.token, str) and access.token.count(".") == 2:
+            try:
+                unverified = jwt.decode(access.token, options={"verify_signature": False})
+                raw_iat = unverified.get("iat")
+                if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool):
+                    issued_at = raw_iat
+            except jwt.PyJWTError:
+                issued_at = None
+        if not self.static._remember_oidc_policy(policy, access.expires_at, issued_at=issued_at):
+            resp = self._error(
+                503,
+                "temporarily_unavailable",
+                "OIDC session could not be registered",
+            )
+            resp.delete_cookie(used_cookie, path="/oauth/oidc")
+            return resp
         resp_ok = JSONResponse(
             {
                 "ok": True,
+                "token_type": "Bearer",
+                "access_token": access.token,
+                "expires_at": access.expires_at,
                 "client_id": access.client_id,
                 "principal": policy.principal,
                 "role": policy.role,
@@ -705,11 +741,16 @@ class OAuthService:
             },
             headers=self._headers(),
         )
-        resp_ok.delete_cookie(_OIDC_COOKIE, path="/oauth/oidc")
+        resp_ok.delete_cookie(used_cookie, path="/oauth/oidc")
         return resp_ok
 
 
-def build_oauth_service(settings: Settings, static: FileTokenVerifier) -> OAuthService:
+def build_oauth_service(
+    settings: Settings,
+    static: FileTokenVerifier,
+    *,
+    oidc_verifier: OidcVerifier | None = None,
+) -> OAuthService:
     """Validate public URLs and open the on-disk store. Raises OAuthConfigError when misconfigured."""
     if not (settings.oauth_issuer or "").strip():
         raise OAuthConfigError(
@@ -728,6 +769,27 @@ def build_oauth_service(settings: Settings, static: FileTokenVerifier) -> OAuthS
     ):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise OAuthConfigError(f"OAuth {label} must be a positive integer")
+    resolved_oidc = oidc_verifier if oidc_verifier is not None else getattr(static, "_oidc_verifier", None)
+    oidc_client_id = (settings.oidc_client_id or "").strip() or None
+    oidc_client_secret: str | None = None
+    oidc_redirect_uri = (settings.oidc_redirect_uri or "").strip() or None
+    if resolved_oidc is not None and oidc_client_id:
+        if settings.oidc_client_secret_file is not None:
+            try:
+                oidc_client_secret = read_token_file(settings.oidc_client_secret_file)
+            except ValueError as exc:
+                raise OAuthConfigError(f"Invalid RECALLKEEPER_OIDC_CLIENT_SECRET_FILE: {exc}") from None
+        if oidc_redirect_uri is not None:
+            try:
+                oidc_redirect_uri = _validate_endpoint_url(
+                    oidc_redirect_uri, what="RECALLKEEPER_OIDC_REDIRECT_URI"
+                )
+            except ValueError as exc:
+                raise OAuthConfigError(str(exc)) from None
+    else:
+        resolved_oidc = None
+        oidc_client_id = None
+        oidc_redirect_uri = None
     prefixes = mount_prefixes(issuer, base_path)
     store = OAuthStore(
         settings.data_dir,
@@ -746,6 +808,10 @@ def build_oauth_service(settings: Settings, static: FileTokenVerifier) -> OAuthS
         passphrase=settings.oauth_owner_passphrase,
         failure_limit=settings.oauth_failure_limit,
         trust_proxy=settings.trust_proxy,
+        oidc_verifier=resolved_oidc,
+        oidc_client_id=oidc_client_id,
+        oidc_client_secret=oidc_client_secret,
+        oidc_redirect_uri=oidc_redirect_uri,
     )
 
 

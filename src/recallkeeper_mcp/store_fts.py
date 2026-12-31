@@ -279,8 +279,9 @@ class StoreFtsMixin(_StoreMixinHost):
         keywords; the document-frequency rule of _real_keyword_tokens still applies, over the
         caller's rows, so a name on most rows is still common. Unreadable person entities are
         skipped so they cannot create an existence side-channel."""
-        from recallkeeper_mcp.site_profile import OWNER_ENTITY
+        from recallkeeper_mcp.site_profile import current_profile
 
+        owner_ent = current_profile().owner_entity
         bot_words = _bot_name_words()
         text = _CONTRACTION_ENDING.sub("", query.lower())
         words = [t for t in dict.fromkeys(re.findall(r"\w+", text)) if t in bot_words]
@@ -289,11 +290,11 @@ class StoreFtsMixin(_StoreMixinHost):
         names: set[str] = set()
         owner: set[str] = set()
         for r in self._conn.execute("SELECT id, type, name, aliases FROM entities WHERE type = 'person'"):
-            if r["id"] != OWNER_ENTITY and not self._can_view_entity(r["id"], viewer, client_id):
+            if r["id"] != owner_ent and not self._can_view_entity(r["id"], viewer, client_id):
                 continue
             found = {w for n in [r["name"], *json.loads(r["aliases"] or "[]")]
                      for w in re.findall(r"\w+", n.lower())}
-            (owner if r["id"] == OWNER_ENTITY else names).update(found)
+            (owner if r["id"] == owner_ent else names).update(found)
         return [t for t in words if t in names - owner]
 
     def _real_keyword_ids(

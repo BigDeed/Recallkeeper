@@ -39,11 +39,10 @@ def _sanitize_detail(detail: str) -> str:
     flat = " ".join(str(detail or "").split())
     if not flat:
         return ""
-    clipped = flat[:_AUDIT_DETAIL_MAX]
-    found = find_secret(clipped)
+    found = find_secret(flat)
     if found:
         return f"<redacted:{found}>"
-    return clipped
+    return flat[:_AUDIT_DETAIL_MAX]
 
 
 def _compute_entry_hash(
@@ -108,6 +107,17 @@ def _append_jsonl_sink(event: dict[str, Any]) -> None:
         log.warning("Failed to append compliance audit JSONL sink (%s)", type(exc).__name__)
 
 
+def emit_audit_sink(event: dict[str, Any]) -> None:
+    """Append a committed compliance audit event to the optional JSONL SIEM sink."""
+    _append_jsonl_sink(event)
+
+
+def _in_outer_tx(store_or_conn: MemoryStore | sqlite3.Connection) -> bool:
+    if isinstance(store_or_conn, sqlite3.Connection):
+        return bool(store_or_conn.in_transaction)
+    return int(getattr(store_or_conn, "_tx_depth", 0)) > 0
+
+
 @contextmanager
 def _with_conn(
     store_or_conn: MemoryStore | sqlite3.Connection,
@@ -122,6 +132,8 @@ def _with_conn(
             return
         was_in_tx = store_or_conn.in_transaction
         try:
+            if not was_in_tx:
+                store_or_conn.execute("BEGIN IMMEDIATE")
             yield store_or_conn
             if not was_in_tx and store_or_conn.in_transaction:
                 store_or_conn.commit()
@@ -151,12 +163,18 @@ def record_audit_event(
     sensitivity: str | None = None,
     target_ids: Sequence[str] = (),
     detail: str = "",
+    emit_sink: bool = True,
 ) -> dict[str, Any]:
-    """Append one hash-chained compliance audit entry to `access_audit_log`."""
+    """Append one hash-chained compliance audit entry to `access_audit_log`.
+
+    When called inside an outer transaction, JSONL sink emission is skipped so rolled-back
+    work is never emitted; callers should invoke `emit_audit_sink(event)` after commit.
+    """
     ids_list = [str(mid) for mid in target_ids]
     clean_detail = _sanitize_detail(detail)
-    ts = _utc_now()
+    outer_tx = _in_outer_tx(store_or_conn)
     with _with_conn(store_or_conn, write=True, touches_memories=False) as conn:
+        ts = _utc_now()
         prev_row = conn.execute(
             "SELECT entry_hash FROM access_audit_log ORDER BY seq DESC LIMIT 1"
         ).fetchone()
@@ -213,7 +231,8 @@ def record_audit_event(
         "prev_hash": prev_hash,
         "entry_hash": entry_hash,
     }
-    _append_jsonl_sink(event)
+    if emit_sink and not outer_tx:
+        _append_jsonl_sink(event)
     return event
 
 
@@ -354,9 +373,18 @@ def set_legal_hold(
     actor_bot: str = "system",
 ) -> dict[str, Any]:
     """Place or clear a legal hold on one memory and record a compliance audit event."""
+    from recallkeeper_mcp.client_policy import get_policy, owner_level
+
     clean_reason = reason.strip()
     if clean_reason:
         check_no_secrets(clean_reason)
+    if client_id != "fleet":
+        policy = get_policy(client_id)
+        if not policy.write or not (policy.role == "admin" or owner_level(client_id)):
+            raise PermissionError(
+                "Placing or clearing legal holds requires fleet, owner-level, or admin write authority."
+            )
+    audit_event: dict[str, Any] | None = None
     with store._write_transaction():
         conn = store._conn
         row = conn.execute(
@@ -374,7 +402,7 @@ def set_legal_hold(
             "UPDATE memories SET legal_hold = ?, legal_hold_reason = ? WHERE id = ?",
             (1 if hold else 0, clean_reason if hold else (clean_reason or None), memory_id),
         )
-        record_audit_event(
+        audit_event = record_audit_event(
             store,
             action="legal_hold_set" if hold else "legal_hold_cleared",
             tool="legal_hold",
@@ -385,7 +413,10 @@ def set_legal_hold(
             sensitivity=row["sensitivity"],
             target_ids=[memory_id],
             detail=clean_reason,
+            emit_sink=False,
         )
+    if audit_event is not None:
+        emit_audit_sink(audit_event)
     return {"id": memory_id, "legal_hold": bool(hold), "reason": clean_reason}
 
 
@@ -414,10 +445,12 @@ def _retention_candidates(
             for r in conn.execute(
                 "SELECT id FROM memories "
                 "WHERE forgotten_at IS NULL AND superseded_by IS NULL AND legal_hold = 0 "
+                "AND hidden_by IS NULL "
                 f"AND NOT {_SUMMARY_ROW_SQL} "
                 "AND (note = 1 OR kind = 'note') "
                 "AND NOT (provenance = 'owner_words' "
-                "AND COALESCE(requested_kind, '') IN ('rule', 'decision', 'preference')) "
+                "AND (kind IN ('rule', 'decision', 'preference') "
+                "OR COALESCE(requested_kind, '') IN ('rule', 'decision', 'preference'))) "
                 "AND substr(created_at, 1, 10) <= ? "
                 "ORDER BY id",
                 (cutoff,),
@@ -467,6 +500,7 @@ def apply_retention_policy(
             "total": len(note_ids) + len(event_ids),
         }
     stamp = _utc_now()
+    audit_event: dict[str, Any] | None = None
     with store._write_transaction():
         conn = store._conn
         note_ids, event_ids = _retention_candidates(
@@ -488,7 +522,7 @@ def apply_retention_policy(
                 )
         retired = sorted(set(note_ids) | set(event_ids))
         if retired:
-            record_audit_event(
+            audit_event = record_audit_event(
                 store,
                 action="retention_applied",
                 tool="upkeep",
@@ -496,7 +530,10 @@ def apply_retention_policy(
                 actor_bot="system",
                 target_ids=retired,
                 detail=f"notes={len(note_ids)} events={len(event_ids)}",
+                emit_sink=False,
             )
+    if audit_event is not None:
+        emit_audit_sink(audit_event)
     return {
         "dry_run": False,
         "notes_retired": len(note_ids),
@@ -521,9 +558,157 @@ def _subject_matches(
     if not clauses:
         return []
     return conn.execute(
-        f"SELECT m.id, m.legal_hold FROM memories m WHERE {' OR '.join(clauses)} ORDER BY m.id",
+        f"SELECT m.id, m.legal_hold, m.superseded_by, m.hidden_by "
+        f"FROM memories m WHERE {' OR '.join(clauses)} ORDER BY m.id",
         params,
     ).fetchall()
+
+
+def _parse_json_safe(raw: Any, fallback: Any) -> Any:
+    if raw is None:
+        return fallback
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _affected_summary_rows(
+    conn: sqlite3.Connection, matched_rows: list[sqlite3.Row]
+) -> list[sqlite3.Row]:
+    """Find summary rows that folded any matched memory (directly, via receipts, or chains)."""
+    matched_ids = {str(r["id"]) for r in matched_rows}
+    if not matched_ids:
+        return []
+    candidate_ids: set[str] = {
+        str(r["hidden_by"]) for r in matched_rows if r["hidden_by"] is not None
+    }
+    for ac in conn.execute(
+        "SELECT memory_ids, ref FROM auto_changes WHERE kind IN ('summary_built', 'summary_unfolded')"
+    ).fetchall():
+        ref_obj = _parse_json_safe(ac["ref"], {})
+        if not isinstance(ref_obj, dict):
+            continue
+        folded = ref_obj.get("folded")
+        unfolded = ref_obj.get("unfolded")
+        named: set[str] = set()
+        if isinstance(folded, list):
+            named.update(str(x) for x in folded)
+        if isinstance(unfolded, list):
+            named.update(str(x) for x in unfolded)
+        if matched_ids.intersection(named):
+            sid = ref_obj.get("summary_id")
+            if isinstance(sid, str) and sid:
+                candidate_ids.add(sid)
+    candidate_ids -= matched_ids
+    if not candidate_ids:
+        return []
+    found: dict[str, sqlite3.Row] = {}
+    frontier = sorted(candidate_ids)
+    while frontier:
+        next_frontier: list[str] = []
+        for start in range(0, len(frontier), 500):
+            chunk = frontier[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"SELECT id, legal_hold, superseded_by, hidden_by FROM memories "
+                f"WHERE id IN ({marks}) AND {_SUMMARY_ROW_SQL}",
+                chunk,
+            ).fetchall():
+                rid = str(row["id"])
+                if rid in found or rid in matched_ids:
+                    continue
+                found[rid] = row
+                succ = row["superseded_by"]
+                if isinstance(succ, str) and succ and succ not in found and succ not in matched_ids:
+                    next_frontier.append(succ)
+        frontier = sorted(set(next_frontier))
+    return [found[k] for k in sorted(found)]
+
+
+def _relink_supersede_chains(
+    conn: sqlite3.Connection, all_delete_rows: list[sqlite3.Row]
+) -> None:
+    """Re-point surviving predecessors across deleted middle nodes (matching hard_purge_detailed)."""
+    sup_map: dict[str, str | None] = {
+        str(r["id"]): (str(r["superseded_by"]) if r["superseded_by"] is not None else None)
+        for r in all_delete_rows
+    }
+    delete_ids = set(sup_map)
+    for mid in sorted(delete_ids):
+        succ = sup_map[mid]
+        seen = {mid}
+        while succ is not None and succ in delete_ids:
+            if succ in seen:
+                succ = None
+                break
+            seen.add(succ)
+            succ = sup_map.get(succ)
+        conn.execute(
+            "UPDATE memories SET superseded_by = ? WHERE superseded_by = ? AND id != ?",
+            (succ, mid, mid),
+        )
+        conn.execute(
+            "UPDATE memories SET superseded_by = NULL WHERE id = ? AND superseded_by = id",
+            (mid,),
+        )
+
+
+def _scrub_subject_aux_tables(
+    conn: sqlite3.Connection,
+    *,
+    delete_ids: set[str],
+    entity_id: str | None,
+    entity_deleted: bool,
+) -> None:
+    """Remove residual references to purged memories/entities from auxiliary tables."""
+    if delete_ids:
+        sorted_ids = sorted(delete_ids)
+        for start in range(0, len(sorted_ids), 500):
+            chunk = sorted_ids[start : start + 500]
+            marks = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM feedback WHERE memory_id IN ({marks})", chunk)
+            conn.execute(f"DELETE FROM rejected_values WHERE memory_id IN ({marks})", chunk)
+            conn.execute(f"DELETE FROM summary_state WHERE summary_id IN ({marks})", chunk)
+    if entity_deleted and entity_id is not None:
+        conn.execute(
+            "DELETE FROM summary_state WHERE scope = ? OR scope LIKE ?",
+            (f"series:{entity_id}", f"series:{entity_id}:%"),
+        )
+        for rv in conn.execute("SELECT id, subject_key FROM rejected_values").fetchall():
+            subj = _parse_json_safe(rv["subject_key"], None)
+            if isinstance(subj, dict):
+                ents = subj.get("entities")
+                if isinstance(ents, list) and entity_id in {str(x) for x in ents}:
+                    conn.execute("DELETE FROM rejected_values WHERE id = ?", (rv["id"],))
+        conn.execute("DELETE FROM pending_review WHERE entity_id = ?", (entity_id,))
+    for ac in conn.execute("SELECT id, memory_ids, ref FROM auto_changes").fetchall():
+        ac_mids = _parse_json_safe(ac["memory_ids"], [])
+        hit = isinstance(ac_mids, list) and bool(delete_ids.intersection(str(x) for x in ac_mids))
+        if not hit:
+            raw_ref = ac["ref"]
+            if entity_deleted and entity_id is not None and raw_ref == entity_id:
+                hit = True
+            else:
+                ref_obj = _parse_json_safe(raw_ref, None)
+                if isinstance(ref_obj, dict):
+                    ref_ids: set[str] = set()
+                    for k in ("summary_id", "memory_id", "kept", "replaced"):
+                        val = ref_obj.get(k)
+                        if isinstance(val, str):
+                            ref_ids.add(val)
+                    for k in ("folded", "unfolded", "retired", "memory_ids"):
+                        val = ref_obj.get(k)
+                        if isinstance(val, list):
+                            ref_ids.update(str(x) for x in val)
+                    if delete_ids.intersection(ref_ids):
+                        hit = True
+                    elif entity_deleted and entity_id is not None and ref_obj.get("entity_id") == entity_id:
+                        hit = True
+        if hit:
+            conn.execute("DELETE FROM auto_changes WHERE id = ?", (ac["id"],))
 
 
 def _subject_hash(*, entity_id: str | None, principal: str | None) -> str:
@@ -546,8 +731,9 @@ def purge_subject(
 ) -> dict[str, Any]:
     """Hard-delete memories linked to an entity and/or written by a principal.
 
-    Refuses the entire operation if any matching memory is under legal hold. Records an
-    anonymized `subject_purged` audit event (SHA-256 hash only, never raw identifiers).
+    Refuses the entire operation if any matching memory or affected summary is under legal hold.
+    Unfolds/deletes affected summaries, relinks supersede chains, cleans residual auxiliary
+    tables, and records an anonymized `subject_purged` audit event (SHA-256 hash only).
     """
     from recallkeeper_mcp.audit import flag_memory_ids
 
@@ -568,11 +754,13 @@ def purge_subject(
             ent_row = resolve_entity(conn, ent_ref) if ent_ref is not None else None
             entity_id = str(ent_row["id"]) if ent_row is not None else (ent_ref.lower() if ent_ref else None)
             rows = _subject_matches(conn, entity_id=entity_id, principal=prin_ref)
-            _check_holds(rows)
+            summary_rows = _affected_summary_rows(conn, rows)
+            _check_holds([*rows, *summary_rows])
             digest = _subject_hash(entity_id=entity_id, principal=prin_ref)
         return {
             "dry_run": True,
             "matched": len(rows),
+            "summaries_affected": len(summary_rows),
             "purged": 0,
             "entity_deleted": ent_row is not None,
             "subject_hash": digest,
@@ -580,6 +768,8 @@ def purge_subject(
 
     entity_deleted = False
     purged_ids: list[str] = []
+    summary_ids: list[str] = []
+    audit_event: dict[str, Any] | None = None
     with store._hold_write_lock():
         prior_secure = store._conn.execute("PRAGMA secure_delete").fetchone()[0]
         store._conn.execute("PRAGMA secure_delete = ON")
@@ -589,17 +779,18 @@ def purge_subject(
                 ent_row = resolve_entity(conn, ent_ref) if ent_ref is not None else None
                 entity_id = str(ent_row["id"]) if ent_row is not None else (ent_ref.lower() if ent_ref else None)
                 rows = _subject_matches(conn, entity_id=entity_id, principal=prin_ref)
-                _check_holds(rows)
-                purged_ids = [str(r["id"]) for r in rows]
+                summary_rows = _affected_summary_rows(conn, rows)
+                all_delete_rows = [*rows, *summary_rows]
+                _check_holds(all_delete_rows)
+                matched_ids = [str(r["id"]) for r in rows]
+                summary_ids = [str(r["id"]) for r in summary_rows]
+                purged_ids = sorted(set(matched_ids) | set(summary_ids))
                 id_set = set(purged_ids)
                 if purged_ids:
+                    _relink_supersede_chains(conn, all_delete_rows)
                     for start in range(0, len(purged_ids), 500):
                         chunk = purged_ids[start : start + 500]
                         marks = ",".join("?" * len(chunk))
-                        conn.execute(
-                            f"UPDATE memories SET superseded_by = NULL WHERE superseded_by IN ({marks})",
-                            chunk,
-                        )
                         conn.execute(
                             f"UPDATE memories SET hidden_by = NULL WHERE hidden_by IN ({marks})",
                             chunk,
@@ -616,7 +807,10 @@ def purge_subject(
                             f"DELETE FROM memory_entities WHERE memory_id IN ({marks})", chunk
                         )
                     for flag in conn.execute("SELECT id, memory_ids, detail FROM pending_review").fetchall():
-                        named = flag_memory_ids(json.loads(flag["memory_ids"]), json.loads(flag["detail"]))
+                        named = flag_memory_ids(
+                            _parse_json_safe(flag["memory_ids"], []),
+                            _parse_json_safe(flag["detail"], {}),
+                        )
                         if id_set.intersection(named):
                             conn.execute("DELETE FROM pending_review WHERE id = ?", (flag["id"],))
                     for mid in purged_ids:
@@ -629,15 +823,25 @@ def purge_subject(
                     conn.execute("DELETE FROM memory_entities WHERE entity_id = ?", (entity_id,))
                     conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
                     entity_deleted = True
+                _scrub_subject_aux_tables(
+                    conn,
+                    delete_ids=id_set,
+                    entity_id=entity_id,
+                    entity_deleted=entity_deleted,
+                )
                 digest = _subject_hash(entity_id=entity_id, principal=prin_ref)
-                record_audit_event(
+                audit_event = record_audit_event(
                     store,
                     action="subject_purged",
                     tool="purge_subject",
                     client_id=client_id,
                     actor_bot="system",
                     target_ids=[],
-                    detail=f"subject_hash={digest} purged={len(purged_ids)} entity_deleted={int(entity_deleted)}",
+                    detail=(
+                        f"subject_hash={digest} purged={len(purged_ids)} "
+                        f"summaries={len(summary_ids)} entity_deleted={int(entity_deleted)}"
+                    ),
+                    emit_sink=False,
                 )
             if purged_ids:
                 try:
@@ -647,6 +851,8 @@ def purge_subject(
                     log.exception("FTS optimize after subject purge failed")
         finally:
             store._conn.execute(f"PRAGMA secure_delete = {int(prior_secure)}")
+    if audit_event is not None:
+        emit_audit_sink(audit_event)
     if purged_ids or entity_deleted:
         try:
             with store._hold_write_lock():
@@ -656,7 +862,8 @@ def purge_subject(
         store.checkpoint("TRUNCATE")
     return {
         "dry_run": False,
-        "matched": len(purged_ids),
+        "matched": len(matched_ids),
+        "summaries_purged": len(summary_ids),
         "purged": len(purged_ids),
         "entity_deleted": entity_deleted,
         "subject_hash": digest,

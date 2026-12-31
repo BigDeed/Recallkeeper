@@ -59,9 +59,9 @@ _WORD = re.compile(r"[A-Z][a-z]+(?:['’][a-z]+)?")
 
 
 def _stop_words() -> frozenset[str]:
-    from recallkeeper_mcp.store import RECALL_COMMON_WORDS
+    from recallkeeper_mcp.store_fts import _current_common_words
 
-    return _STOP | RECALL_COMMON_WORDS
+    return _STOP | _current_common_words()
 
 
 def candidates_in(text: str, stop: frozenset[str]) -> set[str]:

@@ -29,12 +29,13 @@ from typing import Any
 from recallkeeper_mcp.bots import REGISTRY, valid_ids
 from recallkeeper_mcp.client_policy import FLEET_CLIENT_ID, VALID_ROLES, load_policy_json
 from recallkeeper_mcp.oauth_store import revoke_bot_if_present
+from recallkeeper_mcp.sensitivity import RESTRICTED
 
 log = logging.getLogger(__name__)
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 RESERVED = {FLEET_CLIENT_ID, "token"}
-SENSITIVITIES = ("medical", "id")
+SENSITIVITIES = tuple(RESTRICTED)
 
 
 class TokenError(ValueError):
@@ -86,7 +87,9 @@ def issue_token(
         raise TokenError("--quotes-replace-rules needs --owner-quotes.")
     for cls in sensitivity_read or []:
         if cls not in SENSITIVITIES:
-            raise TokenError(f"Invalid sensitivity {cls!r}: use medical or id.")
+            raise TokenError(
+                f"Invalid sensitivity {cls!r}: use one of {', '.join(SENSITIVITIES)}."
+            )
 
     allowed = list(bots or [])
     for bot in allowed:

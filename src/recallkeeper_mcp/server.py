@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import threading
 import time
 import anyio
 import anyio.to_thread
@@ -30,6 +31,7 @@ from recallkeeper_mcp.oauth_flow import (
     install_resource_metadata,
     register_oauth_routes,
 )
+from recallkeeper_mcp.oidc_auth import build_oidc_verifier
 from recallkeeper_mcp.bots import registry_listing
 from recallkeeper_mcp.client_policy import (
     FLEET_CLIENT_ID,
@@ -71,6 +73,7 @@ _store: MemoryStore | None = None
 _settings: Settings | None = None
 _verifier: FileTokenVerifier | None = None
 _profile_reload_pending = False
+_profile_reload_lock = threading.Lock()
 
 
 def request_profile_reload() -> None:
@@ -84,17 +87,26 @@ def consume_pending_profile_reload() -> bool:
     global _profile_reload_pending
     if not _profile_reload_pending:
         return False
-    _profile_reload_pending = False
-    try:
-        from recallkeeper_mcp import site_profile
+    with _profile_reload_lock:
+        if not _profile_reload_pending:
+            return False
+        _profile_reload_pending = False
+        try:
+            from recallkeeper_mcp import site_profile
 
-        reload_fn = getattr(site_profile, "reload_profile", None)
-        if callable(reload_fn):
-            reload_fn(force=True)
-        return True
-    except Exception:
-        logger.exception("Could not reload site profile after SIGHUP")
+            reload_fn = getattr(site_profile, "reload_profile", None)
+            if callable(reload_fn):
+                reload_fn(force=True)
+            return True
+        except Exception:
+            logger.exception("Could not reload site profile after SIGHUP")
+            return False
+
+
+async def _consume_pending_profile_reload_async() -> bool:
+    if not _profile_reload_pending:
         return False
+    return await anyio.to_thread.run_sync(consume_pending_profile_reload)
 
 
 def get_store() -> MemoryStore:
@@ -217,7 +229,14 @@ def create_mcp_server(
     if stdio:
         return _register_tools(_stdio_mcp(settings, store), settings, store, None)
 
-    verifier = verifier or FileTokenVerifier(settings.token_file, settings.tokens_dir)
+    if verifier is None:
+        try:
+            oidc_verifier = build_oidc_verifier(settings)
+        except ValueError as exc:
+            raise OAuthConfigError(str(exc)) from None
+        verifier = FileTokenVerifier(
+            settings.token_file, settings.tokens_dir, oidc_verifier=oidc_verifier
+        )
     install_policies(verifier.policies)
     token_verifier: FileTokenVerifier | DualTokenVerifier = verifier
     if settings.oauth_enabled:
@@ -321,16 +340,54 @@ def _register_tools(
     metrics = MetricsRegistry()
     setattr(mcp, "_recallkeeper_metrics", metrics)
 
-    def _audit_target_ids(tool_name: str, out: Any) -> list[str]:
-        if not isinstance(out, dict):
-            return []
-        if isinstance(out.get("id"), str) and out["id"]:
-            return [out["id"]]
-        if tool_name == "recall" and isinstance(out.get("results"), list):
-            return [
-                str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
-            ][:50]
-        return []
+    def _audit_target_ids(
+        tool_name: str,
+        out: Any,
+        kwargs: dict[str, Any] | None = None,
+    ) -> list[str]:
+        ids: list[str] = []
+        if isinstance(out, dict):
+            if isinstance(out.get("id"), str) and out["id"]:
+                ids = [out["id"]]
+            elif tool_name == "recall" and isinstance(out.get("results"), list):
+                ids = [
+                    str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "ask":
+                ids = _ask_ids(out)[:50]
+            elif tool_name == "history" and isinstance(out.get("chain"), list):
+                ids = [
+                    str(r["id"]) for r in out["chain"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "decisions" and isinstance(out.get("decisions"), list):
+                ids = [
+                    str(r["id"]) for r in out["decisions"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "about":
+                ent = out.get("entity")
+                if isinstance(ent, dict) and ent.get("id"):
+                    ids.append(str(ent["id"]))
+                if isinstance(out.get("memories"), list):
+                    ids.extend(
+                        str(r["id"]) for r in out["memories"] if isinstance(r, dict) and r.get("id")
+                    )
+                ids = ids[:50]
+            elif tool_name == "timeline" and isinstance(out.get("events"), list):
+                ids = [
+                    str(r["id"]) for r in out["events"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+            elif tool_name == "ingest" and isinstance(out.get("results"), list):
+                ids = [
+                    str(r["id"]) for r in out["results"] if isinstance(r, dict) and r.get("id")
+                ][:50]
+        if not ids and kwargs:
+            for key in ("id", "old_id", "card_id", "receipt_id", "entity", "memory_id"):
+                val = kwargs.get(key)
+                if isinstance(val, str) and val.strip():
+                    ids.append(val.strip())
+                elif isinstance(val, int) and not isinstance(val, bool):
+                    ids.append(str(val))
+        return ids[:50]
 
     def _audit_actor(kwargs: dict[str, Any]) -> str | None:
         for key in ("source_bot", "as_bot", "answered_by", "resolved_by"):
@@ -340,9 +397,12 @@ def _register_tools(
         return None
 
     def _is_policy_denial(exc: BaseException) -> bool:
-        return isinstance(exc, PermissionError) or (
-            isinstance(exc, ValueError) and str(exc).startswith("Token client ")
-        )
+        if isinstance(exc, PermissionError):
+            return True
+        if isinstance(exc, ValueError):
+            msg = str(exc)
+            return msg.startswith("Token client ") or "legal hold" in msg.lower()
+        return False
 
     def _write_audit_sync(
         *,
@@ -374,8 +434,16 @@ def _register_tools(
                 detail=detail,
             )
         except Exception:
+            metrics.record_audit_failure()
             if best_effort:
-                logger.debug("Could not record audit event for %s", tool_name, exc_info=True)
+                if action == "mutate":
+                    logger.error(
+                        "Post-commit audit event failed for %s", tool_name, exc_info=True
+                    )
+                else:
+                    logger.warning(
+                        "Could not record audit event for %s", tool_name, exc_info=True
+                    )
                 return
             raise
 
@@ -428,7 +496,7 @@ def _register_tools(
 
                 @functools.wraps(fn)
                 async def wrapped_async(*args: Any, **kwargs: Any) -> Any:
-                    consume_pending_profile_reload()
+                    await _consume_pending_profile_reload_async()
                     start = time.monotonic()
                     status = "ok"
                     policy_snap = try_current_policy()
@@ -442,20 +510,22 @@ def _register_tools(
                             tool_name=tool_name,
                             policy=policy_snap,
                             actor_bot=actor,
+                            target_ids=_audit_target_ids(tool_name, None, kwargs),
                             detail="SecretFound",
-                            best_effort=not is_mutator,
+                            best_effort=True,
                         )
                         raise
                     except BaseException as exc:
                         status = "error"
-                        if _is_policy_denial(exc):
+                        if _is_policy_denial(exc) or isinstance(exc, ScopeError):
                             await _record_audit(
-                                action="policy_denied",
+                                action="policy_denied" if _is_policy_denial(exc) else "scope_denied",
                                 tool_name=tool_name,
                                 policy=policy_snap,
                                 actor_bot=actor,
+                                target_ids=_audit_target_ids(tool_name, None, kwargs),
                                 detail=str(exc)[:200],
-                                best_effort=not is_mutator,
+                                best_effort=True,
                             )
                         raise
                     else:
@@ -472,9 +542,9 @@ def _register_tools(
                                 scope_name=out_scope if isinstance(out_scope, str) else None,
                                 scope_key=scope_key,
                                 sensitivity=out_sens if isinstance(out_sens, str) else None,
-                                target_ids=_audit_target_ids(tool_name, out),
+                                target_ids=_audit_target_ids(tool_name, out, kwargs),
                                 detail="dry_run" if kwargs.get("dry_run") else "",
-                                best_effort=not is_mutator,
+                                best_effort=True,
                             )
                         return out
                     finally:
@@ -567,7 +637,7 @@ def _register_tools(
 
     async def health(request: Request) -> JSONResponse:
         assert verifier is not None  # registered for HTTP only, see below
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         # Without a valid Bearer token: liveness only (no counts by bot, sensitivity or queue).
         # ok is false when auth is degraded (for example the primary token is unreadable).
         body: dict[str, Any] = {
@@ -585,6 +655,7 @@ def _register_tools(
             return JSONResponse(body)
         access = await verifier.verify_token(bearer)
         if access is None:
+            metrics.record_auth_failure()
             return JSONResponse(body)
         try:
             policy = get_policy(access.client_id)
@@ -603,7 +674,7 @@ def _register_tools(
         return JSONResponse(data)
 
     async def livez(_request: Request) -> JSONResponse:
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         return JSONResponse({"ok": True, "version": __version__})
 
     def _probe_db() -> bool:
@@ -613,7 +684,7 @@ def _register_tools(
 
     async def readyz(_request: Request) -> JSONResponse:
         assert verifier is not None
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         ready = False
         if bool(verifier.healthy) and not dbguard.database_missing(store.db_path):
             try:
@@ -636,7 +707,7 @@ def _register_tools(
 
     async def metrics_endpoint(request: Request) -> Response:
         assert verifier is not None
-        consume_pending_profile_reload()
+        await _consume_pending_profile_reload_async()
         if not settings.metrics_public:
             header = request.headers.get("authorization", "")
             scheme, _, bearer = header.partition(" ")
@@ -1349,7 +1420,11 @@ def build_app(settings: Settings | None = None) -> tuple[FastMCP, Settings]:
     _ = cfg.tools  # an unknown toolset name stops here, before the database is opened
     _ = cfg.session_ttl_hours  # so does a bad RECALLKEEPER_SESSION_TTL_HOURS
     store = _open_store(cfg)
-    verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir)
+    try:
+        oidc_verifier = build_oidc_verifier(cfg)
+    except ValueError as exc:
+        raise OAuthConfigError(str(exc)) from None
+    verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir, oidc_verifier=oidc_verifier)
     install_policies(verifier.policies)
     _verifier = verifier
     mcp = create_mcp_server(cfg, store, verifier=verifier)
@@ -1409,10 +1484,13 @@ def build_http_app(mcp: FastMCP, settings: Settings, store: MemoryStore) -> Any:
     """Build the ASGI app: rate limiting plus a process-level shutdown that checkpoints the WAL
     and closes the store. uvicorn runs the app lifespan shutdown on SIGTERM."""
     app = mcp.streamable_http_app()
+    metrics = getattr(mcp, "_recallkeeper_metrics", None)
     app.add_middleware(
         RateLimitMiddleware,
         max_per_minute=settings.rate_limit_per_minute,
         trust_proxy=settings.trust_proxy,
+        on_rate_limited=metrics.record_rate_limited if metrics is not None else None,
+        on_auth_failure=metrics.record_auth_failure if metrics is not None else None,
     )
 
     original = app.router.lifespan_context

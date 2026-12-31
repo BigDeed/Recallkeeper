@@ -68,7 +68,7 @@ from recallkeeper_mcp.about import snippet
 from recallkeeper_mcp.audit import GENERIC_ENTITY_SHARE, GENERIC_MIN_ROWS
 from recallkeeper_mcp.cards import _DIFFERS_WORDS, _display_bot, _join, _pending_flags
 from recallkeeper_mcp.config import owner_name, owner_name_start
-from recallkeeper_mcp.site_profile import OWNER_ENTITY
+from recallkeeper_mcp.site_profile import current_profile
 from recallkeeper_mcp.cues import DateRange, entity_cues
 from recallkeeper_mcp.dates import local_day, local_time, short_day, when_words
 from recallkeeper_mcp.entities import EntityMatcher, resolve_entity
@@ -286,7 +286,7 @@ def common_entities(store: MemoryStore, viewer: str | None, client_id: str) -> f
     total = store._conn.execute(
         f"SELECT COUNT(*) FROM memories m WHERE {active}{visible_sql}", visible_params
     ).fetchone()[0]
-    common = {OWNER_ENTITY}
+    common = {current_profile().owner_entity}
     if total >= GENERIC_MIN_ROWS:
         for entity_id, n in store._conn.execute(
             f"SELECT me.entity_id, COUNT(*) FROM memory_entities me JOIN memories m "
@@ -312,7 +312,7 @@ _item_words = functools.lru_cache(maxsize=4096)(item_words)
 def same_series(
     a: dict[str, Any],
     b: dict[str, Any],
-    common: frozenset[str] = frozenset({OWNER_ENTITY}),
+    common: frozenset[str] | None = None,
     persons: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether two recall items are one item that changed over time.
@@ -347,16 +347,18 @@ def same_series(
     # Every rule must hold, so the cheap ones run first.
     if a["kind"] not in PLAIN_KINDS or b["kind"] not in PLAIN_KINDS:
         return False
+    owner_ent = current_profile().owner_entity
+    eff_common = frozenset({owner_ent}) if common is None else common
     ents_a, ents_b = set(a.get("entities") or []), set(b.get("entities") or [])
     shared_ents = ents_a & ents_b
-    if not shared_ents - common:
-        if not shared_ents - {OWNER_ENTITY}:
+    if not shared_ents - eff_common:
+        if not shared_ents - {owner_ent}:
             return False
         older, newer = sorted((a, b), key=lambda r: (r["created_at"], r["id"]))
         if not same_labelled_value_changed(older["content"], newer["content"]):
             return False
-    people_a = (ents_a & persons) - {OWNER_ENTITY}
-    people_b = (ents_b & persons) - {OWNER_ENTITY}
+    people_a = (ents_a & persons) - {owner_ent}
+    people_b = (ents_b & persons) - {owner_ent}
     if people_a and people_b and not (people_a & people_b):
         return False
     subj_a = (a.get("subject") or "").strip().lower()
@@ -436,8 +438,9 @@ def changed_value_series(
     subj = (a.get("subject") or "").strip().lower()
     if not subj or subj != (b.get("subject") or "").strip().lower():
         return False
-    people_a = (set(a.get("entities") or []) & persons) - {OWNER_ENTITY}
-    people_b = (set(b.get("entities") or []) & persons) - {OWNER_ENTITY}
+    owner_ent = current_profile().owner_entity
+    people_a = (set(a.get("entities") or []) & persons) - {owner_ent}
+    people_b = (set(b.get("entities") or []) & persons) - {owner_ent}
     if people_a and people_b and not (people_a & people_b):
         return False
     older, newer = sorted((a, b), key=lambda r: (r["created_at"], r["id"]))
@@ -502,8 +505,9 @@ def reworded_series(a: dict[str, Any], b: dict[str, Any], topic: Topic,
     the better match (see decide_confidence)."""
     if a["kind"] not in PLAIN_KINDS or b["kind"] not in PLAIN_KINDS:
         return False
-    people_a = (set(a.get("entities") or []) & persons) - {OWNER_ENTITY}
-    people_b = (set(b.get("entities") or []) & persons) - {OWNER_ENTITY}
+    owner_ent = current_profile().owner_entity
+    people_a = (set(a.get("entities") or []) & persons) - {owner_ent}
+    people_b = (set(b.get("entities") or []) & persons) - {owner_ent}
     if people_a and people_b and not (people_a & people_b):
         return False
     older, newer = sorted((a, b), key=lambda r: (r["created_at"], r["id"]))
@@ -519,7 +523,7 @@ def reworded_series(a: dict[str, Any], b: dict[str, Any], topic: Topic,
 
 def group_series(
     items: list[dict[str, Any]],
-    common: frozenset[str] = frozenset({OWNER_ENTITY}),
+    common: frozenset[str] | None = None,
     persons: frozenset[str] = frozenset(),
     entity_words: dict[str, frozenset[str]] | None = None,
     topic: Topic | None = None,
@@ -527,10 +531,11 @@ def group_series(
     """Group ranked items into series, best ranked series first. A new item joins a series only
     when it is the same item as every member already in it (`same_series`,
     `changed_value_series`, or with `topic` `reworded_series`)."""
+    eff_common = frozenset({current_profile().owner_entity}) if common is None else common
     groups: list[list[dict[str, Any]]] = []
     for item in items:
         for group in groups:
-            if all(same_series(item, member, common, persons)
+            if all(same_series(item, member, eff_common, persons)
                    or changed_value_series(item, member, persons, entity_words)
                    or (topic is not None and reworded_series(item, member, topic, persons))
                    for member in group):
@@ -552,11 +557,12 @@ def _content_words(text: str, keep: frozenset[str] = frozenset()) -> list[str]:
     """Words of a text in order, lower case and stemmed, without stop words, recall's common
     words or words under 3 letters. A word in `keep` stays even when it is a common word
     (R3-c: a person named like a bot, see store._entity_named_bot_words)."""
-    from recallkeeper_mcp.store import RECALL_COMMON_WORDS
+    from recallkeeper_mcp.store_fts import _current_common_words
 
+    common = _current_common_words()
     out = []
     for w in _WORD.findall(text.lower()):
-        if len(w) < 3 or ((w in _STOP or w in RECALL_COMMON_WORDS) and w not in keep):
+        if len(w) < 3 or ((w in _STOP or w in common) and w not in keep):
             continue
         out.append(_stem(w))
     return out
@@ -802,7 +808,7 @@ def _newer_about_same(
     family member on most notes still counts here: this only lowers the confidence, it never
     merges anything. A row for which `skip` is true is left out (R3-d2: a newer note about
     another topic or one that agrees, see `Topic`)."""
-    ents = set(current.get("entities") or []) - {OWNER_ENTITY}
+    ents = set(current.get("entities") or []) - {current_profile().owner_entity}
     subject = (current.get("subject") or "").strip().lower()
     found: dict[str, Any] | None = None
     for i in items:
@@ -899,7 +905,7 @@ class Topic:
         if subj_a and subj_a == (b.get("subject") or "").strip().lower():
             return True
         shared = set(a.get("entities") or []) & set(b.get("entities") or [])
-        if shared - self.common - self.persons - {OWNER_ENTITY}:
+        if shared - self.common - self.persons - {current_profile().owner_entity}:
             return True
         cos = self.cos(a, b)
         if cos is None or cos < self.min_cosine:
@@ -921,7 +927,9 @@ class Topic:
         cos = self.cos(a, newer)
         if cos is None or cos >= self.min_cosine:
             return False
-        ents = (set(a.get("entities") or []) & set(newer.get("entities") or [])) - {OWNER_ENTITY}
+        ents = (
+            set(a.get("entities") or []) & set(newer.get("entities") or [])
+        ) - {current_profile().owner_entity}
         return bool(ents or _singular_words(a["content"]) & _singular_words(newer["content"]))
 
     def covers(self, question: str, row: dict[str, Any]) -> bool:
@@ -955,7 +963,9 @@ def about_same_thing(
     subj_a = (a.get("subject") or "").strip().lower()
     if subj_a and subj_a == (b.get("subject") or "").strip().lower():
         return True
-    if (set(a.get("entities") or []) & set(b.get("entities") or [])) - common - {OWNER_ENTITY}:
+    if (
+        set(a.get("entities") or []) & set(b.get("entities") or [])
+    ) - common - {current_profile().owner_entity}:
         return True
     shared = _singular_words(a["content"]) & _singular_words(b["content"])
     return len(shared) >= ABOUT_SAME_MIN_WORDS
@@ -1158,7 +1168,7 @@ def note_values(text: str) -> dict[str, frozenset[str]]:
     and "name": the lower-case capitalized words of `value_types` that are not the owner's
     or a bot's name ("Reminder from Pat" names no one when Pat is the owner) or a short month name. Cached; the
     result must not be changed by the caller."""
-    from recallkeeper_mcp.store import _BOT_NAME_WORDS
+    from recallkeeper_mcp.store_fts import _bot_name_words
 
     out = {
         "amount": frozenset(_norm_amount(m) for m in _V_AMOUNT.findall(text)),
@@ -1166,7 +1176,7 @@ def note_values(text: str) -> dict[str, frozenset[str]]:
         "weekday": frozenset(m.group(0).lower().rstrip("s") for m in _VT_WEEKDAY.finditer(text)),
         "date": frozenset(_norm(m.group(0)) for m in _VT_DATE.finditer(text)),
     }
-    skip = set(owner_name().lower().split()) | set(_BOT_NAME_WORDS) | _MONTH_ABBR
+    skip = set(owner_name().lower().split()) | set(_bot_name_words()) | _MONTH_ABBR
     words = _VT_WORD.findall(text)
     names = set()
     for n, w in enumerate(words):
@@ -1397,7 +1407,7 @@ def related(
     shows, never moves a row and never changes the count. It reads entity links only: no text
     search. Its input, the quoted memory, comes from recall, whose keyword order can still
     depend on hidden rows (CHANGELOG, R3-a2, review P1)."""
-    ents = sorted(set(current.get("entities") or []) - common - {OWNER_ENTITY})
+    ents = sorted(set(current.get("entities") or []) - common - {current_profile().owner_entity})
     if not ents:
         return []
     visible_sql, visible_params = store._visible_clause(viewer, client_id)

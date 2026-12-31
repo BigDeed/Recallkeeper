@@ -33,7 +33,11 @@ class _FakeCursor:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         self._conn.queries.append((sql, params))
-        if "SELECT %s" in sql or sql.lstrip().startswith("CREATE EXTENSION"):
+        if (
+            "SELECT %s" in sql
+            or sql.lstrip().startswith("CREATE EXTENSION")
+            or sql.startswith("SELECT pg_advisory_xact_lock(")
+        ):
             self._rows = []
             return
         if "FROM memories m WHERE m.content_hash" in sql:
@@ -74,6 +78,9 @@ class _FakeCursor:
         if sql.startswith("SELECT * FROM memories WHERE superseded_by = %s"):
             self._rows = [dict(r) for r in self._conn.memories.values() if r.get("superseded_by") == params[0]]
             return
+        if sql.startswith("SELECT entity_id FROM memory_entities"):
+            self._rows = []
+            return
         if sql.startswith("INSERT INTO memory_entities"):
             self._rows = []
             return
@@ -103,12 +110,19 @@ class _FakeCursor:
             active = [r for r in vals if not r.get("forgotten_at") and not r.get("superseded_by")]
             self._rows = [{"total": len(vals), "active": len(active)}]
             return
-        if "GROUP BY m.kind" in sql:
+        if "GROUP BY 1" in sql:
             counts: dict[str, int] = {}
             for r in self._conn.memories.values():
-                if not r.get("forgotten_at") and not r.get("superseded_by"):
-                    counts[str(r["kind"])] = counts.get(str(r["kind"]), 0) + 1
+                if not r.get("forgotten_at"):
+                    key = "note" if r.get("note") else str(r["kind"])
+                    counts[key] = counts.get(key, 0) + 1
             self._rows = [{"kind": k, "cnt": v} for k, v in counts.items()]
+            return
+        if "COUNT(DISTINCT me.entity_id)" in sql or "SELECT COUNT(*) AS cnt FROM entities" in sql:
+            self._rows = [{"cnt": 0}]
+            return
+        if "SELECT COUNT(*) AS cnt FROM memory_entities" in sql:
+            self._rows = [{"cnt": 0}]
             return
         if sql.startswith("SELECT entry_hash FROM access_audit_log"):
             if not self._conn.audit:
@@ -286,7 +300,7 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
     secret_dsn = "postgresql://svc:hidden-pw@db.example.com/rk"
     conn = _FakeConn(secret_dsn)
     emb = _FixedEmbeddings(model_name="fixed", enabled=True, _model=types.SimpleNamespace())
-    store = PostgresMemoryStore(secret_dsn, emb, connect_fn=lambda _u: conn)
+    store = PostgresMemoryStore(secret_dsn, emb, connect_fn=lambda _u: conn, vector_dim=3)
     eng_policy = ClientPolicy(
         client_id="eng-worker",
         allowed_bots=frozenset({"pike"}),

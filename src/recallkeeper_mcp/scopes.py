@@ -191,8 +191,14 @@ def resolve_write_scope(
             key = parse_team(suffix)
         else:
             key = parse_team(project)
+    elif chosen == "project":
+        if is_team_shorthand:
+            raise ScopeError(
+                f"Invalid project {project!r}: 'team:' shorthand is only allowed for scope 'team'."
+            )
+        key = parse_project(project)
     else:
-        key = {"project": project, "session": session}.get(chosen)
+        key = {"session": session}.get(chosen)
     if chosen in ("team", "project", "session") and not key:
         arg = "project" if chosen == "team" else chosen
         raise ScopeError(f"scope {chosen} needs the {arg} argument.")
@@ -287,7 +293,12 @@ class ScopeRule:
         return key is not None and (self.projects is None or key in self.projects)
 
     def _team_allowed(self, key: str | None) -> bool:
-        return key is not None and (self.teams is None or key in self.teams)
+        if key is None:
+            return False
+        if self.teams is not None:
+            return key in self.teams
+        # Fail closed when narrowed to specific projects without an explicit team allow-list.
+        return self.projects is None
 
     def allows(self, row: Mapping[str, Any], now: str) -> bool:
         """Access for one row (lookups by id). Narrowing is for listings only."""

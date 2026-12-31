@@ -174,8 +174,24 @@ def begin_tool(tool_name: str, *, write: bool = False) -> ClientPolicy:
         enforce_write(policy, tool_name)
     return policy
 
+def effective_teams(policy: ClientPolicy) -> frozenset[str] | None:
+    """Teams a policy may access (None means unrestricted).
+
+    Fleet keeps ``teams=None``. Any non-fleet policy that restricts ``projects`` while
+    omitting ``teams`` fails closed (``frozenset()``) so pre-v0.5.0 project-scoped tokens
+    cannot access ``team`` scopes unintentionally. Unscoped non-fleet tokens keep ``None``.
+    """
+    if policy.client_id == "fleet":
+        return policy.teams
+    if policy.teams is not None:
+        return policy.teams
+    if policy.projects is not None:
+        return frozenset()
+    return None
+
+
 def enforce_team_access(policy: ClientPolicy, team: str | None) -> str | None:
-    """Validate `team` slug and enforce `policy.teams` when restricted."""
+    """Validate `team` slug and enforce `policy.teams` (fail-closed for project-scoped tokens)."""
     from recallkeeper_mcp.scopes import ScopeError, parse_team
 
     if team is None or not str(team).strip():
@@ -186,8 +202,9 @@ def enforce_team_access(policy: ClientPolicy, team: str | None) -> str | None:
     if not raw:
         raise ScopeError("Team name must not be empty.")
     slug = parse_team(raw, "team")
-    if slug is not None and policy.teams is not None and slug not in policy.teams:
-        allowed = ", ".join(sorted(policy.teams)) or "none"
+    allowed_teams = effective_teams(policy)
+    if slug is not None and allowed_teams is not None and slug not in allowed_teams:
+        allowed = ", ".join(sorted(allowed_teams)) or "none"
         raise ValueError(
             f"Token client {policy.client_id!r} may not use team {slug!r}; "
             f"allowed teams: {allowed}."

@@ -14,6 +14,7 @@ from recallkeeper_mcp.dbguard import MissingDatabaseError
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.migrations import SchemaVersionError, schema_status
 from recallkeeper_mcp.oauth_store import OAuthStore
+from recallkeeper_mcp.sensitivity import RESTRICTED as RESTRICTED_SENSITIVITIES
 from recallkeeper_mcp.server import run_server
 from recallkeeper_mcp.store import MemoryStore
 
@@ -299,6 +300,133 @@ def cmd_restore(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.restore import main_restore
 
     return main_restore(args, load_settings())
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    """Create a verified, atomic SQLite backup and prune older timestamped copies."""
+    import os
+    import re
+    import sqlite3
+    import tempfile
+
+    from recallkeeper_mcp import dblock
+
+    settings = load_settings()
+    db = settings.db_path
+    if not db.is_file():
+        print(f"recallkeeper: database file does not exist: {db}", file=sys.stderr)
+        return 2
+
+    if args.keep is not None:
+        keep = args.keep
+    else:
+        raw_keep = (
+            os.environ.get("RECALLKEEPER_BACKUP_KEEP")
+            or os.environ.get("NEURALINK_BACKUP_KEEP")
+            or "14"
+        )
+        try:
+            keep = int(raw_keep)
+        except ValueError:
+            print(f"recallkeeper: invalid backup keep count: {raw_keep!r}", file=sys.stderr)
+            return 2
+    if keep < 1:
+        print(f"recallkeeper: backup keep count must be >= 1 (got {keep})", file=sys.stderr)
+        return 2
+
+    backup_dir = Path(args.dir).expanduser() if args.dir else settings.data_dir / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt" and hasattr(os, "chmod"):
+        try:
+            os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = backup_dir / f"recallkeeper-{stamp}.db"
+    if dest.exists():
+        micro = datetime.now(timezone.utc).microsecond
+        dest = backup_dir / f"recallkeeper-{stamp}-{micro:06d}.db"
+
+    backup_re = re.compile(r"^recallkeeper-\d{8}T\d{6}Z(?:-\d{6})?\.db$")
+    tmp_path: Path | None = None
+    try:
+        lock_fd = dblock.acquire_shared(db)
+    except dblock.RestoreInProgressError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".recallkeeper-backup-",
+            suffix=".tmp",
+            dir=backup_dir,
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        if os.name != "nt" and hasattr(os, "chmod"):
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+
+        src: sqlite3.Connection | None = None
+        dst: sqlite3.Connection | None = None
+        try:
+            src = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+            src.execute("PRAGMA busy_timeout=5000")
+            dst = sqlite3.connect(str(tmp_path))
+            src.backup(dst)
+        finally:
+            if dst is not None:
+                dst.close()
+            if src is not None:
+                src.close()
+
+        check = sqlite3.connect(str(tmp_path))
+        try:
+            check.execute("PRAGMA journal_mode=DELETE").fetchone()
+            rows = [str(r[0]) for r in check.execute("PRAGMA integrity_check").fetchall()]
+            if rows != ["ok"]:
+                raise RuntimeError(f"integrity_check failed: {rows[:3]}")
+        finally:
+            check.close()
+
+        for side in (Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+            side.unlink(missing_ok=True)
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    except Exception as exc:  # noqa: BLE001
+        if tmp_path is not None:
+            for cleanup in (tmp_path, Path(f"{tmp_path}-wal"), Path(f"{tmp_path}-shm")):
+                cleanup.unlink(missing_ok=True)
+        print(f"recallkeeper: backup failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        dblock.release(lock_fd)
+
+    backups = sorted(
+        (p for p in backup_dir.iterdir() if p.is_file() and backup_re.match(p.name)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    pruned: list[str] = []
+    for old in backups[keep:]:
+        try:
+            old.unlink()
+            pruned.append(old.name)
+        except OSError:
+            pass
+
+    result = {
+        "backup": str(dest),
+        "kept": min(len(backups), keep),
+        "pruned": pruned,
+    }
+    if args.json:
+        print(json.dumps(result))
+    else:
+        print(f"Backup written to {dest} (kept {result['kept']}, pruned {len(pruned)})")
+    return 0
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -642,8 +770,11 @@ def cmd_sync_repo(args: argparse.Namespace) -> int:
             f"{prefix}scanned {res['files_scanned']} file(s) from {res['repo']}: "
             f"imported {res['imported']}, superseded {res['superseded']}, "
             f"retired {res['retired']}, skipped {res['skipped']}, "
-            f"secrets_blocked {res['secrets_blocked']}, conflicts {len(res['conflicts'])}"
+            f"secrets_blocked {res['secrets_blocked']}, "
+            f"errors {len(res['errors'])}, conflicts {len(res['conflicts'])}"
         )
+    if res["errors"] or res["secrets_blocked"]:
+        return 1
     if args.check_conflicts and res["conflicts"]:
         return 1
     return 0
@@ -655,14 +786,14 @@ def cmd_sync_repo(args: argparse.Namespace) -> int:
 # (it has --new-database).
 DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
-    "ingest-inbox", "export", "purge", "upkeep", "rejected",
+    "ingest-inbox", "export", "purge", "upkeep", "rejected", "backup",
     "audit-log", "legal-hold", "purge-subject", "sync-repo",
 }
 
 # Commands that must not be stopped by the schema gate.
 GATE_EXEMPT = {
-    "serve", "migrate", "restore", "token-init", "token-show", "token-issue", "token-revoke",
-    "oauth-list", "oauth-revoke", "init", "bot-add", "profile",
+    "serve", "migrate", "restore", "backup", "token-init", "token-show", "token-issue",
+    "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile",
 }
 
 
@@ -915,6 +1046,18 @@ def main() -> None:
     rst.add_argument("--yes", action="store_true", help="Really restore (default is a dry run)")
     rst.set_defaults(func=cmd_restore)
 
+    bkp = sub.add_parser(
+        "backup",
+        help="Create a verified SQLite backup and rotate older copies",
+    )
+    bkp.add_argument("--dir", default=None, help="Backup directory (default <data dir>/backups)")
+    bkp.add_argument(
+        "--keep", type=int, default=None,
+        help="Number of timestamped backups to keep (default RECALLKEEPER_BACKUP_KEEP or 14)",
+    )
+    bkp.add_argument("--json", action="store_true", help="Print JSON output")
+    bkp.set_defaults(func=cmd_backup)
+
     tok = sub.add_parser("init", help="First-run setup: create the data dir, database and token, then print client config")
     tok.add_argument(
         "--client", default=None,
@@ -967,8 +1110,17 @@ def main() -> None:
     issue.add_argument("--bot", action="append", default=None, metavar="ID",
                        help="Bot id this client may use (repeatable; defaults to NAME)")
     issue.add_argument("--read-only", action="store_true", help="Policy write=false")
-    issue.add_argument("--sensitivity-read", action="append", default=None, metavar="CLASS",
-                       choices=["medical", "id"], help="Allow reading medical or id rows (repeatable)")
+    issue.add_argument(
+        "--sensitivity-read",
+        action="append",
+        default=None,
+        metavar="CLASS",
+        choices=list(RESTRICTED_SENSITIVITIES),
+        help=(
+            "Allow reading restricted sensitivity classes "
+            f"({', '.join(RESTRICTED_SENSITIVITIES)}; repeatable)"
+        ),
+    )
     issue.add_argument("--owner-words", action="store_true", help="Allow owner_words provenance")
     issue.add_argument(
         "--owner-quotes",

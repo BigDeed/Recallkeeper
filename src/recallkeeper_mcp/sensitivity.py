@@ -19,11 +19,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from recallkeeper_mcp.site_profile import PROFILE, SERVER_BOT, current_profile
+from recallkeeper_mcp.site_profile import SERVER_BOT, current_profile
 
 SENSITIVITIES = ("normal", "internal", "confidential", "restricted", "medical", "id")
 RESTRICTED = ("internal", "confidential", "restricted", "medical", "id")
-PRIVILEGED_VIEWERS = PROFILE.privileged_viewers()
+# Import-time snapshot kept for callers that inspect the constant; internal checks call
+# current_profile().privileged_viewers() so hot-reloads take effect immediately.
+PRIVILEGED_VIEWERS = current_profile().privileged_viewers()
 
 
 def privileged_listing(conjunction: str | None = "and", *, include_server: bool = True) -> str:
@@ -61,23 +63,6 @@ _ID_WORDS = [
 _MEDICAL = re.compile(r"(?<![a-z])(?:" + "|".join(_MEDICAL_WORDS) + r")(?![a-z])", re.IGNORECASE)
 _ID = re.compile(r"(?<![a-z])(?:" + "|".join(_ID_WORDS) + r")(?![a-z])", re.IGNORECASE)
 
-_CLASS_CACHE_MAP: dict[str, tuple[tuple[str, ...], re.Pattern[str] | None]] = {}
-
-
-def _word_regex(tier: str, words: tuple[str, ...]) -> re.Pattern[str] | None:
-    if not words:
-        return None
-    cached = _CLASS_CACHE_MAP.get(tier)
-    if cached is not None and cached[0] == words:
-        return cached[1]
-    pat = re.compile(
-        r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in words) + r")(?![a-z0-9])",
-        re.IGNORECASE,
-    )
-    _CLASS_CACHE_MAP[tier] = (words, pat)
-    return pat
-
-
 def parse_sensitivity(value: str) -> str:
     v = (value or "").strip().lower()
     if v not in SENSITIVITIES:
@@ -92,14 +77,8 @@ def classify(content: str, subject: str | None = None, tags: list[str] | None = 
         return "id"
     if _MEDICAL.search(hay):
         return "medical"
-    profile = current_profile()
-    for tier, words in (
-        ("restricted", profile.restricted_words),
-        ("confidential", profile.confidential_words),
-        ("internal", profile.internal_words),
-    ):
-        pat = _word_regex(tier, words)
-        if pat is not None and pat.search(hay):
+    for tier, pat in current_profile().classification_patterns:
+        if pat.search(hay):
             return tier
     return "normal"
 
@@ -114,7 +93,7 @@ class Viewer:
 
     @property
     def privileged(self) -> bool:
-        return self.bot in PRIVILEGED_VIEWERS
+        return self.bot in current_profile().privileged_viewers()
 
 
 def resolve_viewer(as_bot: str | None) -> Viewer:

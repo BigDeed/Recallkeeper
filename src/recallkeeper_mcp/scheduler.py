@@ -111,7 +111,13 @@ class Scheduler:
                     if (env("CONSOLE") or "").strip().lower() in ("1", "true", "yes", "on"):
                         base = (env("PUBLIC_URL") or "").strip().rstrip("/")
                         if base:
-                            console_url = f"{base}/console/cards"
+                            from recallkeeper_mcp.webhooks import validate_webhook_url
+
+                            candidate = f"{base}/console/cards"
+                            try:
+                                console_url = validate_webhook_url(candidate)
+                            except ValueError:
+                                log.warning("review webhook omitted invalid console URL")
                     send_review_card_webhook(webhook_url, pending, console_url=console_url)
         except Exception as exc:  # noqa: BLE001 - webhook delivery must never fail the audit job
             log.warning("review webhook delivery skipped (%s)", type(exc).__name__)

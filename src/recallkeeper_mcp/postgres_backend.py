@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import math
+import re
 import threading
 import urllib.parse
 import uuid
@@ -34,16 +36,17 @@ from recallkeeper_mcp.dates import (
 )
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.kinds import parse_kind
-from recallkeeper_mcp.provenance import decide_kind
+from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind
 from recallkeeper_mcp.scopes import ScopeError, WriteScope, call_scope, current_call_scope, visibility_now
 from recallkeeper_mcp.secrets_guard import check_no_secrets
-from recallkeeper_mcp.sensitivity import parse_sensitivity, classify
+from recallkeeper_mcp.sensitivity import classify, parse_sensitivity, rank
 from recallkeeper_mcp.store_locks import content_hash, parse_tags, utc_now_iso
 from recallkeeper_mcp.visibility import FLEET_CLIENT_ID, _projects_of, _teams_of, report_scope_for, scope_for
 
 log = logging.getLogger(__name__)
 
 _RRF_K = 60
+_AUDIT_LOCK_ID = 72819401
 
 def _validate_vector_dim(vector_dim: int) -> int:
     if isinstance(vector_dim, bool) or not isinstance(vector_dim, int) or vector_dim <= 0:
@@ -116,6 +119,21 @@ CREATE TABLE IF NOT EXISTS memory_entities (
     PRIMARY KEY (memory_id, entity_id)
 );
 
+CREATE TABLE IF NOT EXISTS rejected_values (
+    id BIGSERIAL PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    content_hash TEXT NOT NULL,
+    subject_key TEXT,
+    value_key TEXT,
+    memory_id TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    written_by TEXT,
+    removed_at TEXT,
+    removed_by TEXT
+);
+
 CREATE TABLE IF NOT EXISTS access_audit_log (
     seq BIGSERIAL PRIMARY KEY,
     ts TEXT NOT NULL,
@@ -174,13 +192,27 @@ def _scrub_dsn(message: str, dsn: str) -> str:
     out = message.replace(dsn, _redact_dsn(dsn))
     try:
         parts = urllib.parse.urlsplit(dsn)
+        secrets: list[str] = []
         if parts.password:
-            out = out.replace(parts.password, "<redacted>")
-            out = out.replace(urllib.parse.unquote(parts.password), "<redacted>")
+            out = re.sub(
+                r"(?i)(postgres(?:ql)?://[^/@\s]+:)([^@\s]+)(@)",
+                r"\1<redacted>\3",
+                out,
+            )
+            secrets.extend([parts.password, urllib.parse.unquote(parts.password)])
         for key, val in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
             if key.lower() in _SENSITIVE_DSN_PARAMS and val:
-                out = out.replace(val, "<redacted>")
-                out = out.replace(urllib.parse.quote(val, safe=""), "<redacted>")
+                out = re.sub(
+                    rf"(?i)({re.escape(key)}=)([^&\s'\"]+)",
+                    r"\1<redacted>",
+                    out,
+                )
+                secrets.extend(
+                    [val, urllib.parse.unquote(val), urllib.parse.quote(val, safe="")]
+                )
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            if len(secret) >= 4:
+                out = out.replace(secret, "<redacted>")
     except ValueError:
         pass
     return out
@@ -207,10 +239,14 @@ def _validate_postgres_dsn(dsn: str) -> str:
     return cleaned
 
 
-def _format_vector_literal(vec: Any) -> str:
+def _format_vector_literal(vec: Any, *, expected_dim: int | None = None) -> str:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
     if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
         raise ValueError("Embedding vector must be non-empty and contain only finite values")
+    if expected_dim is not None and int(arr.size) != expected_dim:
+        raise ValueError(
+            f"Embedding vector dimension {int(arr.size)} does not match expected {expected_dim}"
+        )
     return "[" + ",".join(f"{float(x):.8g}" for x in arr) + "]"
 
 
@@ -422,6 +458,37 @@ class PostgresMemoryStore:
             params.extend(slugs)
         return sql, params
 
+    def _resolve_entity_id(self, ref: str) -> str | None:
+        cleaned = ref.strip()
+        if not cleaned:
+            return None
+        row = self._fetchone(
+            "SELECT id FROM entities WHERE id = %s OR LOWER(name) = LOWER(%s) LIMIT 1",
+            [cleaned, cleaned],
+        )
+        return str(row["id"]) if row is not None else None
+
+    def _can_view_entity(self, entity_id: str, viewer: str | None, client_id: str) -> bool:
+        if client_id == FLEET_CLIENT_ID:
+            return True
+        vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
+        row = self._fetchone(
+            "SELECT 1 FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+            f"WHERE me.entity_id = %s AND m.forgotten_at IS NULL{vis_sql} LIMIT 1",
+            [entity_id, *vis_params],
+        )
+        return row is not None
+
+    @staticmethod
+    def _is_higher_authority(
+        existing: dict[str, Any], effective_kind: str, new_provenance: str
+    ) -> bool:
+        old_prov = str(existing.get("provenance") or "bot_inferred")
+        old_kind = "note" if existing.get("note") else str(existing.get("kind") or "fact")
+        if new_provenance == "owner_words" and old_prov != "owner_words":
+            return True
+        return effective_kind in GOVERNED_KINDS and old_kind not in GOVERNED_KINDS
+
     def remember_detailed(
         self,
         content: str,
@@ -444,7 +511,10 @@ class PostgresMemoryStore:
         entity_link_source: str = "manual",
         write_scope: WriteScope | None = None,
         principal: str | None = None,
+        _inherited_entity_ids: Sequence[str] = (),
     ) -> dict[str, Any]:
+        from recallkeeper_mcp.store import FUTURE_CREATED_AT_SLACK
+
         if kind != "note":
             parse_kind(kind)
         bot = require_bot(source_bot)
@@ -457,14 +527,26 @@ class PostgresMemoryStore:
         check_no_secrets(content, subject, " ".join(tag_list))
         check_no_secrets(ref, cards=False)
         decision = decide_kind(kind, provenance, ref, bot, enforce)
+        warnings: list[str] = list(decision.warnings)
         asked_sens = parse_sensitivity(sensitivity) if sensitivity else None
         auto_sens = classify(content, subject, [*tag_list, ref] if ref else tag_list)
-        from recallkeeper_mcp.sensitivity import rank
 
         sens = asked_sens if asked_sens and rank(asked_sens) > rank(auto_sens) else auto_sens
         sens_source = "explicit" if (asked_sens and sens == asked_sens and rank(asked_sens) > rank(auto_sens)) else "auto"
-        ts = utc_now_iso() if not created_at else normalize_created_at(created_at)
-        event_basis = ts if not created_at else parse_created_at(created_at).isoformat()
+        if not created_at:
+            ts = utc_now_iso()
+            event_basis = ts
+        else:
+            event_basis = parse_created_at(created_at).isoformat()
+            ts = normalize_created_at(created_at)
+            now_ts = utc_now_iso()
+            if datetime.fromisoformat(ts) > datetime.fromisoformat(now_ts) + FUTURE_CREATED_AT_SLACK:
+                warnings.append(
+                    f"created_at {ts} is in the future, so the row was stored with the time it "
+                    f"was written ({now_ts}) instead"
+                )
+                ts = now_ts
+                event_basis = now_ts
         ev_date, ev_src = resolve_event_date(content, event_basis, event_date)
         ch = content_hash(content)
         resolved_principal = principal if principal is not None else _policy_principal(client_id)
@@ -473,10 +555,36 @@ class PostgresMemoryStore:
         if vector is None and self.embeddings.enabled:
             vector = self.embeddings.embed_one(content)
         if vector is not None:
-            vec_literal = _format_vector_literal(vector)
+            vec_literal = _format_vector_literal(vector, expected_dim=self.vector_dim)
 
         with self._lock:
             try:
+                old: dict[str, Any] | None = None
+                if supersedes_id:
+                    old = self._fetchone(
+                        "SELECT * FROM memories WHERE id = %s FOR UPDATE", [supersedes_id]
+                    )
+                    if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
+                        raise ValueError(f"Memory not found: {supersedes_id}")
+                    if old.get("superseded_by"):
+                        raise ValueError(f"Memory already superseded: {supersedes_id}")
+                    if old.get("legal_hold"):
+                        raise ValueError(
+                            f"Memory {supersedes_id} is under legal hold and cannot be superseded"
+                        )
+                    old_sens = str(old.get("sensitivity") or "normal")
+                    if rank(old_sens) > rank(sens):
+                        sens = old_sens
+                        sens_source = "inherited"
+
+                resolved_entities: list[str] = []
+                for ref_ent in entities or ():
+                    eid = self._resolve_entity_id(str(ref_ent))
+                    if eid is None:
+                        raise ValueError(f"Unknown entity {ref_ent!r}")
+                    if eid not in resolved_entities:
+                        resolved_entities.append(eid)
+
                 cur_scope = current_call_scope()
                 with call_scope(
                     where.key if where.scope == "project" else cur_scope.project,
@@ -492,31 +600,41 @@ class PostgresMemoryStore:
                     f"{vis_sql}{same_sql} ORDER BY m.created_at, m.id LIMIT 1",
                     [ch, *vis_params, *same_params],
                 )
+                replaces: dict[str, Any] | None = None
                 if existing is not None:
-                    self._commit()
-                    return {
-                        "id": existing["id"],
-                        "duplicate": True,
-                        "kind": "note" if existing.get("note") else existing["kind"],
-                        "provenance": existing.get("provenance", "bot_inferred"),
-                        "downgraded_from": existing.get("requested_kind") if existing.get("note") else None,
-                        "warnings": [f"already stored as {existing['id']}"],
-                        "entities": list(entities or []),
-                        "sensitivity": existing.get("sensitivity", "normal"),
-                        "event_date": existing.get("event_date"),
-                        "event_date_source": existing.get("event_date_source"),
-                        "scope": existing.get("scope") or "shared",
-                        "expires_at": existing.get("expires_at"),
-                    }
+                    higher = self._is_higher_authority(
+                        existing, decision.effective_kind, decision.provenance
+                    )
+                    if supersedes_id and existing["id"] != supersedes_id:
+                        pass
+                    elif higher:
+                        if existing.get("legal_hold"):
+                            raise ValueError(
+                                f"Memory {existing['id']} is under legal hold and cannot be superseded"
+                            )
+                        replaces = existing
+                        old_sens = str(existing.get("sensitivity") or "normal")
+                        if rank(old_sens) > rank(sens):
+                            sens = old_sens
+                            sens_source = "inherited"
+                    else:
+                        self._commit()
+                        return {
+                            "id": existing["id"],
+                            "duplicate": True,
+                            "kind": "note" if existing.get("note") else existing["kind"],
+                            "provenance": existing.get("provenance", "bot_inferred"),
+                            "downgraded_from": existing.get("requested_kind") if existing.get("note") else None,
+                            "warnings": [f"already stored as {existing['id']}"],
+                            "entities": resolved_entities,
+                            "sensitivity": existing.get("sensitivity", "normal"),
+                            "event_date": existing.get("event_date"),
+                            "event_date_source": existing.get("event_date_source"),
+                            "scope": existing.get("scope") or "shared",
+                            "expires_at": existing.get("expires_at"),
+                        }
 
                 memory_id = str(uuid.uuid4())
-                if supersedes_id:
-                    old = self._fetchone("SELECT * FROM memories WHERE id = %s", [supersedes_id])
-                    if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
-                        raise ValueError(f"Memory not found: {supersedes_id}")
-                    if old.get("superseded_by"):
-                        raise ValueError(f"Memory already superseded: {supersedes_id}")
-
                 self._execute(
                     "INSERT INTO memories ("
                     "id, content, kind, source_bot, source_bot_raw, subject, tags, content_hash, "
@@ -535,29 +653,45 @@ class PostgresMemoryStore:
                         resolved_principal, vec_literal,
                     ],
                 )
+                supersede_targets: list[str] = []
                 if supersedes_id:
-                    self._execute(
-                        "UPDATE memories SET superseded_by = %s WHERE id = %s AND superseded_by IS NULL",
-                        [memory_id, supersedes_id],
+                    supersede_targets.append(supersedes_id)
+                if replaces is not None and str(replaces["id"]) != supersedes_id:
+                    supersede_targets.append(str(replaces["id"]))
+                for target_id in supersede_targets:
+                    cur = self._execute(
+                        "UPDATE memories SET superseded_by = %s "
+                        "WHERE id = %s AND superseded_by IS NULL AND legal_hold = 0",
+                        [memory_id, target_id],
                     )
-                for eid in entities or ():
+                    rc = getattr(cur, "rowcount", None)
+                    if isinstance(rc, int) and rc >= 0 and rc != 1:
+                        raise ValueError(f"Failed to supersede memory: {target_id}")
+                for eid in resolved_entities:
                     self._execute(
                         "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
                         "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                         [memory_id, eid, entity_link_source, ts],
                     )
+                for eid in _inherited_entity_ids:
+                    self._execute(
+                        "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
+                        "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                        [memory_id, str(eid), "inherited", ts],
+                    )
                 self._commit()
             except Exception:
                 self._rollback()
                 raise
+        all_entities = list(dict.fromkeys([*resolved_entities, *(str(e) for e in _inherited_entity_ids)]))
         return {
             "id": memory_id,
             "duplicate": False,
             "kind": decision.effective_kind,
             "provenance": decision.provenance,
             "downgraded_from": decision.requested_kind if decision.downgraded else None,
-            "warnings": list(decision.warnings),
-            "entities": list(entities or []),
+            "warnings": warnings,
+            "entities": all_entities,
             "sensitivity": sens,
             "event_date": ev_date,
             "event_date_source": ev_src,
@@ -582,8 +716,15 @@ class PostgresMemoryStore:
         bot = require_bot(source_bot)
         with self._lock:
             old = self._fetchone("SELECT * FROM memories WHERE id = %s", [old_id])
-        if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
-            raise ValueError(f"Memory not found: {old_id}")
+            if old is None or old.get("forgotten_at") or not self._can_view(old, bot, client_id):
+                raise ValueError(f"Memory not found: {old_id}")
+            if old.get("legal_hold"):
+                raise ValueError(f"Memory {old_id} is under legal hold and cannot be superseded")
+            old_ent_rows = self._fetchall(
+                "SELECT entity_id FROM memory_entities WHERE memory_id = %s ORDER BY entity_id",
+                [old_id],
+            )
+        inherited_entities = [str(r["entity_id"]) for r in old_ent_rows]
         old_kind = "note" if old.get("note") else str(old["kind"])
         use_tags = tags if tags is not None else _parse_tags_value(old.get("tags"))
         use_principal = (
@@ -602,6 +743,7 @@ class PostgresMemoryStore:
             client_id=client_id,
             write_scope=WriteScope.from_row(old),
             principal=use_principal,
+            _inherited_entity_ids=inherited_entities,
         )
 
     def forget(
@@ -613,8 +755,12 @@ class PostgresMemoryStore:
         *,
         rejected: bool = False,
     ) -> dict[str, bool]:
+        from recallkeeper_mcp.client_policy import owner_level
+        from recallkeeper_mcp.rejections import value_keys
+
         check_no_secrets(reason)
         bot = require_bot(source_bot)
+        may_reject = bool(rejected and owner_level(client_id))
         with self._lock:
             try:
                 row = self._fetchone("SELECT * FROM memories WHERE id = %s", [memory_id])
@@ -623,6 +769,27 @@ class PostgresMemoryStore:
                 if row.get("legal_hold"):
                     raise ValueError(f"Memory {memory_id} is under legal hold and cannot be deleted")
                 now = utc_now_iso()
+                if may_reject:
+                    ch = str(row.get("content_hash") or content_hash(str(row["content"])))
+                    ent_rows = self._fetchall(
+                        "SELECT entity_id FROM memory_entities WHERE memory_id = %s ORDER BY entity_id",
+                        [memory_id],
+                    )
+                    subj_key, val_key = value_keys(
+                        str(row["content"]),
+                        row.get("subject"),
+                        [str(r["entity_id"]) for r in ent_rows],
+                    )
+                    key = f"{ch}:{subj_key or ''}:{val_key or ''}"
+                    self._execute(
+                        "INSERT INTO rejected_values ("
+                        "key, content_hash, subject_key, value_key, memory_id, reason, created_at, "
+                        "created_by, written_by"
+                        ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                        "ON CONFLICT (key) DO UPDATE SET "
+                        "reason = EXCLUDED.reason, removed_at = NULL, removed_by = NULL",
+                        [key, ch, subj_key, val_key, memory_id, reason, now, bot, client_id],
+                    )
                 self._execute(
                     "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
                     "forget_source_bot = %s, forget_source_bot_raw = %s, "
@@ -633,7 +800,7 @@ class PostgresMemoryStore:
             except Exception:
                 self._rollback()
                 raise
-        return {"rejected": False}
+        return {"rejected": may_reject}
 
     def _filter_sql(
         self,
@@ -678,27 +845,32 @@ class PostgresMemoryStore:
         k = max(1, min(int(limit), 100))
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
         flt_sql, flt_params = self._filter_sql(kind=kind, tags=tags, subject=subject)
-        if entity and entity.strip():
-            flt_sql += (
-                " AND EXISTS (SELECT 1 FROM memory_entities me "
-                "WHERE me.memory_id = m.id AND me.entity_id = %s)"
-            )
-            flt_params.append(entity.strip())
         active = "m.forgotten_at IS NULL"
         if not include_hidden:
             active += " AND m.hidden_by IS NULL"
         if not include_superseded:
             active += " AND m.superseded_by IS NULL"
-        where_sql = f"{active}{vis_sql}{flt_sql}"
-        base_params = [*vis_params, *flt_params]
 
         vec_rows: list[dict[str, Any]] = []
         qvec: Any = None
         if self.embeddings.enabled and query.strip():
             qvec = self.embeddings.embed_one(query)
         with self._lock:
+            if entity and entity.strip():
+                resolved_eid = self._resolve_entity_id(entity)
+                if resolved_eid is None or not self._can_view_entity(
+                    resolved_eid, viewer, client_id
+                ):
+                    raise ValueError(f"Unknown entity {entity!r}")
+                flt_sql += (
+                    " AND EXISTS (SELECT 1 FROM memory_entities me "
+                    "WHERE me.memory_id = m.id AND me.entity_id = %s)"
+                )
+                flt_params.append(resolved_eid)
+            where_sql = f"{active}{vis_sql}{flt_sql}"
+            base_params = [*vis_params, *flt_params]
             if qvec is not None:
-                vec_lit = _format_vector_literal(qvec)
+                vec_lit = _format_vector_literal(qvec, expected_dim=self.vector_dim)
                 vec_rows = self._fetchall(
                     "SELECT m.*, 1 - (m.embedding <=> %s::vector) AS cosine "
                     f"FROM memories m WHERE {where_sql} AND m.embedding IS NOT NULL "
@@ -721,7 +893,10 @@ class PostgresMemoryStore:
         match_sets: dict[str, set[str]] = {}
         for rank_idx, row in enumerate(vec_rows, start=1):
             mid = str(row["id"])
-            cos = float(row.get("cosine") or 0.0)
+            raw_cos = row.get("cosine")
+            cos = 0.0 if raw_cos is None else float(raw_cos)
+            if not math.isfinite(cos):
+                continue
             if min_cosine is not None and cos < min_cosine:
                 continue
             by_id.setdefault(mid, row)
@@ -838,8 +1013,8 @@ class PostgresMemoryStore:
         denied: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         del today, tz
-        if "recall" in denied:
-            raise ValueError("This token may not use recall.")
+        if "ask" in denied or "recall" in denied or "decisions" in denied:
+            raise ValueError("This token may not use ask (requires recall and decisions).")
         hits = self.recall(question, limit=limit, entity=entity, viewer=viewer, client_id=client_id)
         if not hits:
             return {
@@ -872,7 +1047,13 @@ class PostgresMemoryStore:
         denied: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         del now, tz
-        rules = None if "decisions" in denied else self.decisions(subject=topic, limit=10, viewer=viewer, client_id=client_id)
+        if "brief" in denied:
+            return {"topic": topic, "rules": [], "recent": [], "warnings": []}
+        rules = (
+            None
+            if "decisions" in denied
+            else self.decisions(limit=10, viewer=viewer, client_id=client_id)
+        )
         recent = (
             self.recall(topic, limit=10, viewer=viewer, client_id=client_id)
             if topic and "recall" not in denied
@@ -909,16 +1090,36 @@ class PostgresMemoryStore:
                 vis_params,
             )
             by_kind_rows = self._fetchall(
-                "SELECT m.kind, COUNT(*) AS cnt FROM memories m "
-                f"WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL{vis_sql} "
-                "GROUP BY m.kind",
+                "SELECT CASE WHEN m.note = 1 THEN 'note' ELSE m.kind END AS kind, COUNT(*) AS cnt "
+                f"FROM memories m WHERE m.forgotten_at IS NULL{vis_sql} "
+                "GROUP BY 1",
                 vis_params,
             )
+            if client_id == FLEET_CLIENT_ID:
+                ent_row = self._fetchone("SELECT COUNT(*) AS cnt FROM entities")
+                link_row = self._fetchone("SELECT COUNT(*) AS cnt FROM memory_entities")
+            else:
+                ent_row = self._fetchone(
+                    "SELECT COUNT(DISTINCT me.entity_id) AS cnt "
+                    "FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+                    f"WHERE m.forgotten_at IS NULL{vis_sql}",
+                    vis_params,
+                )
+                link_row = self._fetchone(
+                    "SELECT COUNT(*) AS cnt "
+                    "FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+                    f"WHERE TRUE{vis_sql}",
+                    vis_params,
+                )
         return {
             "backend": "postgres",
             "total": int((row or {}).get("total") or 0),
             "active": int((row or {}).get("active") or 0),
             "by_kind": {str(r["kind"]): int(r["cnt"]) for r in by_kind_rows},
+            "entities": int((ent_row or {}).get("cnt") or 0),
+            "entity_links": int((link_row or {}).get("cnt") or 0),
+            "embedding_model": self.embeddings.model_name,
+            "embeddings_enabled": self.embeddings.enabled,
             "scoped": client_id != FLEET_CLIENT_ID,
         }
 
@@ -941,6 +1142,7 @@ class PostgresMemoryStore:
         ids_list = [str(x) for x in target_ids if x]
         with self._lock:
             try:
+                self._execute("SELECT pg_advisory_xact_lock(%s)", [_AUDIT_LOCK_ID])
                 head = self._fetchone(
                     "SELECT entry_hash FROM access_audit_log ORDER BY seq DESC LIMIT 1"
                 )

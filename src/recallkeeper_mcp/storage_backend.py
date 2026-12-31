@@ -150,7 +150,14 @@ class StorageBackend(Protocol):
 
 def _sqlite_path_from_url(raw_url: str, fallback: Path) -> Path:
     parts = urllib.parse.urlsplit(raw_url)
+    netloc = urllib.parse.unquote(parts.netloc or "")
     path = urllib.parse.unquote(parts.path or "")
+    if netloc:
+        if netloc == ":memory:" and path in ("", "/"):
+            return Path(":memory:")
+        raise ValueError(
+            f"Invalid sqlite URL {raw_url!r}: use sqlite:///path or sqlite:///:memory:"
+        )
     if not path or path == "/":
         return fallback
     if path in ("/:memory:", ":memory:"):

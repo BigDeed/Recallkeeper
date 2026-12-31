@@ -41,13 +41,22 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         max_per_minute: int,
         trust_proxy: bool = False,
         max_keys: int = _MAX_TRACKED_KEYS,
+        on_rate_limited: Callable[[], None] | None = None,
+        on_auth_failure: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(app)
         self.max_per_minute = max(1, max_per_minute)
         self.trust_proxy = bool(trust_proxy)
         self.max_keys = max(1, max_keys)
+        self._on_rate_limited = on_rate_limited
+        self._on_auth_failure = on_auth_failure
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._next_evict = 0.0
+
+    def _limited_response(self) -> JSONResponse:
+        if self._on_rate_limited is not None:
+            self._on_rate_limited()
+        return JSONResponse({"error": "rate limit exceeded"}, status_code=429)
 
     def _trim_window(self, window: deque[float], now: float) -> None:
         while window and now - window[0] > 60.0:
@@ -84,13 +93,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if key not in self._hits and len(self._hits) >= self.max_keys:
             self._evict_idle_keys(now)
             if len(self._hits) >= self.max_keys:
-                return JSONResponse({"error": "rate limit exceeded"}, status_code=429)
+                return self._limited_response()
         if self._would_exceed(key, now):
-            return JSONResponse({"error": "rate limit exceeded"}, status_code=429)
+            return self._limited_response()
         self._record_hit(key, now)
         response = await call_next(request)
         if response.status_code in (401, 403):
+            if (
+                response.status_code == 401
+                and self._on_auth_failure is not None
+                and request.url.path != "/metrics"
+            ):
+                self._on_auth_failure()
             if self._would_exceed(_GLOBAL_AUTH_FAIL_KEY, now):
-                return JSONResponse({"error": "rate limit exceeded"}, status_code=429)
+                return self._limited_response()
             self._record_hit(_GLOBAL_AUTH_FAIL_KEY, now)
         return response
