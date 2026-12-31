@@ -539,6 +539,7 @@ def apply_retention_policy(
                 note_days=n_days,
                 event_days=e_days,
                 dry_run=dry_run,
+                today=today,
             )
         )
     ref_date = today or datetime.now(timezone.utc).date()

@@ -115,10 +115,10 @@ runs:
 
         args=("sync-repo" "$INPUT_REPO_PATH" "--json")
         if [[ -n "$INPUT_PROJECT" ]]; then
-          args+=("--project" "$INPUT_PROJECT")
+          args+=("--project=$INPUT_PROJECT")
         fi
         if [[ -n "$INPUT_TEAM" ]]; then
-          args+=("--team" "$INPUT_TEAM")
+          args+=("--team=$INPUT_TEAM")
         fi
         if [[ "$approve_decisions" == "true" ]]; then
           args+=("--approve-decisions")

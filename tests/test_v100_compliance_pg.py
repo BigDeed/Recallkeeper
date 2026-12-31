@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -109,7 +110,10 @@ def test_compliance_delegates_to_non_sqlite_backend_without_double_sink(
     assert list_audit_events(pg, limit=25, action="read", client_id="fleet") == [{"seq": 1, "action": "read"}]
     lh = set_legal_hold(pg, "m1", hold=True, reason="hold", client_id="fleet", actor_bot="system")
     assert lh == {"id": "m1", "legal_hold": True, "reason": "hold"}
-    ret = apply_retention_policy(pg, note_max_days=30, event_max_days=60, dry_run=True)
+    ref_day = date(2026, 6, 1)
+    ret = apply_retention_policy(
+        pg, note_max_days=30, event_max_days=60, dry_run=True, today=ref_day
+    )
     assert ret["dry_run"] is True
     purged = purge_subject(pg, entity="acme", principal="u1", dry_run=False, client_id="fleet")
     assert purged["dry_run"] is False
@@ -124,7 +128,7 @@ def test_compliance_delegates_to_non_sqlite_backend_without_double_sink(
         "purge_subject",
     ]
     ret_kwargs = pg.calls[4][2]
-    assert ret_kwargs == {"note_days": 30, "event_days": 60, "dry_run": True}
+    assert ret_kwargs == {"note_days": 30, "event_days": 60, "dry_run": True, "today": ref_day}
 
 
 def test_store_maintenance_health_and_metrics_hooks(tmp_path: Path) -> None:
@@ -215,7 +219,8 @@ def test_upkeep_non_sqlite_skips_sqlite_jobs_without_errors(
     monkeypatch.delenv("RECALLKEEPER_RETENTION_EVENT_DAYS", raising=False)
     caplog.set_level(logging.ERROR)
 
-    dry = run_upkeep(pg, now="2026-06-01T00:00:00+00:00", dry_run=True)
+    ref_day = date(2026, 6, 1)
+    dry = run_upkeep(pg, today=ref_day, now="2026-06-01T00:00:00+00:00", dry_run=True)
     assert dry == {
         "expired": {"dry_run": True, "would_forget": 2},
         "summaries": {"skipped": "postgres"},
@@ -225,7 +230,7 @@ def test_upkeep_non_sqlite_skips_sqlite_jobs_without_errors(
         "retention": {"dry_run": True, "notes_retired": 0, "events_retired": 0, "total": 0},
     }
 
-    live = run_upkeep(pg, now="2026-06-01T00:00:00+00:00", dry_run=False)
+    live = run_upkeep(pg, today=ref_day, now="2026-06-01T00:00:00+00:00", dry_run=False)
     assert live == {
         "expired": {"forgotten": 3},
         "summaries": {"skipped": "postgres"},
@@ -242,5 +247,5 @@ def test_upkeep_non_sqlite_skips_sqlite_jobs_without_errors(
         "expire_due",
         "apply_retention_policy",
     ]
-    assert pg.calls[1][2] == {"note_days": 30, "event_days": None, "dry_run": True}
-    assert pg.calls[3][2] == {"note_days": 30, "event_days": None, "dry_run": False}
+    assert pg.calls[1][2] == {"note_days": 30, "event_days": None, "dry_run": True, "today": ref_day}
+    assert pg.calls[3][2] == {"note_days": 30, "event_days": None, "dry_run": False, "today": ref_day}

@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 0.5.0.
+Version 1.0.0.
 
 ## Quick start (any OS, about a minute)
 
@@ -85,7 +85,7 @@ If you have [uv](https://docs.astral.sh/uv/) and only need a desktop `stdio` cli
 run Recallkeeper straight from the tagged release without cloning the repository:
 
 ```bash
-uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.5.0" recallkeeper init --client claude --owner-name "Your Name"
+uvx --from "git+https://github.com/bigdeed/recallkeeper@v1.0.0" recallkeeper init --client claude --owner-name "Your Name"
 ```
 
 ```json
@@ -95,7 +95,7 @@ uvx --from "git+https://github.com/bigdeed/recallkeeper@v0.5.0" recallkeeper ini
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/bigdeed/recallkeeper@v0.5.0",
+        "git+https://github.com/bigdeed/recallkeeper@v1.0.0",
         "recallkeeper-mcp"
       ]
     }
@@ -924,25 +924,33 @@ Every service unit has `OnFailure=recallkeeper-notify@%n` (the notifier itself h
 
 ## Enterprise and teams
 
-Recallkeeper v0.5.0 adds opt-in features for shared team and enterprise deployments while
-keeping single-user `stdio` and default SQLite installs unchanged:
+Recallkeeper v1.0.0 delivers production-hardened enterprise and multi-replica capabilities
+while keeping single-user `stdio` and default SQLite installs unchanged (6-tool `core` MCP
+contract at `8995` bytes, `450`-word instructions, zero new mandatory dependencies, and
+additive SQLite schema `v11`):
 
 - Dynamic `profile.toml` hot-reload (`SIGHUP`), custom `[search].keep_words`, `[[dlp.patterns]]`,
   `[classification]` keywords, `[principals]`, and `[teams]`.
 - Pluggable embedding providers (`fastembed`, OpenAI-compatible `http`, or `disabled`).
 - Kubernetes-ready `/livez`, `/readyz`, and `/metrics` endpoints.
-- Air-gapped `Dockerfile`, hardened `docker-compose.yml`, Helm chart under
-  `deploy/helm/recallkeeper/`, opt-in PyPI release workflow, and
+- Air-gapped `Dockerfile` with multi-arch `linux/amd64,linux/arm64` GHCR publishing
+  (`ghcr.io/bigdeed/recallkeeper`), hardened `docker-compose.yml`, Helm chart under
+  `deploy/helm/recallkeeper/` (single-replica `StatefulSet` or multi-replica `Deployment`
+  with `postgres.enabled=true`), opt-in PyPI release workflow, `recallkeeper backup`, and
   `scripts/install-windows-tasks.ps1`.
-- Multi-principal `team` scopes, enterprise sensitivity tiers (`internal`, `confidential`,
-  `restricted`), hash-chained `access_audit_log` (`recallkeeper audit-log`), `legal-hold`,
-  retention policies, and `purge-subject`.
-- OIDC SSO and CI workload JWT authentication, built-in `/console` governance UI
-  (`RECALLKEEPER_CONSOLE=1`), Slack/Teams review-card webhooks, `recallkeeper sync-repo`,
-  and an optional Postgres + `pgvector` backend (`RECALLKEEPER_DATABASE_URL`).
+- Multi-principal `team` scopes (fail-closed for project-restricted tokens), enterprise
+  sensitivity tiers (`internal`, `confidential`, `restricted`, `medical`, `id`), hash-chained
+  `access_audit_log` (`recallkeeper audit-log`), strict `legal-hold` enforcement, retention
+  policies, and complete `purge-subject` erasure.
+- Wired OIDC SSO and CI workload JWT authentication, built-in `/console` governance UI
+  (`RECALLKEEPER_CONSOLE=1`, scoped audit view and pre-auth CSRF), SSRF-hardened Slack/Teams
+  review-card webhooks, `recallkeeper sync-repo` (also packaged as the reusable
+  `BigDeed/Recallkeeper@v1` composite GitHub Action in `action.yml`), and full 26-tool
+  Postgres + `pgvector` support (`RECALLKEEPER_DATABASE_URL`) with connection pooling,
+  shared OAuth and rate-limit stores, and a live `pgvector/pgvector:pg16` CI job.
 
 See [docs/enterprise.md](docs/enterprise.md) for configuration details, migration v11
-rollback notes, and CLI examples.
+rollback notes, Helm multi-replica setup, and CLI examples.
 
 ## Dependencies (pinned via `uv.lock`)
 

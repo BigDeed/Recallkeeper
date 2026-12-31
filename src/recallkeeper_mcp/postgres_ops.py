@@ -234,6 +234,94 @@ def _fingerprint(flag_type: str, memory_ids: Sequence[str]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _parse_json_any(raw: Any, fallback: Any) -> Any:
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return fallback
+    return fallback
+
+
+def _scrub_pg_aux_tables(
+    host: _PgHost,
+    *,
+    delete_ids: set[str],
+    entity_id: str | None = None,
+    entity_name_keys: Sequence[str] = (),
+    entity_deleted: bool = False,
+) -> None:
+    """Mirror compliance._scrub_subject_aux_tables for Postgres backends."""
+    for mid in sorted(delete_ids):
+        host._execute("DELETE FROM feedback WHERE memory_id = %s", [mid])
+        host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
+        host._execute("DELETE FROM summary_state WHERE summary_id = %s", [mid])
+    if entity_deleted and entity_id is not None:
+        esc_eid = _like_escape(entity_id)
+        host._execute(
+            "DELETE FROM summary_state WHERE scope = %s "
+            "OR scope LIKE %s ESCAPE '\\' "
+            "OR scope LIKE %s ESCAPE '\\' "
+            "OR scope LIKE %s ESCAPE '\\'",
+            [
+                f"series:{entity_id}",
+                f"series:{esc_eid}:%",
+                f"project:%:series:{esc_eid}",
+                f"project:%:series:{esc_eid}:%",
+            ],
+        )
+        for name_key in {
+            entity_id.strip().lower(),
+            *(k.strip().lower() for k in entity_name_keys if k and k.strip()),
+        }:
+            host._execute("DELETE FROM summary_state WHERE scope = %s", [f"entity:{name_key}"])
+        for rv in host._fetchall("SELECT id, subject_key FROM rejected_values"):
+            subj = _parse_json_any(rv.get("subject_key"), None)
+            if isinstance(subj, dict):
+                ents = subj.get("entities")
+                if isinstance(ents, list) and entity_id in {str(x) for x in ents}:
+                    host._execute("DELETE FROM rejected_values WHERE id = %s", [rv["id"]])
+    for fl in host._fetchall("SELECT id, entity_id, memory_ids FROM pending_review"):
+        fids = set(_json_list(fl.get("memory_ids")))
+        if (fids & delete_ids) or (entity_deleted and entity_id and fl.get("entity_id") == entity_id):
+            host._execute("DELETE FROM pending_review WHERE id = %s", [int(fl["id"])])
+    for ac in host._fetchall("SELECT id, memory_ids, ref FROM auto_changes"):
+        ac_mids = _parse_json_any(ac.get("memory_ids"), [])
+        hit = isinstance(ac_mids, list) and bool(delete_ids.intersection(str(x) for x in ac_mids))
+        if not hit:
+            raw_ref = ac.get("ref")
+            if entity_deleted and entity_id is not None and raw_ref == entity_id:
+                hit = True
+            else:
+                ref_obj = _parse_json_any(raw_ref, None)
+                if isinstance(ref_obj, dict):
+                    ref_ids: set[str] = set()
+                    for k in ("summary_id", "memory_id", "kept", "replaced"):
+                        val = ref_obj.get(k)
+                        if isinstance(val, str):
+                            ref_ids.add(val)
+                    for k in ("folded", "unfolded", "retired", "memory_ids"):
+                        val = ref_obj.get(k)
+                        if isinstance(val, list):
+                            ref_ids.update(str(x) for x in val)
+                    if delete_ids.intersection(ref_ids):
+                        hit = True
+                    elif (
+                        entity_deleted
+                        and entity_id is not None
+                        and ref_obj.get("entity_id") == entity_id
+                    ):
+                        hit = True
+        if hit:
+            host._execute("DELETE FROM auto_changes WHERE id = %s", [int(ac["id"])])
+
+
 def _subject_hash(entity_id: str | None, principal: str | None) -> str:
     raw = f"entity={entity_id or ''}|principal={principal or ''}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -1029,41 +1117,41 @@ class PostgresOpsMixin:
         client_id: str = "fleet",
     ) -> dict[str, Any]:
         k = max(1, min(int(limit), 200))
-        with self._acquire_read_conn():
-            rows = self._fetchall("SELECT * FROM pending_review ORDER BY id DESC")
-            last_run = self._fetchone("SELECT * FROM audit_runs ORDER BY id DESC LIMIT 1")
         items: list[dict[str, Any]] = []
         counts: Counter[str] = Counter()
         hidden = 0
-        for row in rows:
-            mids = _json_list(row.get("memory_ids"))
-            if not self._flag_visible(mids, viewer, client_id):
-                if client_id == FLEET_CLIENT_ID:
-                    hidden += 1
-                continue
-            rstatus = str(row.get("status") or "pending")
-            counts[rstatus] += 1
-            if status != "all" and rstatus != status:
-                continue
-            if flag_type and str(row.get("flag_type") or "") != flag_type:
-                continue
-            if not include_info and str(row.get("severity") or "") == "info":
-                continue
-            if len(items) < k:
-                items.append(
-                    {
-                        "id": int(row["id"]),
-                        "fingerprint": str(row["fingerprint"]),
-                        "flag_type": str(row["flag_type"]),
-                        "severity": str(row["severity"]),
-                        "memory_ids": mids,
-                        "summary": str(row["summary"]),
-                        "detail": _json_dict(row.get("detail")),
-                        "status": rstatus,
-                        "created_at": str(row["created_at"]),
-                        "last_seen_at": str(row["last_seen_at"]),
-                    }
-                )
+        with self._acquire_read_conn():
+            rows = self._fetchall("SELECT * FROM pending_review ORDER BY id DESC")
+            last_run = self._fetchone("SELECT * FROM audit_runs ORDER BY id DESC LIMIT 1")
+            for row in rows:
+                mids = _json_list(row.get("memory_ids"))
+                if not self._flag_visible(mids, viewer, client_id):
+                    if client_id == FLEET_CLIENT_ID:
+                        hidden += 1
+                    continue
+                rstatus = str(row.get("status") or "pending")
+                counts[rstatus] += 1
+                if status != "all" and rstatus != status:
+                    continue
+                if flag_type and str(row.get("flag_type") or "") != flag_type:
+                    continue
+                if not include_info and str(row.get("severity") or "") == "info":
+                    continue
+                if len(items) < k:
+                    items.append(
+                        {
+                            "id": int(row["id"]),
+                            "fingerprint": str(row["fingerprint"]),
+                            "flag_type": str(row["flag_type"]),
+                            "severity": str(row["severity"]),
+                            "memory_ids": mids,
+                            "summary": str(row["summary"]),
+                            "detail": _json_dict(row.get("detail")),
+                            "status": rstatus,
+                            "created_at": str(row["created_at"]),
+                            "last_seen_at": str(row["last_seen_at"]),
+                        }
+                    )
         return {
             "items": items,
             "counts": dict(counts),
@@ -1112,6 +1200,7 @@ class PostgresOpsMixin:
         with_last_run: bool = True,
     ) -> dict[str, Any]:
         k = max(1, min(int(limit), _MAX_CARDS))
+        cards: list[dict[str, Any]] = []
         with self._acquire_read_conn():
             rows = self._fetchall(
                 "SELECT * FROM pending_review WHERE status = 'pending' ORDER BY id ASC"
@@ -1121,36 +1210,35 @@ class PostgresOpsMixin:
                 if with_last_run
                 else None
             )
-        cards: list[dict[str, Any]] = []
-        for row in rows:
-            if not include_info and str(row.get("severity") or "") == "info":
-                continue
-            mids = _json_list(row.get("memory_ids"))
-            if not self._flag_visible(mids, viewer, client_id):
-                continue
-            card_id = f"pg-{row['id']}"
-            choices = [
-                {"key": "keep_both", "label": "Keep both"},
-                {"key": "dismiss", "label": "Dismiss"},
-            ]
-            if len(mids) >= 2:
+            for row in rows:
+                if not include_info and str(row.get("severity") or "") == "info":
+                    continue
+                mids = _json_list(row.get("memory_ids"))
+                if not self._flag_visible(mids, viewer, client_id):
+                    continue
+                card_id = f"pg-{row['id']}"
                 choices = [
-                    {"key": "pick_1", "label": "Keep first"},
-                    {"key": "pick_2", "label": "Keep second"},
-                    {"key": "replace", "label": "Replace with new text"},
-                    *choices,
+                    {"key": "keep_both", "label": "Keep both"},
+                    {"key": "dismiss", "label": "Dismiss"},
                 ]
-            cards.append(
-                {
-                    "card_id": card_id,
-                    "flag_id": int(row["id"]),
-                    "flag_type": str(row["flag_type"]),
-                    "severity": str(row["severity"]),
-                    "summary": str(row["summary"]),
-                    "memory_ids": mids,
-                    "choices": choices,
-                }
-            )
+                if len(mids) >= 2:
+                    choices = [
+                        {"key": "pick_1", "label": "Keep first"},
+                        {"key": "pick_2", "label": "Keep second"},
+                        {"key": "replace", "label": "Replace with new text"},
+                        *choices,
+                    ]
+                cards.append(
+                    {
+                        "card_id": card_id,
+                        "flag_id": int(row["id"]),
+                        "flag_type": str(row["flag_type"]),
+                        "severity": str(row["severity"]),
+                        "summary": str(row["summary"]),
+                        "memory_ids": mids,
+                        "choices": choices,
+                    }
+                )
         return {
             "cards": cards[:k],
             "pending_cards": len(cards),
@@ -1234,11 +1322,12 @@ class PostgresOpsMixin:
                     )
                     winner_id = str(created["id"])
                 for rr in retire_rows:
-                    if winner_id is not None:
+                    rr_id = str(rr["id"])
+                    if winner_id is not None and rr_id != winner_id:
                         self._execute(
                             "UPDATE memories SET superseded_by = %s "
-                            "WHERE id = %s AND superseded_by IS NULL AND legal_hold = 0",
-                            [winner_id, str(rr["id"])],
+                            "WHERE id = %s AND id != %s AND superseded_by IS NULL AND legal_hold = 0",
+                            [winner_id, rr_id, winner_id],
                         )
                         replaced += 1
                 self._execute(
@@ -1358,6 +1447,8 @@ class PostgresOpsMixin:
         client_id: str = "fleet",
     ) -> dict[str, Any]:
         cap = max(1, min(int(limit), _RECEIPTS_MAX))
+        items: list[dict[str, Any]] = []
+        total = 0
         with self._acquire_read_conn():
             if kind is not None and kind.strip():
                 rows = self._fetchall(
@@ -1365,26 +1456,24 @@ class PostgresOpsMixin:
                 )
             else:
                 rows = self._fetchall("SELECT * FROM auto_changes ORDER BY id DESC")
-        items: list[dict[str, Any]] = []
-        total = 0
-        for row in rows:
-            mids = _json_list(row.get("memory_ids"))
-            if not self._flag_visible(mids, viewer, client_id):
-                continue
-            total += 1
-            if len(items) >= cap:
-                continue
-            ref = _json_dict(row.get("ref"))
-            ref["receipt_id"] = str(row["key"])
-            items.append(
-                {
-                    "kind": str(row["kind"]),
-                    "when": str(row["created_at"]),
-                    "description": str(row["description"]),
-                    "undone": row.get("undone_at") is not None,
-                    "ref": ref,
-                }
-            )
+            for row in rows:
+                mids = _json_list(row.get("memory_ids"))
+                if not self._flag_visible(mids, viewer, client_id):
+                    continue
+                total += 1
+                if len(items) >= cap:
+                    continue
+                ref = _json_dict(row.get("ref"))
+                ref["receipt_id"] = str(row["key"])
+                items.append(
+                    {
+                        "kind": str(row["kind"]),
+                        "when": str(row["created_at"]),
+                        "description": str(row["description"]),
+                        "undone": row.get("undone_at") is not None,
+                        "ref": ref,
+                    }
+                )
         return {"receipts": items, "total": total}
 
     def undo(
@@ -1812,12 +1901,7 @@ class PostgresOpsMixin:
                 self._execute(
                     "UPDATE ingest_log SET memory_id = NULL WHERE memory_id = %s", [memory_id]
                 )
-                flags = self._fetchall("SELECT id, memory_ids FROM pending_review")
-                for fl in flags:
-                    if memory_id in _json_list(fl.get("memory_ids")):
-                        self._execute(
-                            "DELETE FROM pending_review WHERE id = %s", [int(fl["id"])]
-                        )
+                _scrub_pg_aux_tables(self, delete_ids={memory_id})
                 if row is not None:
                     self._execute("DELETE FROM memories WHERE id = %s", [memory_id])
                     purged = True
@@ -1843,8 +1927,15 @@ class PostgresOpsMixin:
         with self._lock:
             try:
                 entity_id: str | None = None
+                entity_name_keys: list[str] = []
                 if ent_ref is not None:
                     entity_id = self._resolve_entity_id(ent_ref)
+                    if entity_id is not None:
+                        erow_meta = self._fetchone(
+                            "SELECT name FROM entities WHERE id = %s", [entity_id]
+                        )
+                        if erow_meta is not None and erow_meta.get("name"):
+                            entity_name_keys.append(str(erow_meta["name"]))
                     if entity_id is None and prin_ref is None:
                         return {
                             "dry_run": bool(dry_run),
@@ -1915,40 +2006,22 @@ class PostgresOpsMixin:
                     )
 
                 for mid in sorted(all_delete_ids):
-                    self._execute("DELETE FROM feedback WHERE memory_id = %s", [mid])
-                    self._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
-                    self._execute(
-                        "DELETE FROM summary_state WHERE summary_id = %s", [mid]
-                    )
                     self._execute(
                         "UPDATE ingest_log SET memory_id = NULL WHERE memory_id = %s", [mid]
                     )
                     self._execute("DELETE FROM memories WHERE id = %s", [mid])
 
-                for fl in self._fetchall("SELECT id, entity_id, memory_ids FROM pending_review"):
-                    fids = set(_json_list(fl.get("memory_ids")))
-                    if (fids & all_delete_ids) or (entity_id and fl.get("entity_id") == entity_id):
-                        self._execute(
-                            "DELETE FROM pending_review WHERE id = %s", [int(fl["id"])]
-                        )
-                for ac in self._fetchall("SELECT id, memory_ids, ref FROM auto_changes"):
-                    ac_ids = set(_json_list(ac.get("memory_ids")))
-                    ac_ref = _json_dict(ac.get("ref"))
-                    if (ac_ids & all_delete_ids) or (
-                        entity_id and ac_ref.get("entity_id") == entity_id
-                    ):
-                        self._execute(
-                            "DELETE FROM auto_changes WHERE id = %s", [int(ac["id"])]
-                        )
-                if entity_id is not None:
-                    self._execute(
-                        "DELETE FROM summary_state WHERE scope LIKE %s OR scope LIKE %s OR scope = %s",
-                        [f"series:{entity_id}:%", f"project:%:series:{entity_id}:%", f"entity:{entity_id}"],
-                    )
                 entity_deleted = False
                 if entity_id is not None:
                     self._execute("DELETE FROM entities WHERE id = %s", [entity_id])
                     entity_deleted = True
+                _scrub_pg_aux_tables(
+                    self,
+                    delete_ids=all_delete_ids,
+                    entity_id=entity_id,
+                    entity_name_keys=entity_name_keys,
+                    entity_deleted=entity_deleted,
+                )
                 self._commit()
             except Exception:
                 self._rollback()

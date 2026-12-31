@@ -645,6 +645,65 @@ class _FullPgCursor:
             }
             self._rows = []
             return
+        if norm.startswith("SELECT name FROM entities WHERE id = %s"):
+            e = self._s.entities.get(str(params[0]))
+            self._rows = [{"name": e["name"]}] if e else []
+            return
+        if norm.startswith("SELECT id, subject_key FROM rejected_values"):
+            self._rows = [
+                {"id": r["id"], "subject_key": r.get("subject_key")}
+                for r in self._s.rejected_values
+            ]
+            return
+        if norm.startswith("DELETE FROM rejected_values WHERE id = %s"):
+            rid = params[0]
+            self._s.rejected_values = [
+                r for r in self._s.rejected_values if r.get("id") != rid
+            ]
+            self._rows = []
+            return
+        if norm.startswith("DELETE FROM summary_state WHERE scope = %s OR scope LIKE"):
+            exact_s, pref_s, proj_exact_s, proj_pref_s = (str(p) for p in params)
+
+            def _sql_like_match(val: str, pat: str) -> bool:
+                import re as _re
+
+                rx = "^"
+                i = 0
+                while i < len(pat):
+                    ch = pat[i]
+                    if ch == "\\" and i + 1 < len(pat):
+                        rx += _re.escape(pat[i + 1])
+                        i += 2
+                    elif ch == "%":
+                        rx += ".*"
+                        i += 1
+                    elif ch == "_":
+                        rx += "."
+                        i += 1
+                    else:
+                        rx += _re.escape(ch)
+                        i += 1
+                rx += "$"
+                return _re.match(rx, val) is not None
+
+            self._s.summary_state = {
+                k: v
+                for k, v in self._s.summary_state.items()
+                if not (
+                    k == exact_s
+                    or _sql_like_match(k, pref_s)
+                    or _sql_like_match(k, proj_exact_s)
+                    or _sql_like_match(k, proj_pref_s)
+                )
+            }
+            self._rows = []
+            return
+        if norm.startswith("DELETE FROM summary_state WHERE scope = %s"):
+            target_scope = str(params[0])
+            self._s.summary_state.pop(target_scope, None)
+            self._rows = []
+            return
         if norm.startswith("DELETE FROM summary_state WHERE summary_id = %s"):
             target_sid = str(params[0])
             self._s.summary_state = {
@@ -1030,6 +1089,163 @@ def test_postgres_hidden_conflict_flag_and_principal_purge_with_missing_entity()
         assert norm_id not in state.memories
         assert summ_id not in state.memories
         assert "series:bob:1" not in state.summary_state
+    finally:
+        install_policies({"fleet": FLEET_DEFAULT})
+        pg.close()
+
+
+def test_postgres_w5b_purge_escape_answer_replace_self_cycle_and_single_read_conn() -> None:
+    state = _FullPgState()
+    emb = _Emb3(model_name="emb3", enabled=True, _model=object(), provider="fastembed")
+    pg = PostgresMemoryStore(
+        "postgresql://u@localhost/rk",
+        emb,
+        connect_fn=lambda _u: _FullPgConn(state),
+        init_schema=True,
+        vector_dim=3,
+        pool_max_size=4,
+    )
+    limited = ClientPolicy(
+        client_id="lim-w5b",
+        allowed_bots=frozenset({"claude-code"}),
+        owner_words=False,
+        sensitivity_read=frozenset(),
+        write=False,
+        tools_denied=frozenset(),
+    )
+    install_policies({"fleet": FLEET_DEFAULT, "lim-w5b": limited})
+    try:
+        # 1. purge_subject escapes LIKE wildcards, scrubs exact series/name/rejected_values/auto_changes.
+        state.entities["a_b"] = {
+            "id": "a_b",
+            "name": "Alpha Beta Org",
+            "type": "org",
+            "aliases": "[]",
+            "description": "",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "source": "manual",
+        }
+        m_ab = pg.remember_detailed("A_B note", "fact", "claude-code", entities=["a_b"])["id"]
+        state.summary_state["series:a_b"] = {"scope": "series:a_b", "summary_id": None}
+        state.summary_state["series:a_b:1"] = {"scope": "series:a_b:1", "summary_id": None}
+        state.summary_state["project:p1:series:a_b"] = {"scope": "project:p1:series:a_b", "summary_id": None}
+        state.summary_state["series:axb:1"] = {"scope": "series:axb:1", "summary_id": None}
+        state.summary_state["entity:alpha beta org"] = {"scope": "entity:alpha beta org", "summary_id": None}
+        state.rejected_values.append(
+            {"id": 10, "memory_id": None, "subject_key": json.dumps({"entities": ["a_b"]})}
+        )
+        state.rejected_values.append(
+            {"id": 11, "memory_id": None, "subject_key": json.dumps({"entities": ["other"]})}
+        )
+        state.auto_changes["ac-folded"] = {
+            "id": 1,
+            "key": "ac-folded",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "kind": "summary_built",
+            "description": "built",
+            "memory_ids": "[]",
+            "ref": json.dumps({"folded": [m_ab]}),
+            "actor": "system",
+            "undone_at": None,
+            "undone_by": None,
+        }
+        res_p = pg.purge_subject(entity="a_b", dry_run=False)
+        assert res_p["purged"] == 1 and res_p["entity_deleted"] is True
+        assert "series:axb:1" in state.summary_state
+        for removed in ("series:a_b", "series:a_b:1", "project:p1:series:a_b", "entity:alpha beta org"):
+            assert removed not in state.summary_state
+        assert [r["id"] for r in state.rejected_values] == [11]
+        assert "ac-folded" not in state.auto_changes
+
+        # 2. answer_card(choice="replace") with duplicate text of m1 must NOT self-supersede m1.
+        m1 = pg.remember_detailed("Duplicate rule text", "rule", "robin", provenance="owner_words")["id"]
+        m2 = pg.remember_detailed("Other rule text", "rule", "robin", provenance="owner_words")["id"]
+        state.pending_review[5] = {
+            "id": 5,
+            "fingerprint": "fp-self-5",
+            "flag_type": "conflict",
+            "severity": "warning",
+            "entity_id": None,
+            "memory_ids": json.dumps([m1, m2]),
+            "summary": "conflict",
+            "detail": "{}",
+            "status": "pending",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "last_seen_at": "2026-01-01T00:00:00+00:00",
+            "first_run_id": 1,
+            "last_run_id": 1,
+        }
+        ans = pg.answer_card("pg-5", "replace", "robin", new_text="Duplicate rule text", provenance="owner_words")
+        assert ans["memories_replaced"] == 1
+        assert state.memories[m1]["superseded_by"] is None
+        assert state.memories[m2]["superseded_by"] == m1
+
+        # 3. review_queue, review_cards, and receipts execute _flag_visible on one read conn.
+        real_acquire = pg.pool.acquire
+        checkouts = [0]
+
+        def _counting_acquire(timeout: float | None = None) -> Any:
+            checkouts[0] += 1
+            return real_acquire(timeout=timeout)
+
+        pg.pool.acquire = _counting_acquire
+        state.pending_review[6] = {
+            "id": 6,
+            "fingerprint": "fp-vis-6",
+            "flag_type": "duplicate",
+            "severity": "warning",
+            "entity_id": None,
+            "memory_ids": json.dumps([m1]),
+            "summary": "s",
+            "detail": "{}",
+            "status": "pending",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "last_seen_at": "2026-01-01T00:00:00+00:00",
+            "first_run_id": 1,
+            "last_run_id": 1,
+        }
+        state.auto_changes["rcpt-vis"] = {
+            "id": 2,
+            "key": "rcpt-vis",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "kind": "goal_superseded",
+            "description": "d",
+            "memory_ids": json.dumps([m1]),
+            "ref": "{}",
+            "actor": "system",
+            "undone_at": None,
+            "undone_by": None,
+        }
+        for call in (
+            lambda: pg.review_queue(viewer="claude-code", client_id="lim-w5b"),
+            lambda: pg.review_cards(viewer="claude-code", client_id="lim-w5b"),
+            lambda: pg.receipts(viewer="claude-code", client_id="lim-w5b"),
+        ):
+            checkouts[0] = 0
+            call()
+            assert checkouts[0] == 1
+
+        # 4. hard_purge_detailed also cleans feedback/rejected_values/summary_state/auto_changes.
+        state.feedback.append({"memory_id": m2, "rating": "wrong"})
+        state.rejected_values.append({"id": 12, "memory_id": m2, "subject_key": None})
+        state.summary_state["sum-m2"] = {"scope": "sum-m2", "summary_id": m2}
+        state.auto_changes["ac-m2"] = {
+            "id": 3,
+            "key": "ac-m2",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "kind": "owner_update",
+            "description": "d",
+            "memory_ids": "[]",
+            "ref": json.dumps({"replaced": m2}),
+            "actor": "system",
+            "undone_at": None,
+            "undone_by": None,
+        }
+        pg.hard_purge_detailed(m2)
+        assert not any(f.get("memory_id") == m2 for f in state.feedback)
+        assert not any(r.get("memory_id") == m2 for r in state.rejected_values)
+        assert "sum-m2" not in state.summary_state
+        assert "ac-m2" not in state.auto_changes
     finally:
         install_policies({"fleet": FLEET_DEFAULT})
         pg.close()

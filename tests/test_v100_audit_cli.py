@@ -424,3 +424,67 @@ def test_helm_statefulset_and_windows_tasks_hardening(
     ):
         txt = path.read_text(encoding="utf-8")
         assert "\u2014" not in txt and "\u2013" not in txt, path
+
+
+def test_cli_oauth_list_uses_postgres_and_sqlite_only_cmds_refuse_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeOAuth:
+        def __init__(self, dsn: str) -> None:
+            calls.append(("init", dsn))
+
+        def list_grants(self) -> list[dict[str, Any]]:
+            calls.append(("list", None))
+            return [{
+                "id": "grant-pg-1",
+                "bot_client_id": "otto",
+                "oauth_client_id": "client-1",
+                "redirect_uri": "http://127.0.0.1:19999/cb",
+                "created_at": 1700000000,
+                "revoked": False,
+            }]
+
+        def close(self) -> None:
+            calls.append(("close", None))
+
+    import recallkeeper_mcp.oauth_store as oauth_mod
+
+    monkeypatch.setattr(oauth_mod, "PostgresOAuthStore", _FakeOAuth, raising=False)
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("RECALLKEEPER_DATABASE_URL", "postgresql://rk:pw@127.0.0.1:5432/rk")
+
+    assert _run_cli(monkeypatch, "oauth-list") == 0
+    out = capsys.readouterr().out
+    assert "grant-pg-1" in out and "bot=otto" in out and "status=active" in out
+    assert calls == [
+        ("init", "postgresql://rk:pw@127.0.0.1:5432/rk"),
+        ("list", None),
+        ("close", None),
+    ]
+
+    # Corrupt state in Postgres closes connection and exits 2.
+    class _BadOAuth(_FakeOAuth):
+        def list_grants(self) -> list[dict[str, Any]]:
+            calls.append(("list_bad", None))
+            raise ValueError("bad json")
+
+    monkeypatch.setattr(oauth_mod, "PostgresOAuthStore", _BadOAuth, raising=False)
+    assert _run_cli(monkeypatch, "oauth-list") == 2
+    assert calls[-1] == ("close", None)
+
+    # SQLite-only CLI commands fail cleanly with exit 2 and never open settings.db_path.
+    md = tmp_path / "notes.md"
+    md.write_text("- note\n", encoding="utf-8")
+    for cmd_name, argv in (
+        ("import", ("import", str(md))),
+        ("secrets-scan", ("secrets-scan",)),
+        ("rejected", ("rejected", "list")),
+        ("export", ("export",)),
+    ):
+        assert _run_cli(monkeypatch, *argv) == 2
+        err = capsys.readouterr().err
+        assert f"{cmd_name} requires SQLite storage" in err
+        assert "pw" not in err
+    assert not (tmp_path / "recallkeeper.db").exists()

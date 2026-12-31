@@ -29,8 +29,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refuse_pg_sqlite_only(cmd: str) -> int:
+    print(
+        f"recallkeeper: {cmd} requires SQLite storage; not supported with "
+        "RECALLKEEPER_DATABASE_URL=postgresql://...",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def cmd_import(args: argparse.Namespace) -> int:
     settings = load_settings()
+    if _is_postgres_url(settings):
+        return _refuse_pg_sqlite_only("import")
     path = Path(args.file)
     store = MemoryStore(
         settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
@@ -210,6 +221,8 @@ def cmd_secrets_scan(_args: argparse.Namespace) -> int:
     from recallkeeper_mcp.secrets_guard import find_secret
 
     settings = load_settings()
+    if _is_postgres_url(settings):
+        return _refuse_pg_sqlite_only("secrets-scan")
     store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
     hits = []
     try:
@@ -314,6 +327,8 @@ def cmd_rejected(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.store import utc_now_iso
 
     settings = load_settings()
+    if _is_postgres_url(settings):
+        return _refuse_pg_sqlite_only("rejected")
     store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
     try:
         if args.action == "list":
@@ -342,6 +357,8 @@ def cmd_export(_args: argparse.Namespace) -> int:
     from recallkeeper_mcp.jsonl_io import export_lines
 
     settings = load_settings()
+    if _is_postgres_url(settings):
+        return _refuse_pg_sqlite_only("export")
     # Export only reads, so it does not need the embedding model.
     store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
     try:
@@ -699,11 +716,24 @@ def cmd_token_show(_args: argparse.Namespace) -> int:
 def cmd_oauth_list(_args: argparse.Namespace) -> int:
     """Print grant ids and the bot client each one is bound to. Never prints a token."""
     settings = load_settings()
-    try:
-        rows = OAuthStore(settings.data_dir, create=False).list_grants()
-    except ValueError:
-        print("recallkeeper: OAuth state file is unreadable.", file=sys.stderr)
-        return 2
+    if _is_postgres_url(settings):
+        from recallkeeper_mcp.oauth_store import PostgresOAuthStore
+
+        pg_store = PostgresOAuthStore(settings.database_url)
+        try:
+            try:
+                rows = pg_store.list_grants()
+            except ValueError:
+                print("recallkeeper: OAuth state is unreadable.", file=sys.stderr)
+                return 2
+        finally:
+            pg_store.close()
+    else:
+        try:
+            rows = OAuthStore(settings.data_dir, create=False).list_grants()
+        except ValueError:
+            print("recallkeeper: OAuth state file is unreadable.", file=sys.stderr)
+            return 2
     if not rows:
         print("No OAuth grants.")
         return 0
