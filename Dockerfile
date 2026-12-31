@@ -20,7 +20,7 @@ ENV FASTEMBED_CACHE_PATH=/opt/fastembed_cache
 
 RUN mkdir -p /opt/fastembed_cache && \
     if [ "${PREBAKE_EMBEDDINGS}" = "1" ]; then \
-      /app/.venv/bin/python -c "from fastembed import TextEmbedding; list(TextEmbedding(model_name='BAAI/bge-small-en-v1.5', cache_dir='/opt/fastembed_cache').embed(['warmup']))"; \
+      /app/.venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='BAAI/bge-small-en-v1.5', cache_dir='/opt/fastembed_cache', lazy_load=True)"; \
     fi && \
     chmod -R a+rX /opt/fastembed_cache
 
