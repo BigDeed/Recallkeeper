@@ -1,0 +1,172 @@
+{{- if .Values.postgres.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ default .Release.Name .Values.fullnameOverride }}
+  labels:
+    app.kubernetes.io/name: {{ default .Chart.Name .Values.nameOverride }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ default .Chart.Name .Values.nameOverride }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ default .Chart.Name .Values.nameOverride }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: {{ .Values.podSecurityContext.runAsNonRoot }}
+        runAsUser: {{ .Values.podSecurityContext.runAsUser }}
+        runAsGroup: {{ .Values.podSecurityContext.runAsGroup }}
+        fsGroup: {{ .Values.podSecurityContext.fsGroup }}
+        fsGroupChangePolicy: {{ .Values.podSecurityContext.fsGroupChangePolicy }}
+      {{- if or .Values.existingSecret .Values.createSecret }}
+      initContainers:
+        - name: copy-token
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+            readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+            allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: {{ .Values.securityContext.seccompProfile.type }}
+          command:
+            - python
+            - -c
+            - |-
+              import os, pathlib
+              src = pathlib.Path('/var/run/secrets/recallkeeper-src/' + os.environ['TOKEN_KEY'])
+              dst = pathlib.Path(os.environ['TOKEN_DST'])
+              data = src.read_bytes()
+              fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              try:
+                  os.fchmod(fd, 0o600)
+                  view = memoryview(data)
+                  written = 0
+                  while written < len(view):
+                      n = os.write(fd, view[written:])
+                      if n <= 0:
+                          raise OSError('short write')
+                      written += n
+              finally:
+                  os.close(fd)
+          env:
+            - name: TOKEN_KEY
+              value: {{ .Values.tokenSecretKey | quote }}
+            - name: TOKEN_DST
+              value: {{ .Values.tokenMountPath | quote }}
+          volumeMounts:
+            - name: bearer-token-src
+              mountPath: /var/run/secrets/recallkeeper-src
+              readOnly: true
+            - name: bearer-token
+              mountPath: {{ dir .Values.tokenMountPath }}
+      {{- end }}
+      containers:
+        - name: recallkeeper
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+            runAsUser: {{ .Values.securityContext.runAsUser }}
+            runAsGroup: {{ .Values.securityContext.runAsGroup }}
+            readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+            allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: {{ .Values.securityContext.seccompProfile.type }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          env:
+            - name: RECALLKEEPER_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "postgres.existingSecret is required when postgres.enabled=true" .Values.postgres.existingSecret | quote }}
+                  key: {{ .Values.postgres.secretKey | quote }}
+            {{- if not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATA_DIR") }}
+            - name: RECALLKEEPER_DATA_DIR
+              value: "/tmp/recallkeeper"
+            {{- end }}
+            {{- if and (or .Values.existingSecret .Values.createSecret) (not (hasKey (.Values.env | default dict) "RECALLKEEPER_TOKEN_FILE")) }}
+            - name: RECALLKEEPER_TOKEN_FILE
+              value: {{ .Values.tokenMountPath | quote }}
+            {{- end }}
+            {{- range $key, $val := .Values.env }}
+            - name: {{ $key }}
+              value: {{ $val | quote }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: {{ .Values.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.livenessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.livenessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.livenessProbe.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds }}
+            timeoutSeconds: {{ .Values.readinessProbe.timeoutSeconds }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if or .Values.existingSecret .Values.createSecret }}
+            - name: bearer-token
+              mountPath: {{ dir .Values.tokenMountPath }}
+              readOnly: true
+            {{- end }}
+          {{- if .Values.resources }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        {{- if or .Values.existingSecret .Values.createSecret }}
+        - name: bearer-token
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: bearer-token-src
+          secret:
+            secretName: {{ default (printf "%s-token" (default .Release.Name .Values.fullnameOverride)) .Values.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.tokenSecretKey }}
+                path: {{ .Values.tokenSecretKey }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

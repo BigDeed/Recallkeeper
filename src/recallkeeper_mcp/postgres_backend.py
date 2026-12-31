@@ -6,15 +6,13 @@ scope, classification, provenance, secrets-guard, and hash-chained compliance au
 
 from __future__ import annotations
 
-import importlib
 import json
 import logging
 import math
-import re
 import threading
-import urllib.parse
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -38,6 +36,14 @@ from recallkeeper_mcp.dates import (
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.postgres_ops import PostgresOpsMixin
+from recallkeeper_mcp.postgres_pool import (
+    SENSITIVE_DSN_PARAMS,
+    PostgresConnectionPool,
+    is_connection_error,
+    redact_dsn,
+    scrub_dsn,
+    validate_postgres_dsn,
+)
 from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind
 from recallkeeper_mcp.scopes import ScopeError, WriteScope, call_scope, current_call_scope, visibility_now
 from recallkeeper_mcp.secrets_guard import check_no_secrets
@@ -247,73 +253,10 @@ CREATE INDEX IF NOT EXISTS idx_access_audit_ts ON access_audit_log (ts);
 
 
 POSTGRES_SCHEMA_SQL = postgres_schema_sql(384)
-_SENSITIVE_DSN_PARAMS = frozenset({"password", "sslpassword", "passfile"})
-
-
-def _redact_dsn(dsn: str) -> str:
-    """Format a Postgres DSN without credentials or query parameters for logs/errors/repr."""
-    try:
-        parts = urllib.parse.urlsplit(dsn)
-    except ValueError:
-        return "<invalid-dsn>"
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    if parts.username or parts.password:
-        netloc = f"<redacted>@{netloc}"
-    return f"{parts.scheme}://{netloc}{parts.path}"
-
-
-def _scrub_dsn(message: str, dsn: str) -> str:
-    out = message.replace(dsn, _redact_dsn(dsn))
-    try:
-        parts = urllib.parse.urlsplit(dsn)
-        secrets: list[str] = []
-        if parts.password:
-            out = re.sub(
-                r"(?i)(postgres(?:ql)?://[^/@\s]+:)([^@\s]+)(@)",
-                r"\1<redacted>\3",
-                out,
-            )
-            secrets.extend([parts.password, urllib.parse.unquote(parts.password)])
-        for key, val in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
-            if key.lower() in _SENSITIVE_DSN_PARAMS and val:
-                out = re.sub(
-                    rf"(?i)({re.escape(key)}=)([^&\s'\"]+)",
-                    r"\1<redacted>",
-                    out,
-                )
-                secrets.extend(
-                    [val, urllib.parse.unquote(val), urllib.parse.quote(val, safe="")]
-                )
-        for secret in sorted(set(secrets), key=len, reverse=True):
-            if len(secret) >= 4:
-                out = out.replace(secret, "<redacted>")
-    except ValueError:
-        pass
-    return out
-
-
-def _validate_postgres_dsn(dsn: str) -> str:
-    cleaned = (dsn or "").strip()
-    if not cleaned:
-        raise ValueError("Postgres DSN must not be empty")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise ValueError("Invalid Postgres DSN: must not contain whitespace or control chars")
-    try:
-        parts = urllib.parse.urlsplit(cleaned)
-        _ = parts.port
-    except ValueError:
-        raise ValueError("Invalid Postgres DSN") from None
-    scheme = parts.scheme.lower()
-    if scheme not in ("postgresql", "postgres"):
-        raise ValueError(
-            f"Invalid Postgres DSN scheme {scheme!r}: expected postgresql or postgres"
-        )
-    if not parts.hostname:
-        raise ValueError(f"Invalid Postgres DSN {_redact_dsn(cleaned)}: missing hostname")
-    return cleaned
+_SENSITIVE_DSN_PARAMS = SENSITIVE_DSN_PARAMS
+_redact_dsn = redact_dsn
+_scrub_dsn = scrub_dsn
+_validate_postgres_dsn = validate_postgres_dsn
 
 
 def _format_vector_literal(vec: Any, *, expected_dim: int | None = None) -> str:
@@ -377,6 +320,56 @@ def _pg_visibility_sql(
     return _to_pg_placeholders(sql), params
 
 
+class _PooledTxLock:
+    """Reentrant write lock that binds one pooled Postgres connection for its outermost span."""
+
+    def __init__(self, store: PostgresMemoryStore) -> None:
+        self._store = store
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._conn: Any = None
+        self._owns_conn = False
+
+    def __enter__(self) -> _PooledTxLock:
+        self._rlock.acquire()
+        if self._depth == 0:
+            if self._store._closed:
+                self._rlock.release()
+                raise RuntimeError("PostgresMemoryStore is closed")
+            existing = getattr(self._store._tx_local, "conn", None)
+            if existing is not None:
+                self._conn = existing
+                self._owns_conn = False
+            else:
+                try:
+                    self._conn = self._store.pool.acquire()
+                except BaseException:
+                    self._rlock.release()
+                    raise
+                self._store._tx_local.conn = self._conn
+                self._owns_conn = True
+        self._depth += 1
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        _tb: Any,
+    ) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            conn = self._conn
+            owns = self._owns_conn
+            self._conn = None
+            self._owns_conn = False
+            if owns and conn is not None:
+                self._store._tx_local.conn = None
+                broken = exc is not None and is_connection_error(exc)
+                self._store.pool.release(conn, broken=broken)
+        self._rlock.release()
+
+
 class PostgresMemoryStore(PostgresOpsMixin):
     """Optional Postgres + pgvector implementation of StorageBackend."""
 
@@ -388,30 +381,29 @@ class PostgresMemoryStore(PostgresOpsMixin):
         connect_fn: Callable[[str], Any] | None = None,
         init_schema: bool = False,
         vector_dim: int = 384,
+        pool_max_size: int = 10,
+        pool_timeout_s: float = 30.0,
     ) -> None:
         self.vector_dim = _validate_vector_dim(vector_dim)
         validated = _validate_postgres_dsn(dsn)
         self._dsn = validated
         self._safe_dsn = _redact_dsn(validated)
         self.embeddings = embeddings
-        self._lock = threading.RLock()
+        self._tx_local = threading.local()
         self._closed = False
-        if connect_fn is None:
-            try:
-                psycopg = importlib.import_module("psycopg")
-            except ModuleNotFoundError:
-                raise RuntimeError(
-                    "Postgres backend requires optional package 'psycopg' "
-                    "(pip install 'psycopg[binary]')"
-                ) from None
-            connector: Callable[[str], Any] = psycopg.connect
-        else:
-            connector = connect_fn
-        try:
-            self._conn = connector(validated)
-        except Exception as exc:  # noqa: BLE001 - never leak DSN password on connect failure
-            msg = _scrub_dsn(f"{type(exc).__name__}: {exc}", validated)
-            raise RuntimeError(f"Could not connect to Postgres {self._safe_dsn} ({msg})") from None
+        self._close_lock = threading.Lock()
+        self.pool = PostgresConnectionPool(
+            validated,
+            connect_fn=connect_fn,
+            max_size=pool_max_size,
+            timeout_s=pool_timeout_s,
+        )
+        self._lock = _PooledTxLock(self)
+        # Warm one connection eagerly so bad credentials/DSN fail fast on startup and single-conn
+        # unit-test harnesses keep self._conn populated.
+        first_conn = self.pool.acquire()
+        self._conn = first_conn
+        self.pool.release(first_conn)
         if init_schema:
             self.init_schema()
 
@@ -422,31 +414,69 @@ class PostgresMemoryStore(PostgresOpsMixin):
         if self._closed:
             raise RuntimeError("PostgresMemoryStore is closed")
 
-    def _execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+    def _active_conn(self) -> Any:
         self._ensure_open()
-        cur = self._conn.cursor()
+        conn = getattr(self._tx_local, "conn", None)
+        return conn if conn is not None else self._conn
+
+    @contextmanager
+    def _acquire_read_conn(self) -> Iterator[Any]:
+        """Borrow a pooled connection for read-only queries without blocking on the write lock."""
+        self._ensure_open()
+        existing = getattr(self._tx_local, "conn", None)
+        if existing is not None:
+            yield existing
+            return
+        with self.pool.connection() as conn:
+            self._tx_local.conn = conn
+            try:
+                yield conn
+            finally:
+                self._tx_local.conn = None
+
+    def _execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        conn = self._active_conn()
+        cur = conn.cursor()
         cur.execute(sql, tuple(params))
         return cur
 
     def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-        cur = self._execute(sql, params)
-        rows = cur.fetchall()
-        desc = getattr(cur, "description", None)
-        return [_row_to_dict(r, desc) for r in rows]
+        self._ensure_open()
+        if getattr(self._tx_local, "conn", None) is not None:
+            cur = self._execute(sql, params)
+            rows = cur.fetchall()
+            desc = getattr(cur, "description", None)
+            return [_row_to_dict(r, desc) for r in rows]
+        with self.pool.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+            desc = getattr(cur, "description", None)
+            return [_row_to_dict(r, desc) for r in rows]
 
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
-        cur = self._execute(sql, params)
-        row = cur.fetchone()
-        if row is None:
-            return None
-        return _row_to_dict(row, getattr(cur, "description", None))
+        self._ensure_open()
+        if getattr(self._tx_local, "conn", None) is not None:
+            cur = self._execute(sql, params)
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return _row_to_dict(row, getattr(cur, "description", None))
+        with self.pool.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return _row_to_dict(row, getattr(cur, "description", None))
 
     def _commit(self) -> None:
-        self._conn.commit()
+        self._active_conn().commit()
 
     def _rollback(self) -> None:
         try:
-            self._conn.rollback()
+            conn = getattr(self._tx_local, "conn", None) or self._conn
+            conn.rollback()
         except Exception:  # noqa: BLE001 - best-effort rollback
             log.debug("Postgres rollback failed", exc_info=True)
 
@@ -466,14 +496,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
                 raise
 
     def close(self) -> None:
-        with self._lock:
+        with self._close_lock:
             if self._closed:
                 return
             self._closed = True
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001 - best-effort close
-                log.debug("Postgres close failed", exc_info=True)
+        self.pool.close()
 
     def _can_view(self, row: dict[str, Any], viewer: str | None, client_id: str) -> bool:
         vis = scope_for(viewer, client_id)
@@ -597,6 +624,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
         write_scope: WriteScope | None = None,
         principal: str | None = None,
         _inherited_entity_ids: Sequence[str] = (),
+        _commit: bool = True,
     ) -> dict[str, Any]:
         from recallkeeper_mcp.store import FUTURE_CREATED_AT_SLACK
 
@@ -703,7 +731,8 @@ class PostgresMemoryStore(PostgresOpsMixin):
                             sens = old_sens
                             sens_source = "inherited"
                     else:
-                        self._commit()
+                        if _commit:
+                            self._commit()
                         return {
                             "id": existing["id"],
                             "duplicate": True,
@@ -764,9 +793,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
                         "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                         [memory_id, str(eid), "inherited", ts],
                     )
-                self._commit()
+                if _commit:
+                    self._commit()
             except Exception:
-                self._rollback()
+                if _commit:
+                    self._rollback()
                 raise
         all_entities = list(dict.fromkeys([*resolved_entities, *(str(e) for e in _inherited_entity_ids)]))
         return {
@@ -940,7 +971,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
         qvec: Any = None
         if self.embeddings.enabled and query.strip():
             qvec = self.embeddings.embed_one(query)
-        with self._lock:
+        with self._acquire_read_conn():
             if entity and entity.strip():
                 resolved_eid = self._resolve_entity_id(entity)
                 if resolved_eid is None or not self._can_view_entity(
@@ -1039,7 +1070,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
             params.append(normalize_created_at(since))
         sql += " ORDER BY m.created_at DESC, m.id LIMIT %s"
         params.append(k)
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall(sql, params)
         return [self._memory_item(r) for r in rows]
 
@@ -1049,7 +1080,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
         viewer: str | None = None,
         client_id: str = "fleet",
     ) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._acquire_read_conn():
             start = self._fetchone("SELECT * FROM memories WHERE id = %s", [memory_id])
             if start is None or not self._can_view(start, viewer, client_id):
                 raise ValueError(f"Memory not found: {memory_id}")
@@ -1087,7 +1118,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
 
     def stats(self, viewer: str | None = None, client_id: str = "fleet") -> dict[str, Any]:
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id, report=True)
-        with self._lock:
+        with self._acquire_read_conn():
             row = self._fetchone(
                 "SELECT COUNT(*) AS total, "
                 "COUNT(*) FILTER (WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL) AS active "
@@ -1203,7 +1234,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
         return event
 
     def verify_audit_chain(self) -> dict[str, Any]:
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall("SELECT * FROM access_audit_log ORDER BY seq ASC")
         prev = GENESIS_HASH
         for row in rows:

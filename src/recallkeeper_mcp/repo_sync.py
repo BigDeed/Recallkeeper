@@ -17,6 +17,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import stat
@@ -27,7 +28,7 @@ from typing import Any
 from recallkeeper_mcp.ingest import value_change
 from recallkeeper_mcp.scopes import WriteScope, parse_project, parse_team
 from recallkeeper_mcp.secrets_guard import SecretFound, check_no_secrets
-from recallkeeper_mcp.store import MemoryStore, content_hash
+from recallkeeper_mcp.store import content_hash
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_ENTRY_CHARS = 4000
@@ -444,9 +445,29 @@ def _discover_files(root: Path, resolved_root: Path) -> tuple[list[tuple[Path, s
     return [found[k] for k in sorted(found)], errors
 
 
+def _is_pg_store(store: Any) -> bool:
+    return (
+        getattr(store, "db_path", None) is None
+        and hasattr(store, "_fetchone")
+        and hasattr(store, "_fetchall")
+    )
+
+
 def _find_active_by_source_ref(
-    store: MemoryStore, source_ref: str, write_scope: WriteScope
+    store: Any, source_ref: str, write_scope: WriteScope
 ) -> dict[str, Any] | None:
+    if _is_pg_store(store):
+        lock = getattr(store, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            row = store._fetchone(
+                "SELECT id, content, kind, content_hash, provenance, legal_hold, scope, scope_key "
+                "FROM memories "
+                "WHERE source_ref = %s AND forgotten_at IS NULL AND superseded_by IS NULL "
+                "AND scope = %s AND COALESCE(scope_key, '') = %s "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                [source_ref, write_scope.scope, write_scope.key or ""],
+            )
+        return dict(row) if row is not None else None
     with store._read_scope():
         row = store._conn.execute(
             "SELECT id, content, kind, content_hash, provenance, legal_hold, scope, scope_key "
@@ -496,10 +517,23 @@ def _topic_tokens(text: str) -> frozenset[str]:
 
 
 def _find_active_by_file_prefix(
-    store: MemoryStore, rel_posix: str, write_scope: WriteScope
+    store: Any, rel_posix: str, write_scope: WriteScope
 ) -> list[dict[str, Any]]:
     prefix = f"repo:{rel_posix}"
     escaped = (prefix + "#").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    if _is_pg_store(store):
+        lock = getattr(store, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            rows = store._fetchall(
+                "SELECT id, content, kind, content_hash, provenance, legal_hold, source_ref "
+                "FROM memories "
+                "WHERE (source_ref = %s OR source_ref LIKE %s ESCAPE '\\') "
+                "AND forgotten_at IS NULL AND superseded_by IS NULL "
+                "AND scope = %s AND COALESCE(scope_key, '') = %s "
+                "ORDER BY created_at DESC, id DESC",
+                [prefix, escaped, write_scope.scope, write_scope.key or ""],
+            )
+        return [dict(r) for r in rows]
     with store._read_scope():
         rows = store._conn.execute(
             "SELECT id, content, kind, content_hash, provenance, legal_hold, source_ref "
@@ -514,20 +548,32 @@ def _find_active_by_file_prefix(
 
 
 def _detect_conflicts(
-    store: MemoryStore,
+    store: Any,
     write_scope: WriteScope,
     pending_upserts: dict[str, dict[str, Any]],
     pending_retired_ids: set[str],
 ) -> list[dict[str, Any]]:
-    with store._read_scope():
-        rows = store._conn.execute(
-            "SELECT id, content, subject, source_ref, kind, note, content_hash "
-            "FROM memories "
-            "WHERE forgotten_at IS NULL AND superseded_by IS NULL "
-            "AND scope = ? AND COALESCE(scope_key, '') = ? "
-            "ORDER BY created_at ASC, id ASC",
-            (write_scope.scope, write_scope.key or ""),
-        ).fetchall()
+    if _is_pg_store(store):
+        lock = getattr(store, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            rows = store._fetchall(
+                "SELECT id, content, subject, source_ref, kind, note, content_hash "
+                "FROM memories "
+                "WHERE forgotten_at IS NULL AND superseded_by IS NULL "
+                "AND scope = %s AND COALESCE(scope_key, '') = %s "
+                "ORDER BY created_at ASC, id ASC",
+                [write_scope.scope, write_scope.key or ""],
+            )
+    else:
+        with store._read_scope():
+            rows = store._conn.execute(
+                "SELECT id, content, subject, source_ref, kind, note, content_hash "
+                "FROM memories "
+                "WHERE forgotten_at IS NULL AND superseded_by IS NULL "
+                "AND scope = ? AND COALESCE(scope_key, '') = ? "
+                "ORDER BY created_at ASC, id ASC",
+                (write_scope.scope, write_scope.key or ""),
+            ).fetchall()
     active: dict[str, dict[str, Any]] = {}
     for row in rows:
         item = dict(row)
@@ -593,7 +639,7 @@ def _detect_conflicts(
 
     candidate_pairs: set[tuple[int, int]] = set()
     for idxs in subj_index.values():
-        if len(idxs) > 1:
+        if 1 < len(idxs) <= 64:
             for i in range(len(idxs)):
                 for j in range(i + 1, len(idxs)):
                     candidate_pairs.add((idxs[i], idxs[j]))
@@ -619,7 +665,7 @@ def _detect_conflicts(
 
 
 def sync_repo(
-    store: MemoryStore,
+    store: Any,
     repo_path: str | Path,
     *,
     project: str | None = None,

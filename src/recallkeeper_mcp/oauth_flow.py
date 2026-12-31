@@ -47,7 +47,12 @@ from recallkeeper_mcp.oauth_config import (
     redirect_allowed,
     redirect_patterns,
 )
-from recallkeeper_mcp.oauth_store import OAuthLimit, OAuthStore
+from recallkeeper_mcp.oauth_store import (
+    OAuthLimit,
+    OAuthStore,
+    PostgresOAuthStore,
+    is_postgres_url,
+)
 from recallkeeper_mcp.oidc_auth import (
     OidcVerifier,
     _validate_endpoint_url,
@@ -234,7 +239,7 @@ class OAuthService:
         self,
         *,
         static: FileTokenVerifier,
-        store: OAuthStore,
+        store: OAuthStore | PostgresOAuthStore,
         issuer: str,
         resource: str,
         patterns: tuple[str, ...],
@@ -750,6 +755,7 @@ def build_oauth_service(
     static: FileTokenVerifier,
     *,
     oidc_verifier: OidcVerifier | None = None,
+    oauth_store: OAuthStore | PostgresOAuthStore | None = None,
 ) -> OAuthService:
     """Validate public URLs and open the on-disk store. Raises OAuthConfigError when misconfigured."""
     if not (settings.oauth_issuer or "").strip():
@@ -791,12 +797,23 @@ def build_oauth_service(
         oidc_client_id = None
         oidc_redirect_uri = None
     prefixes = mount_prefixes(issuer, base_path)
-    store = OAuthStore(
-        settings.data_dir,
-        access_ttl=settings.oauth_access_ttl,
-        code_ttl=settings.oauth_code_ttl,
-        refresh_ttl=settings.oauth_refresh_ttl,
-    )
+    store: OAuthStore | PostgresOAuthStore
+    if oauth_store is not None:
+        store = oauth_store
+    elif is_postgres_url(settings.database_url):
+        store = PostgresOAuthStore(
+            str(settings.database_url).strip(),
+            access_ttl=settings.oauth_access_ttl,
+            code_ttl=settings.oauth_code_ttl,
+            refresh_ttl=settings.oauth_refresh_ttl,
+        )
+    else:
+        store = OAuthStore(
+            settings.data_dir,
+            access_ttl=settings.oauth_access_ttl,
+            code_ttl=settings.oauth_code_ttl,
+            refresh_ttl=settings.oauth_refresh_ttl,
+        )
     logger.info("OAuth sign-in enabled, issuer=%s", issuer)
     return OAuthService(
         static=static,

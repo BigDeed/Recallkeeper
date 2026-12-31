@@ -41,7 +41,15 @@ EXPECTED_TASKS = {
 }
 
 
-def _render_helm_template(text: str, *, include_secret: bool = False) -> str:
+def _render_helm_template(
+    text: str,
+    *,
+    include_secret: bool = False,
+    postgres_enabled: bool = False,
+    replica_count: int = 1,
+    pg_secret: str = "rk-pg",
+    pg_secret_key: str = "database-url",
+) -> str:
     """Resolve minimal Helm expressions in our chart templates for offline YAML parsing."""
     lines = text.splitlines()
     out: list[str] = []
@@ -54,12 +62,18 @@ def _render_helm_template(text: str, *, include_secret: bool = False) -> str:
         stripped = line.strip()
         if stripped.startswith("{{- if "):
             cond = stripped[len("{{- if ") : -len(" }}")].strip()
-            if "existingSecret" in cond and "createSecret" in cond:
+            if cond == "not .Values.postgres.enabled":
+                stack.append(not postgres_enabled)
+            elif cond == ".Values.postgres.enabled":
+                stack.append(postgres_enabled)
+            elif "existingSecret" in cond and "createSecret" in cond:
                 stack.append(include_secret)
             elif cond == ".Values.persistence.enabled":
                 stack.append(True)
             elif cond == "not .Values.persistence.enabled":
                 stack.append(False)
+            elif cond == 'not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATA_DIR")':
+                stack.append(True)
             elif cond in (".Values.resources", ".Values.persistence.storageClassName"):
                 stack.append(False)
             else:
@@ -78,7 +92,12 @@ def _render_helm_template(text: str, *, include_secret: bool = False) -> str:
             .replace("{{ default .Chart.Name .Values.nameOverride }}", "recallkeeper")
             .replace("{{ .Release.Name }}", "rk")
             .replace("{{ .Chart.AppVersion | quote }}", '"0.5.0"')
-            .replace("{{ .Values.replicaCount }}", "1")
+            .replace("{{ .Values.replicaCount }}", str(replica_count))
+            .replace(
+                '{{ required "postgres.existingSecret is required when postgres.enabled=true" .Values.postgres.existingSecret | quote }}',
+                f'"{pg_secret}"',
+            )
+            .replace("{{ .Values.postgres.secretKey | quote }}", f'"{pg_secret_key}"')
             .replace("{{ .Values.podSecurityContext.runAsNonRoot }}", "true")
             .replace("{{ .Values.podSecurityContext.runAsUser }}", "10001")
             .replace("{{ .Values.podSecurityContext.runAsGroup }}", "10001")

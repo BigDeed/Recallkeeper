@@ -724,6 +724,23 @@ def cmd_oauth_list(_args: argparse.Namespace) -> int:
 
 def cmd_oauth_revoke(args: argparse.Namespace) -> int:
     settings = load_settings()
+    if _is_postgres_url(settings):
+        from recallkeeper_mcp.oauth_store import PostgresOAuthStore
+
+        pg_store = PostgresOAuthStore(settings.database_url)
+        try:
+            try:
+                count = pg_store.revoke(args.target)
+            except ValueError:
+                print("recallkeeper: OAuth state is unreadable.", file=sys.stderr)
+                return 2
+        finally:
+            pg_store.close()
+        if count == 0:
+            print(f"recallkeeper: no active OAuth grant matches {args.target!r}.", file=sys.stderr)
+            return 2
+        print(f"Revoked {count} OAuth grant(s).")
+        return 0
     store = OAuthStore(settings.data_dir, create=False)
     if not store.path.is_file():
         print("recallkeeper: no OAuth grants.", file=sys.stderr)

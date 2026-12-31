@@ -10,9 +10,9 @@ import hashlib
 import json
 import logging
 import re
-import threading
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Protocol
@@ -66,9 +66,11 @@ _SUMMARY_BOT = "system"
 class _PgHost(Protocol):
     vector_dim: int
     embeddings: EmbeddingService
-    _lock: threading.RLock
+    @property
+    def _lock(self) -> AbstractContextManager[Any]: ...
     _closed: bool
 
+    def _acquire_read_conn(self) -> AbstractContextManager[Any]: ...
     def _ensure_open(self) -> None: ...
     def _execute(self, sql: str, params: Sequence[Any] = ()) -> Any: ...
     def _fetchone(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None: ...
@@ -122,6 +124,7 @@ class _PgHost(Protocol):
         write_scope: WriteScope | None = None,
         principal: str | None = None,
         _inherited_entity_ids: Sequence[str] = (),
+        _commit: bool = True,
     ) -> dict[str, Any]: ...
     def recall(
         self,
@@ -281,16 +284,15 @@ class PostgresOpsMixin:
     def probe_ready(self: _PgHost) -> bool:
         if self._closed:
             return False
-        with self._lock:
-            try:
+        try:
+            with self._acquire_read_conn():
                 row = self._fetchone("SELECT 1 AS ok")
                 return row is not None
-            except Exception:  # noqa: BLE001 - readiness probe reports unhealthy cleanly
-                self._rollback()
-                return False
+        except Exception:  # noqa: BLE001 - readiness probe reports unhealthy cleanly
+            return False
 
     def metrics_gauges(self: _PgHost) -> tuple[int, int]:
-        with self._lock:
+        with self._acquire_read_conn():
             row = self._fetchone(
                 "SELECT "
                 "COUNT(*) FILTER (WHERE forgotten_at IS NULL) AS active, "
@@ -302,7 +304,7 @@ class PostgresOpsMixin:
         return (int(row.get("active") or 0), int(row.get("missing") or 0))
 
     def unregistered_author_count(self: _PgHost) -> int:
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall("SELECT DISTINCT source_bot FROM memories")
         return sum(1 for r in rows if canonical_bot(str(r.get("source_bot") or "")) is None)
 
@@ -354,7 +356,7 @@ class PostgresOpsMixin:
         self: _PgHost, viewer: str | None = None, client_id: str = "fleet"
     ) -> list[dict[str, Any]]:
         vis_sql, vis_params = _vis_sql(viewer, client_id, report=True)
-        with self._lock:
+        with self._acquire_read_conn():
             allowed = (
                 None if client_id == FLEET_CLIENT_ID else self._visible_entity_ids(viewer, client_id)
             )
@@ -491,7 +493,7 @@ class PostgresOpsMixin:
     ) -> dict[str, Any]:
         k = max(1, min(int(limit), 100))
         vis_sql, vis_params = _vis_sql(viewer, client_id)
-        with self._lock:
+        with self._acquire_read_conn():
             eid = self._resolve_entity_id(entity)
             if eid is None or not self._can_view_entity(eid, viewer, client_id):
                 raise ValueError(f"Unknown entity {entity!r}")
@@ -548,7 +550,7 @@ class PostgresOpsMixin:
             where += " AND m.superseded_by IS NULL"
         params: list[Any] = []
         match = "all"
-        with self._lock:
+        with self._acquire_read_conn():
             if subject and subject.strip():
                 eid = self._resolve_entity_id(subject)
                 if eid is not None:
@@ -633,7 +635,7 @@ class PostgresOpsMixin:
             disputed = False
             dispute_note: str | None = None
             if "review_cards" not in denied:
-                with self._lock:
+                with self._acquire_read_conn():
                     flags = self._fetchall(
                         "SELECT id, memory_ids, summary FROM pending_review "
                         "WHERE status = 'pending' AND flag_type = 'conflict'"
@@ -777,7 +779,7 @@ class PostgresOpsMixin:
         unresolved_ids: set[str] = set()
         has_review_card = False
 
-        with self._lock:
+        with self._acquire_read_conn():
             vis_sql, vis_params = _vis_sql(viewer, client_id)
             if "decisions" not in denied:
                 with call_scope(project=clean_proj):
@@ -1027,7 +1029,7 @@ class PostgresOpsMixin:
         client_id: str = "fleet",
     ) -> dict[str, Any]:
         k = max(1, min(int(limit), 200))
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall("SELECT * FROM pending_review ORDER BY id DESC")
             last_run = self._fetchone("SELECT * FROM audit_runs ORDER BY id DESC LIMIT 1")
         items: list[dict[str, Any]] = []
@@ -1110,7 +1112,7 @@ class PostgresOpsMixin:
         with_last_run: bool = True,
     ) -> dict[str, Any]:
         k = max(1, min(int(limit), _MAX_CARDS))
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall(
                 "SELECT * FROM pending_review WHERE status = 'pending' ORDER BY id ASC"
             )
@@ -1228,6 +1230,7 @@ class PostgresOpsMixin:
                         sensitivity=str(base.get("sensitivity") or "normal"),
                         client_id=client_id,
                         write_scope=WriteScope.from_row(base),
+                        _commit=False,
                     )
                     winner_id = str(created["id"])
                 for rr in retire_rows:
@@ -1355,7 +1358,7 @@ class PostgresOpsMixin:
         client_id: str = "fleet",
     ) -> dict[str, Any]:
         cap = max(1, min(int(limit), _RECEIPTS_MAX))
-        with self._lock:
+        with self._acquire_read_conn():
             if kind is not None and kind.strip():
                 rows = self._fetchall(
                     "SELECT * FROM auto_changes WHERE kind = %s ORDER BY id DESC", [kind.strip()]
@@ -1593,7 +1596,7 @@ class PostgresOpsMixin:
             clauses.append("principal = %s")
             params.append(principal.strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock:
+        with self._acquire_read_conn():
             rows = self._fetchall(
                 f"SELECT * FROM access_audit_log {where} ORDER BY seq DESC LIMIT %s",
                 [*params, capped],
@@ -1669,7 +1672,7 @@ class PostgresOpsMixin:
 
     def count_expired_due(self: _PgHost, now: str | None = None) -> int:
         stamp = now or utc_now_iso()
-        with self._lock:
+        with self._acquire_read_conn():
             row = self._fetchone(
                 "SELECT COUNT(*) AS cnt FROM memories "
                 "WHERE forgotten_at IS NULL AND legal_hold = 0 "
@@ -1732,13 +1735,13 @@ class PostgresOpsMixin:
                     if day is None:
                         continue
                     is_note = bool(row.get("note"))
-                    if note_cutoff is not None and is_note and day < note_cutoff:
+                    if note_cutoff is not None and is_note and day <= note_cutoff:
                         note_ids.append(str(row["id"]))
                     elif (
                         event_cutoff is not None
                         and not is_note
                         and str(row.get("kind") or "") == "event"
-                        and day < event_cutoff
+                        and day <= event_cutoff
                     ):
                         event_ids.append(str(row["id"]))
                 if not dry_run:

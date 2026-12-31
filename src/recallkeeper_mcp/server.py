@@ -59,7 +59,8 @@ from recallkeeper_mcp.secrets_guard import SecretFound
 from recallkeeper_mcp.config import Settings, env, load_settings, owner_name
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.metrics import MetricsRegistry
-from recallkeeper_mcp.rate_limit import RateLimitMiddleware
+from recallkeeper_mcp.oauth_store import is_postgres_url
+from recallkeeper_mcp.rate_limit import PostgresRateLimitBackend, RateLimitMiddleware
 from recallkeeper_mcp.scheduler import start_scheduler
 from recallkeeper_mcp.migrations import SchemaVersionError
 from recallkeeper_mcp.bubbles import DEFAULT_BUDGET
@@ -278,6 +279,7 @@ def create_mcp_server(
         transport_security=_transport_security(settings),
     )
     if oauth_service is not None:
+        setattr(mcp, "_recallkeeper_oauth_store", oauth_service.store)
         register_oauth_routes(mcp, oauth_service)
         install_resource_metadata(mcp, oauth_service)
     return _register_tools(mcp, settings, store, token_verifier)
@@ -1476,27 +1478,46 @@ def build_stdio_app(settings: Settings | None = None) -> tuple[FastMCP, Settings
     return create_mcp_server(cfg, store, stdio=True), cfg
 
 
-def build_http_app(mcp: FastMCP, settings: Settings, store: StorageBackend) -> Any:
+def build_http_app(
+    mcp: FastMCP,
+    settings: Settings,
+    store: StorageBackend,
+    *,
+    rate_limit_backend: PostgresRateLimitBackend | None = None,
+) -> Any:
     """Build the ASGI app: rate limiting plus a process-level shutdown that checkpoints the WAL
     and closes the store. uvicorn runs the app lifespan shutdown on SIGTERM."""
     app = mcp.streamable_http_app()
     metrics = getattr(mcp, "_recallkeeper_metrics", None)
+    owned_rl: PostgresRateLimitBackend | None = None
+    active_rl = rate_limit_backend
+    if active_rl is None and is_postgres_url(settings.database_url):
+        owned_rl = PostgresRateLimitBackend(str(settings.database_url).strip())
+        active_rl = owned_rl
     app.add_middleware(
         RateLimitMiddleware,
         max_per_minute=settings.rate_limit_per_minute,
         trust_proxy=settings.trust_proxy,
+        backend=active_rl,
         on_rate_limited=metrics.record_rate_limited if metrics is not None else None,
         on_auth_failure=metrics.record_auth_failure if metrics is not None else None,
     )
 
     original = app.router.lifespan_context
+    oauth_store = getattr(mcp, "_recallkeeper_oauth_store", None)
 
     @asynccontextmanager
     async def lifespan(inner_app: Any) -> AsyncIterator[Any]:
-        async with _background_work(store, settings):
-            # The original lifespan starts the MCP session manager; keep it inside.
-            async with original(inner_app) as state:
-                yield state
+        try:
+            async with _background_work(store, settings):
+                # The original lifespan starts the MCP session manager; keep it inside.
+                async with original(inner_app) as state:
+                    yield state
+        finally:
+            if owned_rl is not None:
+                owned_rl.close()
+            if oauth_store is not None and hasattr(oauth_store, "close"):
+                oauth_store.close()
 
     app.router.lifespan_context = lifespan
     return app

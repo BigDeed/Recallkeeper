@@ -72,6 +72,14 @@ class _FakePgBackend:
         self.calls.append(("review_cards", (), kwargs))
         return {"cards": [], "pending_cards": 1, "last_run": None}
 
+    def count_expired_due(self, now: str | None = None) -> int:
+        self.calls.append(("count_expired_due", (now,), {}))
+        return 2
+
+    def expire_due(self, now: str | None = None) -> int:
+        self.calls.append(("expire_due", (now,), {}))
+        return 3
+
     def _hold_write_lock(self) -> Any:
         raise AssertionError("SQLite _hold_write_lock must not be called for non-SQLite backend")
 
@@ -193,3 +201,46 @@ def test_scheduler_non_sqlite_skips_backup_and_write_lock(
     assert audit_out == {"flags_added": 0}
     assert sent == [(("https://hooks.slack.com/services/T/B/X", 1), {"console_url": None})]
     assert [name for name, _, _ in pg.calls] == ["run_audit", "review_cards"]
+
+
+def test_upkeep_non_sqlite_skips_sqlite_jobs_without_errors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from recallkeeper_mcp.upkeep import run_upkeep
+
+    pg = _FakePgBackend()
+    monkeypatch.setenv("RECALLKEEPER_RETENTION_NOTE_DAYS", "30")
+    monkeypatch.delenv("RECALLKEEPER_RETENTION_EVENT_DAYS", raising=False)
+    caplog.set_level(logging.ERROR)
+
+    dry = run_upkeep(pg, now="2026-06-01T00:00:00+00:00", dry_run=True)
+    assert dry == {
+        "expired": {"dry_run": True, "would_forget": 2},
+        "summaries": {"skipped": "postgres"},
+        "owner_updates": {"skipped": "postgres"},
+        "auto_close": {"skipped": "postgres"},
+        "entities": {"skipped": "postgres"},
+        "retention": {"dry_run": True, "notes_retired": 0, "events_retired": 0, "total": 0},
+    }
+
+    live = run_upkeep(pg, now="2026-06-01T00:00:00+00:00", dry_run=False)
+    assert live == {
+        "expired": {"forgotten": 3},
+        "summaries": {"skipped": "postgres"},
+        "owner_updates": {"skipped": "postgres"},
+        "auto_close": {"skipped": "postgres"},
+        "entities": {"skipped": "postgres"},
+        "retention": {"dry_run": False, "notes_retired": 0, "events_retired": 0, "total": 0},
+    }
+
+    assert caplog.records == []
+    assert [name for name, _, _ in pg.calls] == [
+        "count_expired_due",
+        "apply_retention_policy",
+        "expire_due",
+        "apply_retention_policy",
+    ]
+    assert pg.calls[1][2] == {"note_days": 30, "event_days": None, "dry_run": True}
+    assert pg.calls[3][2] == {"note_days": 30, "event_days": None, "dry_run": False}
