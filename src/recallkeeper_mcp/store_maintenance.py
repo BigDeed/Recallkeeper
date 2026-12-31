@@ -759,6 +759,28 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             )
         return ids
 
+    def database_present(self) -> bool:
+        """Whether the backing SQLite database file exists (or is in-memory)."""
+        from recallkeeper_mcp import dbguard
+
+        return not dbguard.database_missing(self.db_path)
+
+    def probe_ready(self) -> bool:
+        """Lightweight readiness probe against the SQLite connection."""
+        with self._read_scope():
+            row = self._conn.execute("SELECT 1").fetchone()
+        return row is not None and int(row[0]) == 1
+
+    def metrics_gauges(self) -> tuple[int, int]:
+        """Return `(active_not_forgotten, embeddings_missing)` counts for Prometheus gauges."""
+        with self._read_scope():
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE forgotten_at IS NULL"
+            ).fetchone()
+            total = int(row[0]) if row is not None else 0
+            missing = self._count_missing_embeddings()
+        return total, missing
+
     def backup_to(self, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self._hold_write_lock():

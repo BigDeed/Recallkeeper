@@ -247,6 +247,9 @@ class _PgCursor:
         if "SELECT COUNT(*) AS cnt FROM memory_entities me JOIN memories m" in norm:
             self._rows = [{"cnt": len(self._state.memory_entities)}]
             return
+        if norm.startswith("SELECT * FROM pending_review") or norm.startswith("SELECT id, memory_ids, summary FROM pending_review"):
+            self._rows = []
+            return
         raise AssertionError(f"Unexpected SQL: {norm}")
 
     def fetchone(self) -> dict[str, Any] | None:

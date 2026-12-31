@@ -78,13 +78,105 @@ def _install_token_policies(settings: Any) -> None:
         logging.getLogger(__name__).warning("Token policies not loaded (%s)", type(exc).__name__)
 
 
+def _is_postgres_url(settings: Any) -> bool:
+    raw = (getattr(settings, "database_url", None) or "").strip().lower()
+    return raw.startswith(("postgresql:", "postgres:"))
+
+
+def _is_sqlite_settings(settings: Any) -> bool:
+    raw = (getattr(settings, "database_url", None) or "").strip().lower()
+    return not raw or raw.startswith("sqlite:")
+
+
+def _sqlite_guard_path(settings: Any) -> Path | None:
+    raw = (getattr(settings, "database_url", None) or "").strip()
+    if not raw:
+        return settings.db_path
+    if not raw.lower().startswith("sqlite:"):
+        return None
+    from recallkeeper_mcp.storage_backend import _sqlite_path_from_url
+
+    target = _sqlite_path_from_url(raw, settings.db_path)
+    return None if str(target) == ":memory:" else target
+
+
+def _open_cli_store(
+    settings: Any,
+    embeddings: EmbeddingService,
+    *,
+    allow_create: bool = True,
+    migrate: bool = True,
+) -> Any:
+    """Open the configured storage backend, running dbguard only for SQLite URLs."""
+    from recallkeeper_mcp.dbguard import check_database
+    from recallkeeper_mcp.storage_backend import _sqlite_path_from_url, open_storage_backend
+
+    raw_url = (getattr(settings, "database_url", None) or "").strip()
+    if not raw_url or raw_url.lower().startswith("sqlite:"):
+        target = _sqlite_path_from_url(raw_url, settings.db_path) if raw_url else settings.db_path
+        if str(target) != ":memory:":
+            check_database(target)
+        return MemoryStore(
+            target,
+            embeddings,
+            recall_floor=settings.recall_floor,
+            migrate=migrate,
+            allow_create=allow_create,
+        )
+    return open_storage_backend(
+        settings,
+        embeddings,
+        allow_create=allow_create,
+        migrate=migrate,
+    )
+
+
+def _run_pg_upkeep(store: Any, *, dry_run: bool) -> dict[str, Any]:
+    """Run Postgres-supported upkeep jobs without touching SQLite-only internals."""
+    from recallkeeper_mcp.config import env
+
+    out: dict[str, Any] = {}
+    jobs: list[tuple[str, Any]] = [
+        (
+            "expired",
+            (lambda: {"dry_run": True, "would_forget": store.count_expired_due()})
+            if dry_run
+            else (lambda: {"forgotten": store.expire_due()}),
+        ),
+    ]
+    note_raw = env("RETENTION_NOTE_DAYS")
+    event_raw = env("RETENTION_EVENT_DAYS")
+    if (note_raw and note_raw.strip()) or (event_raw and event_raw.strip()):
+        from recallkeeper_mcp.compliance import apply_retention_policy
+        from recallkeeper_mcp.upkeep import _parse_retention_days
+
+        jobs.append((
+            "retention",
+            lambda: apply_retention_policy(
+                store,
+                note_max_days=_parse_retention_days("RETENTION_NOTE_DAYS"),
+                event_max_days=_parse_retention_days("RETENTION_EVENT_DAYS"),
+                dry_run=dry_run,
+            ),
+        ))
+    for name, fn in jobs:
+        try:
+            out[name] = fn()
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).error("upkeep job %s failed (%s)", name, type(exc).__name__)
+            out[name] = {"error": type(exc).__name__}
+    return out
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
 
     settings = load_settings()
     _install_token_policies(settings)
     # The audit reads stored vectors, so it does not need to load the embedding model.
-    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=True, migrate=False
+    )
     try:
         result = store.run_audit(trigger=args.trigger)
     finally:
@@ -103,7 +195,7 @@ def cmd_backfill_embeddings(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    store = MemoryStore(settings.db_path, embeddings, recall_floor=settings.recall_floor, migrate=False)
+    store = _open_cli_store(settings, embeddings, allow_create=True, migrate=False)
     try:
         counts = store.backfill_embeddings(limit=args.limit)
     finally:
@@ -146,10 +238,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     settings = load_settings()
     _install_token_policies(settings)
-    store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
-        migrate=False,
-    )
+    store = _open_cli_store(settings, EmbeddingService.create(), allow_create=True, migrate=False)
     try:
         res = ingest_file(
             store,
@@ -170,18 +259,18 @@ def cmd_ingest_inbox(args: argparse.Namespace) -> int:
     settings = load_settings()
     _install_token_policies(settings)
     inbox = Path(args.dir) if args.dir else settings.data_dir / "inbox"
-    store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
-        migrate=False,
-    )
+    store = _open_cli_store(settings, EmbeddingService.create(), allow_create=True, migrate=False)
     try:
         res = ingest_inbox(store, inbox, dry_run=args.dry_run)
         if not args.dry_run and not getattr(args, "no_upkeep", False):
             # The nightly upkeep (R3-b) rides on this nightly timer: summaries and other
             # automatic changes, each with a receipt.
-            from recallkeeper_mcp.upkeep import run_upkeep
+            if getattr(store, "db_path", None) is None:
+                res["upkeep"] = _run_pg_upkeep(store, dry_run=False)
+            else:
+                from recallkeeper_mcp.upkeep import run_upkeep
 
-            res["upkeep"] = run_upkeep(store)
+                res["upkeep"] = run_upkeep(store)
     finally:
         store.close()
     print(json.dumps(res))
@@ -206,12 +295,12 @@ def cmd_upkeep(args: argparse.Namespace) -> int:
         if preview
         else EmbeddingService.create()
     )
-    store = MemoryStore(
-        settings.db_path, emb, recall_floor=settings.recall_floor,
-        migrate=False,
-    )
+    store = _open_cli_store(settings, emb, allow_create=True, migrate=False)
     try:
-        res = run_upkeep(store, dry_run=preview)
+        if getattr(store, "db_path", None) is None:
+            res = _run_pg_upkeep(store, dry_run=preview)
+        else:
+            res = run_upkeep(store, dry_run=preview)
     finally:
         store.close()
     print(json.dumps(res))
@@ -277,10 +366,7 @@ def cmd_export(_args: argparse.Namespace) -> int:
 
 def cmd_purge(args: argparse.Namespace) -> int:
     settings = load_settings()
-    store = MemoryStore(
-        settings.db_path, EmbeddingService.create(), recall_floor=settings.recall_floor,
-        migrate=False,
-    )
+    store = _open_cli_store(settings, EmbeddingService.create(), allow_create=True, migrate=False)
     try:
         result = store.hard_purge_detailed(args.id)
         if not result["purged"]:
@@ -299,7 +385,15 @@ def cmd_purge(args: argparse.Namespace) -> int:
 def cmd_restore(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.restore import main_restore
 
-    return main_restore(args, load_settings())
+    settings = load_settings()
+    if _is_postgres_url(settings):
+        print(
+            "recallkeeper: restore is only supported for SQLite databases; "
+            "use pg_restore for PostgreSQL.",
+            file=sys.stderr,
+        )
+        return 2
+    return main_restore(args, settings)
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
@@ -312,6 +406,13 @@ def cmd_backup(args: argparse.Namespace) -> int:
     from recallkeeper_mcp import dblock
 
     settings = load_settings()
+    if _is_postgres_url(settings):
+        print(
+            "recallkeeper: backup is only supported for SQLite databases; "
+            "use pg_dump for PostgreSQL.",
+            file=sys.stderr,
+        )
+        return 2
     db = settings.db_path
     if not db.is_file():
         print(f"recallkeeper: database file does not exist: {db}", file=sys.stderr)
@@ -644,7 +745,9 @@ def cmd_audit_log(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
 
     settings = load_settings()
-    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=True, migrate=False
+    )
     try:
         if args.verify:
             result = verify_audit_chain(store)
@@ -683,7 +786,9 @@ def cmd_legal_hold(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
 
     settings = load_settings()
-    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=True, migrate=False
+    )
     try:
         try:
             out = set_legal_hold(
@@ -712,7 +817,9 @@ def cmd_purge_subject(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
 
     settings = load_settings()
-    store = MemoryStore(settings.db_path, _E(model_name="unused", enabled=False), migrate=False)
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=True, migrate=False
+    )
     try:
         try:
             out = purge_subject(
@@ -745,7 +852,7 @@ def cmd_sync_repo(args: argparse.Namespace) -> int:
         return 2
     settings = load_settings()
     emb = _E(model_name="unused", enabled=False) if args.dry_run else EmbeddingService.create()
-    store = MemoryStore(settings.db_path, emb, recall_floor=settings.recall_floor, migrate=False)
+    store = _open_cli_store(settings, emb, allow_create=True, migrate=False)
     try:
         try:
             res = sync_repo(
@@ -830,6 +937,25 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.migrations import rollback_migration
 
     settings = load_settings()
+    if _is_postgres_url(settings):
+        if args.rollback is not None:
+            print(
+                "recallkeeper: migrate --rollback is only supported for SQLite databases.",
+                file=sys.stderr,
+            )
+            return 2
+        if args.status:
+            print("database: postgresql (schema managed by init_schema)")
+            return 0
+        store = _open_cli_store(
+            settings,
+            EmbeddingService(model_name="unused", enabled=False),
+            allow_create=True,
+            migrate=True,
+        )
+        store.close()
+        print("PostgreSQL schema initialized.")
+        return 0
     db = settings.db_path
     status = schema_status(db)
 
@@ -1241,16 +1367,19 @@ def main() -> None:
     mig.set_defaults(func=cmd_migrate)
 
     args = parser.parse_args()
+    cli_settings = load_settings()
     if args.command in DB_COMMANDS:
         from recallkeeper_mcp.dbguard import check_database
 
-        try:
-            check_database(load_settings().db_path)
-        except MissingDatabaseError as exc:
-            print(f"recallkeeper: {exc}", file=sys.stderr)
-            raise SystemExit(2) from None
-    if args.command not in GATE_EXEMPT:
-        code = _schema_gate(load_settings())
+        guard_path = _sqlite_guard_path(cli_settings)
+        if guard_path is not None:
+            try:
+                check_database(guard_path)
+            except MissingDatabaseError as exc:
+                print(f"recallkeeper: {exc}", file=sys.stderr)
+                raise SystemExit(2) from None
+    if args.command not in GATE_EXEMPT and _is_sqlite_settings(cli_settings):
+        code = _schema_gate(cli_settings)
         if code is not None:
             raise SystemExit(code)
     try:

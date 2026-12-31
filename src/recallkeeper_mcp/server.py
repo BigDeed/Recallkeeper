@@ -64,12 +64,12 @@ from recallkeeper_mcp.scheduler import start_scheduler
 from recallkeeper_mcp.migrations import SchemaVersionError
 from recallkeeper_mcp.bubbles import DEFAULT_BUDGET
 from recallkeeper_mcp.scopes import ScopeError, call_scope, parse_session, resolve_write_scope
-from recallkeeper_mcp.store import MemoryStore
+from recallkeeper_mcp.storage_backend import StorageBackend, _sqlite_path_from_url, open_storage_backend
 from recallkeeper_mcp.toolsets import ALL_TOOLS, TOOL_HINTS, ToolsetError
 
 logger = logging.getLogger(__name__)
 
-_store: MemoryStore | None = None
+_store: StorageBackend | None = None
 _settings: Settings | None = None
 _verifier: FileTokenVerifier | None = None
 _profile_reload_pending = False
@@ -109,7 +109,7 @@ async def _consume_pending_profile_reload_async() -> bool:
     return await anyio.to_thread.run_sync(consume_pending_profile_reload)
 
 
-def get_store() -> MemoryStore:
+def get_store() -> StorageBackend:
     if _store is None:
         raise RuntimeError("Memory store not initialized")
     return _store
@@ -214,7 +214,7 @@ def server_instructions(owner: str | None = None, tools: frozenset[str] | None =
 
 def create_mcp_server(
     settings: Settings,
-    store: MemoryStore,
+    store: StorageBackend,
     verifier: FileTokenVerifier | None = None,
     *,
     stdio: bool = False,
@@ -284,7 +284,7 @@ def create_mcp_server(
 
 
 @asynccontextmanager
-async def _background_work(store: MemoryStore, settings: Settings) -> AsyncIterator[None]:
+async def _background_work(store: StorageBackend, settings: Settings) -> AsyncIterator[None]:
     """Run the maintenance threads for the life of the process, then checkpoint and close."""
     scheduler = None
     try:
@@ -316,7 +316,7 @@ async def _background_work(store: MemoryStore, settings: Settings) -> AsyncItera
         store.close()
 
 
-def _stdio_mcp(settings: Settings, store: MemoryStore) -> FastMCP:
+def _stdio_mcp(settings: Settings, store: StorageBackend) -> FastMCP:
     @asynccontextmanager
     async def lifespan(_app: FastMCP) -> AsyncIterator[None]:
         # One stdio session is one process, so this runs once: start to client disconnect.
@@ -331,7 +331,7 @@ def _stdio_mcp(settings: Settings, store: MemoryStore) -> FastMCP:
 def _register_tools(
     mcp: FastMCP,
     settings: Settings,
-    store: MemoryStore,
+    store: Any,
     verifier: FileTokenVerifier | DualTokenVerifier | None,
 ) -> FastMCP:
 
@@ -646,7 +646,7 @@ def _register_tools(
             "embeddings_enabled": store.embeddings.enabled,
             # Checked on every call, so a database file deleted (or emptied) while running
             # shows up.
-            "database_present": not dbguard.database_missing(store.db_path),
+            "database_present": bool(store.database_present()),
         }
         header = request.headers.get("authorization", "")
         scheme, _, bearer = header.partition(" ")
@@ -677,33 +677,19 @@ def _register_tools(
         await _consume_pending_profile_reload_async()
         return JSONResponse({"ok": True, "version": __version__})
 
-    def _probe_db() -> bool:
-        with store._read_scope():
-            row = store._conn.execute("SELECT 1").fetchone()
-        return row is not None and int(row[0]) == 1
-
     async def readyz(_request: Request) -> JSONResponse:
         assert verifier is not None
         await _consume_pending_profile_reload_async()
         ready = False
-        if bool(verifier.healthy) and not dbguard.database_missing(store.db_path):
+        if bool(verifier.healthy) and bool(store.database_present()):
             try:
-                ready = bool(await _db_read(_probe_db))
+                ready = bool(await _db_read(store.probe_ready))
             except Exception:
                 ready = False
         return JSONResponse(
             {"ok": ready, "ready": ready, "version": __version__},
             status_code=200 if ready else 503,
         )
-
-    def _read_metrics_gauges() -> tuple[int, int]:
-        with store._read_scope():
-            row = store._conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE forgotten_at IS NULL"
-            ).fetchone()
-            total = int(row[0]) if row is not None else 0
-            missing = store._count_missing_embeddings()
-        return total, missing
 
     async def metrics_endpoint(request: Request) -> Response:
         assert verifier is not None
@@ -727,9 +713,9 @@ def _register_tools(
                 return JSONResponse({"error": "Forbidden"}, status_code=403)
         memories_total: int | None = None
         embeddings_missing: int | None = None
-        if not dbguard.database_missing(store.db_path):
+        if bool(store.database_present()):
             try:
-                memories_total, embeddings_missing = await _db_read(_read_metrics_gauges)
+                memories_total, embeddings_missing = await _db_read(store.metrics_gauges)
             except Exception:
                 memories_total = None
                 embeddings_missing = None
@@ -1380,20 +1366,26 @@ def _validate_bounded_text(content: str, settings: Settings, *, allow_empty: boo
         raise ValueError(f"content exceeds {settings.max_content_bytes} bytes")
 
 
-def _open_store(cfg: Settings) -> MemoryStore:
+def _open_store(cfg: Settings) -> StorageBackend:
     global _store, _settings
-    # MemoryStore refuses a missing database in a used folder (dbguard). Check before the
-    # embedding model is built, so a refusal is quick.
-    dbguard.check_database(cfg.db_path)
+    raw_url = (cfg.database_url or "").strip()
+    if not raw_url:
+        # MemoryStore refuses a missing database in a used folder (dbguard). Check before
+        # the embedding model is built, so a refusal is quick.
+        dbguard.check_database(cfg.db_path)
+    elif raw_url.lower().startswith("sqlite:"):
+        sqlite_path = _sqlite_path_from_url(raw_url, cfg.db_path)
+        if str(sqlite_path) != ":memory:":
+            dbguard.check_database(sqlite_path)
     embeddings = EmbeddingService.create(allow_download=False)
-    store = MemoryStore(cfg.db_path, embeddings, recall_floor=cfg.recall_floor)
+    store = open_storage_backend(cfg, embeddings)
     _settings = cfg
     _store = store
     _warn_unregistered_authors(store)
     return store
 
 
-def _warn_unregistered_authors(store: MemoryStore) -> None:
+def _warn_unregistered_authors(store: StorageBackend) -> None:
     """Say so when stored memories were written by bots this install does not know.
 
     That is what an upgrade from a version with a built-in bot list looks like before the
@@ -1419,15 +1411,19 @@ def build_app(settings: Settings | None = None) -> tuple[FastMCP, Settings]:
     cfg = settings or load_settings()
     _ = cfg.tools  # an unknown toolset name stops here, before the database is opened
     _ = cfg.session_ttl_hours  # so does a bad RECALLKEEPER_SESSION_TTL_HOURS
-    store = _open_store(cfg)
     try:
         oidc_verifier = build_oidc_verifier(cfg)
     except ValueError as exc:
         raise OAuthConfigError(str(exc)) from None
-    verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir, oidc_verifier=oidc_verifier)
-    install_policies(verifier.policies)
-    _verifier = verifier
-    mcp = create_mcp_server(cfg, store, verifier=verifier)
+    store = _open_store(cfg)
+    try:
+        verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir, oidc_verifier=oidc_verifier)
+        install_policies(verifier.policies)
+        _verifier = verifier
+        mcp = create_mcp_server(cfg, store, verifier=verifier)
+    except BaseException:
+        store.close()
+        raise
     return mcp, cfg
 
 
@@ -1480,7 +1476,7 @@ def build_stdio_app(settings: Settings | None = None) -> tuple[FastMCP, Settings
     return create_mcp_server(cfg, store, stdio=True), cfg
 
 
-def build_http_app(mcp: FastMCP, settings: Settings, store: MemoryStore) -> Any:
+def build_http_app(mcp: FastMCP, settings: Settings, store: StorageBackend) -> Any:
     """Build the ASGI app: rate limiting plus a process-level shutdown that checkpoints the WAL
     and closes the store. uvicorn runs the app lifespan shutdown on SIGTERM."""
     app = mcp.streamable_http_app()

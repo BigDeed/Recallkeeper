@@ -15,7 +15,7 @@ import threading
 import urllib.parse
 import uuid
 from collections.abc import Callable, Sequence
-from datetime import date, datetime, timezone, tzinfo
+from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -26,6 +26,7 @@ from recallkeeper_mcp.compliance import (
     _compute_entry_hash,
     _sanitize_detail,
     _utc_now,
+    emit_audit_sink,
 )
 from recallkeeper_mcp.config import RecallFloor
 from recallkeeper_mcp.dates import (
@@ -36,6 +37,7 @@ from recallkeeper_mcp.dates import (
 )
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.kinds import parse_kind
+from recallkeeper_mcp.postgres_ops import PostgresOpsMixin
 from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind
 from recallkeeper_mcp.scopes import ScopeError, WriteScope, call_scope, current_call_scope, visibility_now
 from recallkeeper_mcp.secrets_guard import check_no_secrets
@@ -92,6 +94,8 @@ CREATE TABLE IF NOT EXISTS memories (
     principal TEXT,
     legal_hold INTEGER NOT NULL DEFAULT 0,
     legal_hold_reason TEXT,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT,
     tsv tsvector GENERATED ALWAYS AS (
         to_tsvector(
             'english',
@@ -117,6 +121,77 @@ CREATE TABLE IF NOT EXISTS memory_entities (
     source TEXT NOT NULL DEFAULT 'auto',
     created_at TEXT NOT NULL,
     PRIMARY KEY (memory_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS pending_review (
+    id BIGSERIAL PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    flag_type TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    entity_id TEXT,
+    memory_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    summary TEXT NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolved_by TEXT,
+    resolution_note TEXT,
+    first_run_id BIGINT,
+    last_run_id BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS audit_runs (
+    id BIGSERIAL PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    flags_found INTEGER,
+    flags_new INTEGER,
+    flags_obsolete INTEGER,
+    trigger TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ingest_log (
+    ref_hash TEXT PRIMARY KEY,
+    source_ref TEXT NOT NULL,
+    source_bot TEXT NOT NULL,
+    memory_id TEXT,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    rating TEXT NOT NULL CHECK (rating IN ('right','wrong','unclear')),
+    about TEXT NOT NULL CHECK (about IN ('ask','recall','brief','other')),
+    confidence TEXT,
+    memory_id TEXT,
+    note TEXT,
+    written_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS auto_changes (
+    id BIGSERIAL PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    description TEXT NOT NULL,
+    memory_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ref JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    actor TEXT NOT NULL DEFAULT 'system',
+    undone_at TEXT,
+    undone_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS summary_state (
+    scope TEXT PRIMARY KEY,
+    signature TEXT NOT NULL,
+    built_at TEXT NOT NULL,
+    summary_id TEXT,
+    disabled INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS rejected_values (
@@ -165,6 +240,8 @@ CREATE INDEX IF NOT EXISTS idx_memories_expires ON memories (expires_at);
 CREATE INDEX IF NOT EXISTS idx_memories_principal ON memories (principal);
 CREATE INDEX IF NOT EXISTS idx_memories_legal_hold ON memories (legal_hold);
 CREATE INDEX IF NOT EXISTS idx_me_entity ON memory_entities (entity_id);
+CREATE INDEX IF NOT EXISTS idx_review_status ON pending_review (status);
+CREATE INDEX IF NOT EXISTS idx_ingest_ref ON ingest_log (source_ref);
 CREATE INDEX IF NOT EXISTS idx_access_audit_ts ON access_audit_log (ts);
 """
 
@@ -300,7 +377,7 @@ def _pg_visibility_sql(
     return _to_pg_placeholders(sql), params
 
 
-class PostgresMemoryStore:
+class PostgresMemoryStore(PostgresOpsMixin):
     """Optional Postgres + pgvector implementation of StorageBackend."""
 
     def __init__(
@@ -377,6 +454,12 @@ class PostgresMemoryStore:
         with self._lock:
             try:
                 self._execute(postgres_schema_sql(self.vector_dim))
+                self._execute(
+                    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS use_count INTEGER NOT NULL DEFAULT 0"
+                )
+                self._execute(
+                    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS last_used_at TEXT"
+                )
                 self._commit()
             except Exception:
                 self._rollback()
@@ -474,7 +557,9 @@ class PostgresMemoryStore:
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
         row = self._fetchone(
             "SELECT 1 FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
-            f"WHERE me.entity_id = %s AND m.forgotten_at IS NULL{vis_sql} LIMIT 1",
+            "WHERE me.entity_id = %s AND m.forgotten_at IS NULL "
+            "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+            f"{vis_sql} LIMIT 1",
             [entity_id, *vis_params],
         )
         return row is not None
@@ -1000,86 +1085,6 @@ class PostgresMemoryStore:
             out.append(item)
         return out
 
-    def ask(
-        self,
-        question: str,
-        entity: str | None = None,
-        limit: int = 5,
-        viewer: str | None = None,
-        client_id: str = "fleet",
-        *,
-        today: date | None = None,
-        tz: tzinfo | None = None,
-        denied: frozenset[str] = frozenset(),
-    ) -> dict[str, Any]:
-        del today, tz
-        if "ask" in denied or "recall" in denied or "decisions" in denied:
-            raise ValueError("This token may not use ask (requires recall and decisions).")
-        hits = self.recall(question, limit=limit, entity=entity, viewer=viewer, client_id=client_id)
-        if not hits:
-            return {
-                "question": question,
-                "confidence": "don't know",
-                "current": None,
-                "earlier": [],
-                "sources": [],
-                "warnings": [],
-            }
-        best = hits[0]
-        confidence = "sure" if best.get("matched_by") == "both" else "pretty sure"
-        return {
-            "question": question,
-            "confidence": confidence,
-            "current": {"id": best["id"], "text": best["content"], "created_at": best["created_at"]},
-            "earlier": [{"id": h["id"], "text": h["content"], "created_at": h["created_at"]} for h in hits[1:]],
-            "sources": [h["id"] for h in hits],
-            "warnings": [],
-        }
-
-    def brief(
-        self,
-        viewer: str | None = None,
-        client_id: str = "fleet",
-        topic: str | None = None,
-        *,
-        now: datetime | None = None,
-        tz: tzinfo | None = None,
-        denied: frozenset[str] = frozenset(),
-    ) -> dict[str, Any]:
-        del now, tz
-        if "brief" in denied:
-            return {"topic": topic, "rules": [], "recent": [], "warnings": []}
-        rules = (
-            None
-            if "decisions" in denied
-            else self.decisions(limit=10, viewer=viewer, client_id=client_id)
-        )
-        recent = (
-            self.recall(topic, limit=10, viewer=viewer, client_id=client_id)
-            if topic and "recall" not in denied
-            else ([] if "recall" not in denied else None)
-        )
-        return {"topic": topic, "rules": rules, "recent": recent, "warnings": []}
-
-    def bubble(
-        self,
-        *,
-        project: str,
-        topic: str,
-        budget: int = 1200,
-        viewer: str | None,
-        client_id: str,
-        denied: frozenset[str] = frozenset(),
-        since: str | None = None,
-    ) -> dict[str, Any]:
-        del budget, since  # bubble's `since` is a 16-hex cursor, not an ISO timestamp
-        if "brief" in denied or "bubble" in denied or {"recall", "decisions"} <= denied:
-            return {"project": project, "topic": topic, "core": [], "rules": [], "recent": [], "warnings": []}
-        with call_scope(project=project):
-            rules = [] if "decisions" in denied else self.decisions(limit=10, viewer=viewer, client_id=client_id)
-            core = [] if "recall" in denied else self.recall(topic, limit=8, viewer=viewer, client_id=client_id)
-        return {"project": project, "topic": topic, "core": core, "rules": rules, "recent": core[:4], "warnings": []}
-
     def stats(self, viewer: str | None = None, client_id: str = "fleet") -> dict[str, Any]:
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id, report=True)
         with self._lock:
@@ -1136,6 +1141,7 @@ class PostgresMemoryStore:
         sensitivity: str | None = None,
         target_ids: Sequence[str] = (),
         detail: str = "",
+        emit_sink: bool = True,
     ) -> dict[str, Any]:
         ts = _utc_now()
         clean_detail = _sanitize_detail(detail)
@@ -1176,7 +1182,7 @@ class PostgresMemoryStore:
             except Exception:
                 self._rollback()
                 raise
-        return {
+        event = {
             "seq": int((inserted or {}).get("seq") or 0),
             "ts": ts,
             "action": action,
@@ -1192,6 +1198,9 @@ class PostgresMemoryStore:
             "prev_hash": prev_hash,
             "entry_hash": entry_hash,
         }
+        if emit_sink:
+            emit_audit_sink(event)
+        return event
 
     def verify_audit_chain(self) -> dict[str, Any]:
         with self._lock:
@@ -1256,7 +1265,3 @@ class PostgresMemoryStore:
             "broken_at_seq": None,
             "reason": None,
         }
-
-
-def _iso_today() -> date:
-    return datetime.now(timezone.utc).date()

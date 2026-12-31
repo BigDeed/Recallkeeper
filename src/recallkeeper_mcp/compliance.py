@@ -112,6 +112,17 @@ def emit_audit_sink(event: dict[str, Any]) -> None:
     _append_jsonl_sink(event)
 
 
+def _is_non_sqlite_backend(store_or_conn: Any) -> bool:
+    return (
+        not isinstance(store_or_conn, sqlite3.Connection)
+        and getattr(store_or_conn, "db_path", None) is None
+    )
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _in_outer_tx(store_or_conn: MemoryStore | sqlite3.Connection) -> bool:
     if isinstance(store_or_conn, sqlite3.Connection):
         return bool(store_or_conn.in_transaction)
@@ -170,6 +181,23 @@ def record_audit_event(
     When called inside an outer transaction, JSONL sink emission is skipped so rolled-back
     work is never emitted; callers should invoke `emit_audit_sink(event)` after commit.
     """
+    if _is_non_sqlite_backend(store_or_conn):
+        backend: Any = store_or_conn
+        return dict(
+            backend.record_audit_event(
+                action=action,
+                tool=tool,
+                client_id=client_id,
+                principal=principal,
+                actor_bot=actor_bot,
+                scope=scope,
+                scope_key=scope_key,
+                sensitivity=sensitivity,
+                target_ids=target_ids,
+                detail=detail,
+                emit_sink=emit_sink,
+            )
+        )
     ids_list = [str(mid) for mid in target_ids]
     clean_detail = _sanitize_detail(detail)
     outer_tx = _in_outer_tx(store_or_conn)
@@ -238,6 +266,9 @@ def record_audit_event(
 
 def verify_audit_chain(store_or_conn: MemoryStore | sqlite3.Connection) -> dict[str, Any]:
     """Verify hash linkage and entry digests across `access_audit_log`."""
+    if _is_non_sqlite_backend(store_or_conn):
+        backend: Any = store_or_conn
+        return dict(backend.verify_audit_chain())
     expected_prev = GENESIS_HASH
     head_hash = GENESIS_HASH
     count = 0
@@ -319,6 +350,9 @@ def list_audit_events(
     client_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return recent compliance audit events, newest first."""
+    if _is_non_sqlite_backend(store_or_conn):
+        backend: Any = store_or_conn
+        return list(backend.list_audit_events(limit=limit, action=action, client_id=client_id))
     capped = max(1, min(int(limit), _MAX_LIST_LIMIT))
     clauses: list[str] = []
     params: list[Any] = []
@@ -373,6 +407,17 @@ def set_legal_hold(
     actor_bot: str = "system",
 ) -> dict[str, Any]:
     """Place or clear a legal hold on one memory and record a compliance audit event."""
+    if _is_non_sqlite_backend(store):
+        backend: Any = store
+        return dict(
+            backend.set_legal_hold(
+                memory_id,
+                hold,
+                reason=reason,
+                client_id=client_id,
+                actor_bot=actor_bot,
+            )
+        )
     from recallkeeper_mcp.client_policy import get_policy, owner_level
 
     clean_reason = reason.strip()
@@ -487,6 +532,15 @@ def apply_retention_policy(
     """
     n_days = _validate_days(note_max_days, "note_max_days")
     e_days = _validate_days(event_max_days, "event_max_days")
+    if _is_non_sqlite_backend(store):
+        backend: Any = store
+        return dict(
+            backend.apply_retention_policy(
+                note_days=n_days,
+                event_days=e_days,
+                dry_run=dry_run,
+            )
+        )
     ref_date = today or datetime.now(timezone.utc).date()
     if dry_run:
         with store._read_scope():
@@ -661,6 +715,7 @@ def _scrub_subject_aux_tables(
     *,
     delete_ids: set[str],
     entity_id: str | None,
+    entity_name_keys: Sequence[str] = (),
     entity_deleted: bool,
 ) -> None:
     """Remove residual references to purged memories/entities from auxiliary tables."""
@@ -673,10 +728,21 @@ def _scrub_subject_aux_tables(
             conn.execute(f"DELETE FROM rejected_values WHERE memory_id IN ({marks})", chunk)
             conn.execute(f"DELETE FROM summary_state WHERE summary_id IN ({marks})", chunk)
     if entity_deleted and entity_id is not None:
+        esc_eid = _like_escape(entity_id)
         conn.execute(
-            "DELETE FROM summary_state WHERE scope = ? OR scope LIKE ?",
-            (f"series:{entity_id}", f"series:{entity_id}:%"),
+            "DELETE FROM summary_state WHERE scope = ? "
+            "OR scope LIKE ? ESCAPE '\\' "
+            "OR scope LIKE ? ESCAPE '\\' "
+            "OR scope LIKE ? ESCAPE '\\'",
+            (
+                f"series:{entity_id}",
+                f"series:{esc_eid}:%",
+                f"project:%:series:{esc_eid}",
+                f"project:%:series:{esc_eid}:%",
+            ),
         )
+        for name_key in {entity_id.strip().lower(), *(k.strip().lower() for k in entity_name_keys if k)}:
+            conn.execute("DELETE FROM summary_state WHERE scope = ?", (f"entity:{name_key}",))
         for rv in conn.execute("SELECT id, subject_key FROM rejected_values").fetchall():
             subj = _parse_json_safe(rv["subject_key"], None)
             if isinstance(subj, dict):
@@ -736,6 +802,17 @@ def purge_subject(
     tables, and records an anonymized `subject_purged` audit event (SHA-256 hash only).
     """
     from recallkeeper_mcp.audit import flag_memory_ids
+
+    if _is_non_sqlite_backend(store):
+        backend: Any = store
+        return dict(
+            backend.purge_subject(
+                entity=entity,
+                principal=principal,
+                dry_run=dry_run,
+                client_id=client_id,
+            )
+        )
 
     ent_ref = entity.strip() if entity and entity.strip() else None
     prin_ref = principal.strip() if principal and principal.strip() else None
@@ -819,7 +896,11 @@ def purge_subject(
                         chunk = purged_ids[start : start + 500]
                         marks = ",".join("?" * len(chunk))
                         conn.execute(f"DELETE FROM memories WHERE id IN ({marks})", chunk)
+                entity_name_keys: list[str] = []
                 if ent_row is not None:
+                    raw_name = ent_row["name"]
+                    if isinstance(raw_name, str) and raw_name.strip():
+                        entity_name_keys.append(raw_name)
                     conn.execute("DELETE FROM memory_entities WHERE entity_id = ?", (entity_id,))
                     conn.execute("DELETE FROM entities WHERE id = ?", (entity_id,))
                     entity_deleted = True
@@ -827,6 +908,7 @@ def purge_subject(
                     conn,
                     delete_ids=id_set,
                     entity_id=entity_id,
+                    entity_name_keys=entity_name_keys,
                     entity_deleted=entity_deleted,
                 )
                 digest = _subject_hash(entity_id=entity_id, principal=prin_ref)

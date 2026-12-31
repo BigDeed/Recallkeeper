@@ -1,0 +1,390 @@
+"""Live PostgreSQL + pgvector integration tests (run in CI postgres job).
+
+Cleanly skipped when RECALLKEEPER_TEST_POSTGRES_URL is not set.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+PG_URL = (os.environ.get("RECALLKEEPER_TEST_POSTGRES_URL") or "").strip()
+if not PG_URL:
+    pytest.skip("RECALLKEEPER_TEST_POSTGRES_URL is not set", allow_module_level=True)
+
+psycopg = pytest.importorskip("psycopg")
+
+from recallkeeper_mcp import cli, compliance, server  # noqa: E402
+from recallkeeper_mcp.auth import FileTokenVerifier, generate_token  # noqa: E402
+from recallkeeper_mcp.client_policy import ClientPolicy, get_policy, install_policies  # noqa: E402
+from recallkeeper_mcp.config import load_settings  # noqa: E402
+from recallkeeper_mcp.policy_enforcement import policy_test_override  # noqa: E402
+from recallkeeper_mcp.postgres_backend import PostgresMemoryStore  # noqa: E402
+from recallkeeper_mcp.scopes import WriteScope  # noqa: E402
+from recallkeeper_mcp.site_profile import write_private_atomic  # noqa: E402
+from recallkeeper_mcp.toolsets import ALL_TOOLS  # noqa: E402
+
+
+class _HashEmbeddings:
+    """Deterministic unit-normalized 384-dim embedder with zero network/model access."""
+
+    enabled = True
+    dimension = 384
+    model_name = "hash-test-384"
+
+    def _vec(self, text: str) -> list[float]:
+        out = [0.0] * self.dimension
+        words = [w.strip(".,:;!?()[]{}").lower() for w in text.split() if w.strip()]
+        if not words:
+            words = ["empty"]
+        for word in words:
+            digest = hashlib.sha256(word.encode("utf-8")).digest()
+            slot = int.from_bytes(digest[:2], "big") % self.dimension
+            sign = 1.0 if digest[2] & 1 else -1.0
+            out[slot] += sign
+        norm = math.sqrt(sum(v * v for v in out)) or 1.0
+        return [v / norm for v in out]
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return [self._vec(t) for t in texts]
+
+    def embed_one(self, text: str) -> list[float]:
+        return self._vec(text)
+
+
+_TABLES = (
+    "memory_entities",
+    "pending_review",
+    "audit_runs",
+    "ingest_log",
+    "feedback",
+    "auto_changes",
+    "summary_state",
+    "rejected_values",
+    "access_audit_log",
+    "memories",
+    "entities",
+)
+
+
+def _truncate_all(url: str) -> None:
+    with psycopg.connect(url, autocommit=True) as conn:
+        for table in _TABLES:
+            exists = conn.execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()
+            if exists and exists[0] is not None:
+                conn.execute(f"TRUNCATE TABLE {table} RESTART IDENTITY CASCADE")
+
+
+@pytest.fixture()
+def pg_store() -> Iterator[PostgresMemoryStore]:
+    store = PostgresMemoryStore(PG_URL, _HashEmbeddings(), init_schema=True, vector_dim=384)
+    _truncate_all(PG_URL)
+    try:
+        yield store
+    finally:
+        store.close()
+        _truncate_all(PG_URL)
+
+
+def _parse_tool_result(result: Any) -> Any:
+    if isinstance(result, tuple) and len(result) == 2:
+        content, structured = result
+        if structured is not None:
+            return structured
+        if content and hasattr(content[0], "text"):
+            return json.loads(content[0].text)
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, list) and result and hasattr(result[0], "text"):
+        return json.loads(result[0].text)
+    return result
+
+
+def test_pgvector_hybrid_rrf_recall_and_visibility(pg_store: PostgresMemoryStore) -> None:
+    pg_store.add_entity("Acme Lab", etype="org", description="Internal lab")
+    lex = pg_store.remember_detailed(
+        "Deployment freeze begins Friday evening for acme-lab services.",
+        "fact",
+        "otto",
+        subject="deploy-freeze",
+        entities=["acme-lab"],
+        client_id="fleet",
+    )
+    vec = pg_store.remember_detailed(
+        "Release calendar locks production changes before the weekend.",
+        "fact",
+        "otto",
+        subject="release-window",
+        client_id="fleet",
+    )
+    pg_store.remember_detailed(
+        "Cafeteria menu serves soup on Tuesdays.",
+        "fact",
+        "otto",
+        subject="lunch",
+        client_id="fleet",
+    )
+    med = pg_store.remember_detailed(
+        "Patient allergy note for acme-lab coordinator.",
+        "fact",
+        "robin",
+        subject="allergy",
+        sensitivity="medical",
+        entities=["acme-lab"],
+        client_id="fleet",
+    )
+
+    hits = pg_store.recall("deployment freeze release calendar", limit=5, viewer="otto", client_id="fleet")
+    hit_ids = [h["id"] for h in hits]
+    assert lex["id"] in hit_ids[:2]
+    assert vec["id"] in hit_ids[:3]
+    assert med["id"] not in hit_ids
+
+    # Entity-filtered recall, about, timeline, history, list_entities, stats all hide medical rows.
+    install_policies({
+        "limited": ClientPolicy(
+            client_id="limited",
+            allowed_bots=frozenset({"otto"}),
+            owner_words=False,
+            sensitivity_read=frozenset(),
+            write=False,
+            tools_denied=frozenset(),
+        )
+    })
+    ent_hits = pg_store.recall("allergy", entity="acme-lab", viewer="otto", client_id="limited")
+    assert all(h["id"] != med["id"] for h in ent_hits)
+    about = pg_store.about("acme-lab", viewer="otto", client_id="limited")
+    assert med["id"] not in json.dumps(about)
+    timeline = pg_store.timeline("acme-lab", viewer="otto", client_id="limited")
+    assert med["id"] not in json.dumps(timeline)
+    with pytest.raises(ValueError):
+        pg_store.history(med["id"], viewer="otto", client_id="limited")
+    stats = pg_store.stats(viewer="otto", client_id="limited")
+    assert stats["active"] >= 2
+
+    # Unprivileged viewer attempting to query a medical-only entity gets denied / empty.
+    pg_store.add_entity("Secret Clinic", etype="org", description="Restricted")
+    pg_store.remember_detailed(
+        "Private clinic appointment.",
+        "fact",
+        "robin",
+        sensitivity="medical",
+        entities=["secret-clinic"],
+        client_id="fleet",
+    )
+    with pytest.raises(ValueError):
+        pg_store.recall("appointment", entity="secret-clinic", viewer="otto", client_id="limited")
+
+
+def test_pg_audit_chain_concurrency_legal_hold_and_purge(pg_store: PostgresMemoryStore) -> None:
+    def _write_event(idx: int) -> None:
+        s = PostgresMemoryStore(PG_URL, _HashEmbeddings(), init_schema=False, vector_dim=384)
+        try:
+            s.record_audit_event(
+                client_id="fleet",
+                action="mutate",
+                tool="remember",
+                detail=f"concurrent-{idx}",
+                emit_sink=False,
+            )
+        finally:
+            s.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(_write_event, i) for i in range(18)]
+        for fut in futures:
+            fut.result()
+
+    chain = compliance.verify_audit_chain(pg_store)
+    assert chain["ok"] is True
+    assert chain["entries"] == 18
+
+    held = pg_store.remember_detailed(
+        "Contract retention record for bob-live.",
+        "decision",
+        "robin",
+        principal="bob-live",
+        provenance="owner_words",
+        client_id="fleet",
+    )
+    held_res = compliance.set_legal_hold(
+        pg_store, held["id"], hold=True, reason="litigation", client_id="fleet", actor_bot="robin"
+    )
+    assert held_res["legal_hold"] is True
+
+    with pytest.raises(ValueError):
+        pg_store.forget(held["id"], "try delete", "robin", client_id="fleet")
+    with pytest.raises(ValueError):
+        pg_store.supersede_detailed(held["id"], "overwrite", "robin", client_id="fleet")
+    with pytest.raises(ValueError):
+        pg_store.hard_purge_detailed(held["id"])
+
+    with pytest.raises(ValueError):
+        compliance.purge_subject(
+            pg_store, principal="bob-live", dry_run=False, client_id="fleet"
+        )
+
+    free = pg_store.remember_detailed(
+        "Disposable preference for carol-live.",
+        "preference",
+        "otto",
+        principal="carol-live",
+        client_id="fleet",
+    )
+    dry = compliance.purge_subject(
+        pg_store, principal="carol-live", dry_run=True, client_id="fleet"
+    )
+    assert dry.get("matched", dry.get("would_purge", 0)) >= 1
+    purged = compliance.purge_subject(
+        pg_store, principal="carol-live", dry_run=False, client_id="fleet"
+    )
+    assert purged.get("purged", 0) >= 1
+    with pytest.raises(ValueError):
+        pg_store.history(free["id"], viewer="robin", client_id="fleet")
+
+
+@pytest.mark.asyncio
+async def test_pg_full_26_tool_mcp_surface_and_asgi_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pg_store: PostgresMemoryStore
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    tok_file = data_dir / "token"
+    token = generate_token()
+    write_private_atomic(tok_file, token + "\n")
+    monkeypatch.setenv("RECALLKEEPER_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("RECALLKEEPER_TOKEN_FILE", str(tok_file))
+    monkeypatch.setenv("RECALLKEEPER_DATABASE_URL", PG_URL)
+    monkeypatch.setenv("RECALLKEEPER_TOOLSETS", "all")
+
+    cfg = load_settings()
+    verifier = FileTokenVerifier(cfg.token_file, cfg.tokens_dir)
+    install_policies(verifier.policies)
+    mcp = server.create_mcp_server(cfg, pg_store, verifier)
+    app = server.build_http_app(mcp, cfg, pg_store)
+
+    tools = await mcp.list_tools()
+    assert {t.name for t in tools} == ALL_TOOLS
+
+    headers = {"Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        assert (await client.get("/livez")).status_code == 200
+        assert (await client.get("/readyz")).status_code == 200
+        health = await client.get("/health", headers=headers)
+        assert health.status_code == 200
+        metrics = await client.get("/metrics", headers=headers)
+        assert metrics.status_code == 200
+        assert (await client.post("/mcp", json={})).status_code == 401
+
+    # Exercise all 26 MCP tools against live Postgres+pgvector under fleet policy context.
+    with policy_test_override(get_policy("fleet")):
+        rem = _parse_tool_result(
+            await mcp.call_tool(
+                "remember",
+                {
+                    "content": "Project alpha uses timeout 30 seconds.",
+                    "kind": "rule",
+                    "source_bot": "robin",
+                    "subject": "alpha-timeout",
+                    "project": "alpha",
+                },
+            )
+        )
+        mid = rem["id"]
+        _parse_tool_result(await mcp.call_tool("bots", {}))
+        _parse_tool_result(await mcp.call_tool("add_entity", {"name": "Alpha Svc", "type": "thing"}))
+        _parse_tool_result(
+            await mcp.call_tool("update_entity", {"entity": "alpha-svc", "description": "Core svc"})
+        )
+        _parse_tool_result(await mcp.call_tool("entities", {}))
+        _parse_tool_result(await mcp.call_tool("about", {"entity": "alpha-svc"}))
+        _parse_tool_result(await mcp.call_tool("timeline", {"subject": "alpha-svc"}))
+        _parse_tool_result(await mcp.call_tool("recall", {"query": "alpha timeout"}))
+        _parse_tool_result(await mcp.call_tool("ask", {"question": "What is the alpha timeout?"}))
+        _parse_tool_result(await mcp.call_tool("brief", {}))
+        _parse_tool_result(await mcp.call_tool("bubble", {"project": "alpha", "topic": "timeout"}))
+        _parse_tool_result(await mcp.call_tool("decisions", {}))
+        _parse_tool_result(await mcp.call_tool("history", {"id": mid}))
+        _parse_tool_result(await mcp.call_tool("stats", {}))
+        _parse_tool_result(
+            await mcp.call_tool(
+                "ingest",
+                {
+                    "items": [
+                        {
+                            "content": "Project alpha retries max 3 times.",
+                            "kind": "fact",
+                            "source_bot": "otto",
+                            "source_ref": "ci:alpha:1",
+                        }
+                    ]
+                },
+            )
+        )
+        _parse_tool_result(await mcp.call_tool("run_audit", {}))
+        _parse_tool_result(await mcp.call_tool("review_queue", {}))
+        _parse_tool_result(await mcp.call_tool("review_cards", {}))
+        _parse_tool_result(
+            await mcp.call_tool("feedback", {"rating": "right", "about": "recall", "memory_id": mid})
+        )
+        _parse_tool_result(await mcp.call_tool("receipts", {}))
+        _parse_tool_result(
+            await mcp.call_tool(
+                "set_sensitivity",
+                {"id": mid, "sensitivity": "internal", "as_bot": "robin", "reason": "classify"},
+            )
+        )
+        sup = _parse_tool_result(
+            await mcp.call_tool(
+                "supersede",
+                {
+                    "old_id": mid,
+                    "new_content": "Project alpha uses timeout 45 seconds.",
+                    "source_bot": "robin",
+                },
+            )
+        )
+        _parse_tool_result(
+            await mcp.call_tool(
+                "forget", {"id": sup["id"], "reason": "cleanup", "source_bot": "robin"}
+            )
+        )
+        # Verify remaining review/undo tool entry points handle invalid/missing IDs cleanly.
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "resolve_review",
+                {"id": 999999, "resolution": "dismissed", "resolved_by": "robin"},
+            )
+        with pytest.raises(Exception):
+            await mcp.call_tool(
+                "answer_card",
+                {"card_id": "missing-card", "choice": "dismiss", "answered_by": "robin"},
+            )
+        with pytest.raises(Exception):
+            await mcp.call_tool("undo", {"receipt_id": "missing-receipt", "as_bot": "robin"})
+
+    # Confirm CLI Postgres guards exit 2 cleanly for SQLite-file-only commands.
+    for argv in (
+        ["recallkeeper", "backup"],
+        ["recallkeeper", "restore", "--list"],
+        ["recallkeeper", "migrate", "--rollback", "10", "--yes"],
+    ):
+        monkeypatch.setattr("sys.argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+
+    # Keep WriteScope import exercised if future scope tests expand here.
+    assert WriteScope("project", "alpha").scope == "project"

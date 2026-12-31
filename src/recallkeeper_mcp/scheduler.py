@@ -91,6 +91,8 @@ class Scheduler:
     def _run_upkeep(self) -> Any:
         from recallkeeper_mcp.upkeep import run_upkeep
 
+        if getattr(self.store, "db_path", None) is None:
+            return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
         with self.store._hold_write_lock():
             return run_upkeep(self.store, today=datetime.now(timezone.utc).date())
 
@@ -132,6 +134,10 @@ class Scheduler:
         import os
         import sqlite3
         import tempfile
+
+        if getattr(self.store, "db_path", None) is None:
+            log.info("skipping local SQLite backup for non-SQLite backend")
+            return None
 
         dest_dir = self.data_dir / "backups"
         dest_dir.mkdir(parents=True, exist_ok=True)

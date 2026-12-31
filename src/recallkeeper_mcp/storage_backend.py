@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, tzinfo
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -19,6 +19,27 @@ class StorageBackend(Protocol):
     """Minimal contract shared by MemoryStore (SQLite) and PostgresMemoryStore."""
 
     embeddings: EmbeddingService
+
+    @property
+    def db_path(self) -> Path | None: ...
+
+    def database_present(self) -> bool: ...
+
+    def probe_ready(self) -> bool: ...
+
+    def metrics_gauges(self) -> tuple[int, int]: ...
+
+    def unregistered_author_count(self) -> int: ...
+
+    def note_use(self, ids: Sequence[str]) -> None: ...
+
+    def start_embedding_maintenance(self, allow_download: bool) -> Any: ...
+
+    def stop_embedding_maintenance(self) -> Any: ...
+
+    def start_use_flush(self) -> Any: ...
+
+    def checkpoint(self, mode: str = "TRUNCATE") -> Any: ...
 
     def remember_detailed(
         self,
@@ -202,7 +223,13 @@ def open_storage_backend(
     if scheme in ("postgresql", "postgres"):
         from recallkeeper_mcp.postgres_backend import PostgresMemoryStore
 
-        return PostgresMemoryStore(raw_url, embeddings, connect_fn=connect_fn)
+        return PostgresMemoryStore(
+            raw_url,
+            embeddings,
+            connect_fn=connect_fn,
+            init_schema=migrate,
+            vector_dim=int(getattr(embeddings, "dimension", 384) or 384),
+        )
     raise ValueError(
         f"Unsupported RECALLKEEPER_DATABASE_URL scheme {scheme!r}: "
         "expected sqlite, postgresql, or postgres"
