@@ -263,8 +263,8 @@ def test_pg_audit_chain_concurrency_legal_hold_and_purge(pg_store: PostgresMemor
 async def test_pg_full_26_tool_mcp_surface_and_asgi_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pg_store: PostgresMemoryStore
 ) -> None:
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
+    data_dir = tmp_path / "pg_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
     tok_file = data_dir / "token"
     token = generate_token()
     write_private_atomic(tok_file, token + "\n")
@@ -399,7 +399,7 @@ async def test_pg_full_26_tool_mcp_surface_and_asgi_http(
 
 def test_pg_sync_repo_live(tmp_path: Path, pg_store: PostgresMemoryStore) -> None:
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True, exist_ok=True)
     agents = repo / "AGENTS.md"
     agents.write_text("## Retry policy\nEnable retries with timeout 30 seconds.\n", encoding="utf-8")
     (repo / "CLAUDE.md").write_text(
