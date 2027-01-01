@@ -73,11 +73,12 @@ class PostgresRateLimitBackend:
         else:
             import psycopg
 
-            conn = psycopg.connect(self._dsn)
+            conn = psycopg.connect(self._dsn, connect_timeout=5)
         self._conn = conn
         return conn
 
     def _drop_conn(self) -> None:
+        self._schema_ready = False
         conn = self._conn
         self._conn = None
         if conn is not None:
@@ -110,43 +111,48 @@ class PostgresRateLimitBackend:
         with self._lock:
             if mono < self._retry_after:
                 raise RuntimeError("Rate limit backend temporarily unavailable")
-            try:
-                conn = self._open_conn()
-                self._ensure_schema(conn)
-                cur = conn.cursor()
-                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
-                cutoff = ts - self.window_seconds
-                cur.execute(
-                    "SELECT COUNT(*) FROM rate_limit_hits WHERE bucket_key = %s AND hit_ts > %s",
-                    (key, cutoff),
-                )
-                count = int(_first_col(cur.fetchone()) or 0)
-                if count >= max(1, limit):
-                    conn.commit()
-                    return False
-                cur.execute(
-                    "INSERT INTO rate_limit_hits (bucket_key, hit_ts) VALUES (%s, %s)",
-                    (key, ts),
-                )
-                if ts >= self._next_cleanup:
-                    stale_cutoff = ts - max(120.0, self.window_seconds * 2.0)
-                    cur.execute(
-                        "DELETE FROM rate_limit_hits WHERE hit_ts <= %s",
-                        (stale_cutoff,),
-                    )
-                    self._next_cleanup = ts + self.cleanup_interval_seconds
-                conn.commit()
-                return True
-            except Exception:
+            for attempt in range(2):
+                was_cached = self._conn is not None
                 try:
-                    if self._conn is not None:
-                        self._conn.rollback()
+                    conn = self._open_conn()
+                    self._ensure_schema(conn)
+                    cur = conn.cursor()
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+                    cutoff = ts - self.window_seconds
+                    cur.execute(
+                        "SELECT COUNT(*) FROM rate_limit_hits WHERE bucket_key = %s AND hit_ts > %s",
+                        (key, cutoff),
+                    )
+                    count = int(_first_col(cur.fetchone()) or 0)
+                    if count >= max(1, limit):
+                        conn.commit()
+                        return False
+                    cur.execute(
+                        "INSERT INTO rate_limit_hits (bucket_key, hit_ts) VALUES (%s, %s)",
+                        (key, ts),
+                    )
+                    if ts >= self._next_cleanup:
+                        stale_cutoff = ts - max(120.0, self.window_seconds * 2.0)
+                        cur.execute(
+                            "DELETE FROM rate_limit_hits WHERE hit_ts <= %s",
+                            (stale_cutoff,),
+                        )
+                        self._next_cleanup = ts + self.cleanup_interval_seconds
+                    conn.commit()
+                    return True
                 except Exception:
-                    pass
-                self._drop_conn()
-                self._retry_after = mono + _DB_RETRY_BACKOFF_SECONDS
-                logger.warning("Postgres rate-limit backend error; falling back to local memory")
-                raise RuntimeError("Rate limit backend error") from None
+                    try:
+                        if self._conn is not None:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                    self._drop_conn()
+                    if attempt == 0 and was_cached:
+                        continue
+                    self._retry_after = mono + _DB_RETRY_BACKOFF_SECONDS
+                    logger.warning("Postgres rate-limit backend error; falling back to local memory")
+                    raise RuntimeError("Rate limit backend error") from None
+            raise RuntimeError("Rate limit backend error")
 
     def close(self) -> None:
         with self._lock:
@@ -245,6 +251,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return True
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if request.url.path in ("/livez", "/readyz"):
+            return await call_next(request)
         now = time.monotonic()
         # Namespace client keys so no peer or forwarded value can collide with _GLOBAL_AUTH_FAIL_KEY.
         key = f"ip:{_trusted_client_ip(request, trust_proxy=self.trust_proxy)}"

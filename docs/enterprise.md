@@ -263,8 +263,13 @@ In GitHub Actions, use the reusable composite action (`action.yml`):
     project: core-api
     dry-run: "true"
     check-conflicts: "true"
+    init-schema: "false"
     database-url: ${{ secrets.RECALLKEEPER_DATABASE_URL }}
 ```
+
+On a fresh, empty PostgreSQL database, run `recallkeeper migrate` once before
+`sync-repo` (or pass `--init-schema` on the CLI / `init-schema: "true"` in
+`action.yml`).
 
 All inputs are passed exclusively through step environment variables (never
 interpolated into `run:` scripts), boolean inputs are validated strictly, `=` flag

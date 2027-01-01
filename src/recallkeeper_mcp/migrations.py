@@ -530,7 +530,10 @@ def _stamp() -> str:
 
 def _create_backup_file(dest_dir: Path, version: int, prefix: str = "pre-migration") -> Path:
     """Create a new private (0600) empty backup file. Never reuses an existing name."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    existed = dest_dir.exists()
+    dest_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not existed and os.name != "nt":
+        os.chmod(dest_dir, 0o700)
     for n in range(100):
         suffix = "" if n == 0 else f"-{n}"
         dest = dest_dir / f"{prefix}-{_stamp()}{suffix}-v{version}.db"

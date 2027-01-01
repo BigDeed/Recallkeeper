@@ -424,7 +424,8 @@ def test_aud_m04_oidc_auth_url_ssrf_bool_claims_issuer_jwks_and_bounded_token_re
     assert _claim_matches({"email_verified": 1}, "email_verified", True) is False
     assert _claim_matches({"email_verified": "true"}, "email_verified", True) is False
 
-    # Failed force refresh on a bogus kid must NOT block subsequent rotation retry.
+    # Failed force refresh on a bogus kid backs off for _JWKS_FAILURE_BACKOFF_S (1s),
+    # then allows subsequent rotation retry once the backoff expires.
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     k1 = _make_rsa_jwk(priv, "k1")
     k2 = _make_rsa_jwk(priv, "k2")
@@ -452,6 +453,9 @@ def test_aud_m04_oidc_auth_url_ssrf_bool_claims_issuer_jwks_and_bounded_token_re
     t2 = jwt.encode({"iss": "https://idp.example.test/", "aud": "rk", "sub": "u", "exp": now + 300, "email_verified": True}, priv, algorithm="RS256", headers={"kid": "k2"})
     assert ov.verify_jwt(t1) is not None
     assert ov.verify_jwt(t_bogus) is None
+    assert ov.verify_jwt(t2) is None
+    assert calls == 2
+    ov._last_failed_refresh -= 2.0
     assert ov.verify_jwt(t2) is not None
     assert calls == 3
 

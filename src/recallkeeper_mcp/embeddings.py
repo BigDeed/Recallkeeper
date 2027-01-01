@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
+import os
+import socket
+import stat
 import threading
 import urllib.error
 import urllib.parse
@@ -57,6 +61,52 @@ def _safe_url(url: str) -> str:
     return f"{parts.scheme}://{netloc}{parts.path}"
 
 
+def _norm_host(raw_host: str) -> str:
+    return raw_host.strip().rstrip(".").lower()
+
+
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip("[]")
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = _norm_host(host)
+    if norm in _LOOPBACK_HOSTS:
+        return True
+    ip = _parse_ip(norm)
+    return ip is not None and ip.is_loopback
+
+
+def _check_resolved_host(host: str, port: int) -> None:
+    if _parse_ip(host) is not None:
+        return
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+    for info in infos:
+        addr = info[4][0]
+        ip = _parse_ip(str(addr))
+        if ip is not None and _is_blocked_ip(ip):
+            raise RuntimeError(
+                f"Blocked embedding endpoint address for {host!r} "
+                "(link-local, metadata, unspecified, or multicast addresses are not allowed)"
+            )
+
+
 def _validate_http_url(raw_url: str | None, allow_http: bool) -> tuple[str | None, str | None]:
     url = (raw_url or "").strip()
     if not url:
@@ -75,8 +125,17 @@ def _validate_http_url(raw_url: str | None, allow_http: bool) -> tuple[str | Non
         return None, "Invalid RECALLKEEPER_EMBEDDING_URL: missing hostname"
     if parts.username is not None or parts.password is not None:
         return None, "Invalid RECALLKEEPER_EMBEDDING_URL: embedded credentials are not allowed"
-    host = parts.hostname.lower()
-    if scheme == "http" and host not in _LOOPBACK_HOSTS and not allow_http:
+    host = _norm_host(parts.hostname)
+    if not host:
+        return None, "Invalid RECALLKEEPER_EMBEDDING_URL: missing hostname"
+    ip = _parse_ip(host)
+    if ip is not None and _is_blocked_ip(ip):
+        return (
+            None,
+            f"Blocked RECALLKEEPER_EMBEDDING_URL address {host!r}: "
+            "link-local, metadata, unspecified, and multicast addresses are not allowed",
+        )
+    if scheme == "http" and not _is_loopback_host(host) and not allow_http:
         return (
             None,
             "HTTP embedding URL must use https:// (except loopback localhost/127.0.0.1/::1) "
@@ -106,9 +165,26 @@ def _read_api_key() -> tuple[str | None, str | None]:
         return None, None
     path = Path(raw_file.strip()).expanduser()
     try:
-        key = path.read_text(encoding="utf-8").strip()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError as exc:
         return None, f"Could not read RECALLKEEPER_EMBEDDING_API_KEY_FILE ({type(exc).__name__})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "RECALLKEEPER_EMBEDDING_API_KEY_FILE is not a regular file"
+        mode = st.st_mode & 0o777
+        if os.name != "nt" and (mode & 0o077):
+            return (
+                None,
+                "RECALLKEEPER_EMBEDDING_API_KEY_FILE must be mode 600 "
+                f"(not group/world readable): mode {oct(mode)}",
+            )
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
+            key = fh.read(65536).strip()
+    except OSError as exc:
+        return None, f"Could not read RECALLKEEPER_EMBEDDING_API_KEY_FILE ({type(exc).__name__})"
+    finally:
+        os.close(fd)
     if not key:
         return None, "RECALLKEEPER_EMBEDDING_API_KEY_FILE is empty"
     return key, None
@@ -187,13 +263,19 @@ class _HttpEmbeddingModel:
         self._model_name = model_name
         self._api_key = api_key
         self._timeout = timeout
-        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        self._transport: Any = None
+        host = _norm_host(urllib.parse.urlsplit(url).hostname or "")
         handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if host in _LOOPBACK_HOSTS:
+        if _is_loopback_host(host):
             handlers.insert(0, urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
 
     def embed(self, texts: list[str]) -> list[np.ndarray]:
+        parts = urllib.parse.urlsplit(self._url)
+        host = _norm_host(parts.hostname or "")
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        if self._transport is None:
+            _check_resolved_host(host, port)
         body = json.dumps({"model": self._model_name, "input": texts}).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -417,6 +499,24 @@ class EmbeddingService:
             self.last_error = None
             return out
 
+    @property
+    def dimension(self) -> int:
+        model_dim = getattr(self._model, "dimension", None)
+        if isinstance(model_dim, int) and not isinstance(model_dim, bool) and 1 <= model_dim <= 4096:
+            return model_dim
+        raw_dim = os.environ.get("RECALLKEEPER_EMBEDDING_DIM", "").strip()
+        if raw_dim:
+            try:
+                parsed = int(raw_dim)
+            except ValueError:
+                raise ValueError(f"Invalid RECALLKEEPER_EMBEDDING_DIM: {raw_dim!r}") from None
+            if not 1 <= parsed <= 4096:
+                raise ValueError(
+                    f"Invalid RECALLKEEPER_EMBEDDING_DIM {parsed}: expected 1..4096"
+                )
+            return parsed
+        return 384
+
     def embed_one(self, text: str) -> np.ndarray | None:
         vecs = self.embed([text])
         return vecs[0] if vecs else None
@@ -426,10 +526,13 @@ _DEFAULT_NEW_MODEL = EmbeddingService._new_model
 
 
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    if denom == 0.0:
+    af = np.asarray(a, dtype=np.float64)
+    bf = np.asarray(b, dtype=np.float64)
+    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    if denom == 0.0 or not math.isfinite(denom):
         return 0.0
-    return float(np.dot(a, b) / denom)
+    val = float(np.dot(af, bf) / denom)
+    return val if math.isfinite(val) else 0.0
 
 
 def pack_vector(vec: np.ndarray) -> bytes:

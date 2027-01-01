@@ -171,6 +171,10 @@ class StorageBackend(Protocol):
 
 def _sqlite_path_from_url(raw_url: str, fallback: Path) -> Path:
     parts = urllib.parse.urlsplit(raw_url)
+    if parts.query:
+        raise ValueError(
+            f"Unsupported query parameters in sqlite URL {raw_url!r}: {parts.query!r}"
+        )
     netloc = urllib.parse.unquote(parts.netloc or "")
     path = urllib.parse.unquote(parts.path or "")
     if netloc:
@@ -228,7 +232,7 @@ def open_storage_backend(
             embeddings,
             connect_fn=connect_fn,
             init_schema=migrate,
-            vector_dim=int(getattr(embeddings, "dimension", 384) or 384),
+            vector_dim=embeddings.dimension,
         )
     raise ValueError(
         f"Unsupported RECALLKEEPER_DATABASE_URL scheme {scheme!r}: "

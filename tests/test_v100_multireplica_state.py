@@ -102,7 +102,7 @@ class _SharedPgCursor:
             with self._s.lock:
                 self._s.oauth_state[1] = str(params[0])
             return
-        if norm.startswith("SELECT pg_advisory_xact_lock(hashtext("):
+        if norm.startswith("SELECT pg_advisory_xact_lock(hashtextextended("):
             key = str(params[0])
             with self._s.lock:
                 lk = self._s.rl_locks.setdefault(key, threading.Lock())
@@ -350,12 +350,22 @@ def test_postgres_rate_limit_window_cleanup_no_dsn_leak_and_fail_open() -> None:
         raise RuntimeError(f"down {dsn}")
 
     broken = PostgresRateLimitBackend(dsn, connect_fn=failing_connect)
-    mini = Starlette(routes=[Route("/livez", lambda _r: JSONResponse({"ok": True}), methods=["GET"])])
+    mini = Starlette(
+        routes=[
+            Route("/livez", lambda _r: JSONResponse({"ok": True}), methods=["GET"]),
+            Route("/readyz", lambda _r: JSONResponse({"ok": True}), methods=["GET"]),
+            Route("/mcp", lambda _r: JSONResponse({"ok": True}), methods=["GET"]),
+        ]
+    )
     mini.add_middleware(RateLimitMiddleware, max_per_minute=2, backend=broken)
     with TestClient(mini) as client:
         assert client.get("/livez").status_code == 200
+        assert client.get("/readyz").status_code == 200
+        assert client.get("/mcp").status_code == 200
+        assert client.get("/mcp").status_code == 200
+        assert client.get("/mcp").status_code == 429
         assert client.get("/livez").status_code == 200
-        assert client.get("/livez").status_code == 429
+        assert client.get("/readyz").status_code == 200
 
 
 def test_two_replicas_share_oauth_pkce_revocation_and_rate_limit(
@@ -503,18 +513,32 @@ def test_two_replicas_share_oauth_pkce_revocation_and_rate_limit(
     def _ok(_req: Request) -> JSONResponse:
         return JSONResponse({"ok": True})
 
-    m1 = Starlette(routes=[Route("/livez", _ok, methods=["GET"])])
+    m1 = Starlette(
+        routes=[
+            Route("/livez", _ok, methods=["GET"]),
+            Route("/readyz", _ok, methods=["GET"]),
+            Route("/mcp", _ok, methods=["GET"]),
+        ]
+    )
     m1.add_middleware(RateLimitMiddleware, max_per_minute=cfg.rate_limit_per_minute, backend=rl1)
-    m2 = Starlette(routes=[Route("/livez", _ok, methods=["GET"])])
+    m2 = Starlette(
+        routes=[
+            Route("/livez", _ok, methods=["GET"]),
+            Route("/readyz", _ok, methods=["GET"]),
+            Route("/mcp", _ok, methods=["GET"]),
+        ]
+    )
     m2.add_middleware(RateLimitMiddleware, max_per_minute=cfg.rate_limit_per_minute, backend=rl2)
     try:
         with TestClient(m1) as c1, TestClient(m2) as c2:
+            assert c1.get("/mcp").status_code == 200
+            assert c2.get("/mcp").status_code == 200
+            assert c1.get("/mcp").status_code == 200
+            assert c2.get("/mcp").status_code == 200
+            assert c1.get("/mcp").status_code == 429
+            assert c2.get("/mcp").status_code == 429
             assert c1.get("/livez").status_code == 200
-            assert c2.get("/livez").status_code == 200
-            assert c1.get("/livez").status_code == 200
-            assert c2.get("/livez").status_code == 200
-            assert c1.get("/livez").status_code == 429
-            assert c2.get("/livez").status_code == 429
+            assert c2.get("/readyz").status_code == 200
     finally:
         rl1.close()
         rl2.close()

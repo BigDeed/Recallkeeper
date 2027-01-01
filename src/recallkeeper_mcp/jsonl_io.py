@@ -227,6 +227,10 @@ def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
     for key in columns - _INT_COLUMNS - {"tags"}:
         if key in rec:
             _opt_str(rec, key, line)
+    if rec.get("content_hash"):
+        expected_hash = content_hash(rec["content"])
+        if rec["content_hash"] != expected_hash:
+            raise ImportFormatError(line, "content_hash does not match content")
     if "scope" in rec and rec["scope"] is None:
         raise ImportFormatError(line, "scope must be a string")
     scope_val = rec.get("scope", "shared")
@@ -361,7 +365,10 @@ def parse_and_validate(
 
 
 def _tombstone(conn: sqlite3.Connection, memory_id: str, reason: str) -> bool:
-    conn.execute("UPDATE memories SET superseded_by = NULL WHERE id = ?", (memory_id,))
+    conn.execute(
+        "UPDATE memories SET superseded_by = NULL WHERE id = ? AND legal_hold = 0",
+        (memory_id,),
+    )
     cur = conn.execute(
         "UPDATE memories SET "
         "forgotten_at = COALESCE(forgotten_at, ?), "
@@ -407,7 +414,7 @@ def _insert_v2(
     values["legal_hold"] = int(rec.get("legal_hold") or 0)
     values.setdefault("principal", None)
     values.setdefault("legal_hold_reason", None)
-    values["content_hash"] = rec.get("content_hash") or content_hash(rec["content"])
+    values["content_hash"] = content_hash(rec["content"])
     values["superseded_by"] = superseded_by
     # Never trust a lower class than the text earns.
     haystack_tags = [*rec.get("tags", [])]

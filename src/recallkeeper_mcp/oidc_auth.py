@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
 import jwt
@@ -66,21 +66,65 @@ def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     )
 
 
-def _check_resolved_host(host: str, port: int, *, what: str, allow_private: bool) -> None:
-    if allow_private:
-        return
+def _check_resolved_host(
+    host: str, port: int, *, what: str, allow_private: bool
+) -> list[tuple[int, str]]:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError(f"{what} host could not be resolved") from exc
+    targets: list[tuple[int, str]] = []
+    seen: set[tuple[int, str]] = set()
     for info in infos:
-        raw_ip = info[4][0]
-        try:
-            addr = ipaddress.ip_address(raw_ip)
-        except ValueError:
+        family = info[0]
+        if family not in (socket.AF_INET, socket.AF_INET6):
             continue
-        if _is_disallowed_ip(addr):
-            raise ValueError(f"{what} must not resolve to a private, loopback, or link-local address")
+        raw_ip = str(info[4][0])
+        if "%" in raw_ip:
+            if not allow_private:
+                raise ValueError(f"{what} must not resolve to a private, loopback, or link-local address")
+        else:
+            try:
+                addr = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                continue
+            if not allow_private and _is_disallowed_ip(addr):
+                raise ValueError(f"{what} must not resolve to a private, loopback, or link-local address")
+        key = (int(family), raw_ip)
+        if key not in seen:
+            seen.add(key)
+            targets.append(key)
+    if not targets:
+        raise ValueError(f"{what} host resolved to no usable addresses")
+    return targets
+
+
+def _build_pinned_request_target(
+    url: str, ip_str: str
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    parts = urlsplit(url)
+    orig_host = (parts.hostname or "").lower()
+    default_port = 443 if parts.scheme == "https" else 80
+    port_suffix = f":{parts.port}" if parts.port is not None and parts.port != default_port else ""
+    netloc_ip = f"[{ip_str}]" if ":" in ip_str else ip_str
+    host_header = f"[{orig_host}]{port_suffix}" if ":" in orig_host else f"{orig_host}{port_suffix}"
+    pinned_url = urlunsplit((parts.scheme, f"{netloc_ip}{port_suffix}", parts.path, parts.query, ""))
+    extensions: dict[str, Any] = {"sni_hostname": orig_host} if parts.scheme == "https" else {}
+    return pinned_url, {"Host": host_header}, extensions
+
+
+def _resolve_pinned_target(url: str, *, what: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    is_loopback_http = parts.scheme == "http" and host in _LOOPBACK_HOSTS
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    targets = _check_resolved_host(
+        host,
+        port,
+        what=what,
+        allow_private=is_loopback_http or _allow_private_endpoints(),
+    )
+    return _build_pinned_request_target(url, targets[0][1])
 
 
 def _validate_endpoint_url(
@@ -201,21 +245,21 @@ def _read_bounded_json_response(resp: httpx.Response, *, limit: int = _MAX_JWKS_
     return json.loads(b"".join(chunks))
 
 
-def _fetch_jwks_http(url: str) -> dict[str, Any]:
+def _fetch_jwks_http(url: str, *, transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
     checked = _validate_endpoint_url(url, what="oidc_jwks_url")
-    parts = urlsplit(checked)
-    host = (parts.hostname or "").lower()
-    is_loopback_http = parts.scheme == "http" and host in _LOOPBACK_HOSTS
-    _check_resolved_host(
-        host,
-        parts.port or (443 if parts.scheme == "https" else 80),
-        what="oidc_jwks_url",
-        allow_private=is_loopback_http or _allow_private_endpoints(),
-    )
-    with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
-        with client.stream("GET", checked) as resp:
-            resp.raise_for_status()
-            data = _read_bounded_json_response(resp, limit=_MAX_JWKS_BYTES, what="JWKS response")
+    if transport is not None:
+        with httpx.Client(
+            follow_redirects=False, timeout=_JWKS_TIMEOUT_S, transport=transport
+        ) as client:
+            with client.stream("GET", checked) as resp:
+                resp.raise_for_status()
+                data = _read_bounded_json_response(resp, limit=_MAX_JWKS_BYTES, what="JWKS response")
+    else:
+        pinned_url, headers, extensions = _resolve_pinned_target(checked, what="oidc_jwks_url")
+        with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
+            with client.stream("GET", pinned_url, headers=headers, extensions=extensions) as resp:
+                resp.raise_for_status()
+                data = _read_bounded_json_response(resp, limit=_MAX_JWKS_BYTES, what="JWKS response")
     if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
         raise ValueError("JWKS document must contain a keys array")
     return data
@@ -296,7 +340,6 @@ class OidcVerifier:
                 if (
                     self._last_failed_refresh > 0.0
                     and (now - self._last_failed_refresh) < _JWKS_FAILURE_BACKOFF_S
-                    and missing_kid is None
                 ):
                     return list(self._jwks_keys)
             return None
@@ -511,6 +554,7 @@ def exchange_oidc_code(
     expected_nonce: str,
     client_secret: str | None = None,
     http_post: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> tuple[AccessToken, ClientPolicy]:
     """Exchange an authorization code with PKCE and verify the returned id_token and nonce."""
     endpoint = _validate_endpoint_url(token_endpoint, what="oidc_token_endpoint")
@@ -526,18 +570,23 @@ def exchange_oidc_code(
         form["client_secret"] = client_secret
     if http_post is not None:
         payload = http_post(endpoint, form)
+    elif transport is not None:
+        with httpx.Client(
+            follow_redirects=False, timeout=_JWKS_TIMEOUT_S, transport=transport
+        ) as client:
+            with client.stream("POST", endpoint, data=form) as resp:
+                resp.raise_for_status()
+                payload = _read_bounded_json_response(
+                    resp, limit=_MAX_JWKS_BYTES, what="OIDC token response"
+                )
     else:
-        parts = urlsplit(endpoint)
-        host = (parts.hostname or "").lower()
-        is_loopback_http = parts.scheme == "http" and host in _LOOPBACK_HOSTS
-        _check_resolved_host(
-            host,
-            parts.port or (443 if parts.scheme == "https" else 80),
-            what="oidc_token_endpoint",
-            allow_private=is_loopback_http or _allow_private_endpoints(),
+        pinned_url, headers, extensions = _resolve_pinned_target(
+            endpoint, what="oidc_token_endpoint"
         )
         with httpx.Client(follow_redirects=False, timeout=_JWKS_TIMEOUT_S) as client:
-            with client.stream("POST", endpoint, data=form) as resp:
+            with client.stream(
+                "POST", pinned_url, data=form, headers=headers, extensions=extensions
+            ) as resp:
                 resp.raise_for_status()
                 payload = _read_bounded_json_response(
                     resp, limit=_MAX_JWKS_BYTES, what="OIDC token response"

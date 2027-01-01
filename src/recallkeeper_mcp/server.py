@@ -59,7 +59,7 @@ from recallkeeper_mcp.secrets_guard import SecretFound
 from recallkeeper_mcp.config import Settings, env, load_settings, owner_name
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.metrics import MetricsRegistry
-from recallkeeper_mcp.oauth_store import is_postgres_url
+from recallkeeper_mcp.oauth_store import PostgresOAuthStore, is_postgres_url
 from recallkeeper_mcp.rate_limit import PostgresRateLimitBackend, RateLimitMiddleware
 from recallkeeper_mcp.scheduler import start_scheduler
 from recallkeeper_mcp.migrations import SchemaVersionError
@@ -244,9 +244,21 @@ def create_mcp_server(
         # Opt-in only. resource_server_url stays unset so FastMCP itself still does not
         # advertise OAuth; the routes and the 401 hint below are added only in this branch.
         oauth_service = build_oauth_service(settings, verifier)
+        verifier.attach_oauth_store(oauth_service.store)
         token_verifier = DualTokenVerifier(verifier, oauth_service)
     else:
         oauth_service = None
+        if (
+            getattr(verifier, "_oidc_verifier", None) is not None
+            and is_postgres_url(settings.database_url)
+            and getattr(verifier, "_oauth_store", None) is None
+        ):
+            shared_oauth_store: PostgresOAuthStore | None = PostgresOAuthStore(
+                str(settings.database_url).strip()
+            )
+            verifier.attach_oauth_store(shared_oauth_store)
+        else:
+            shared_oauth_store = None
 
     @asynccontextmanager
     async def lifespan(_app: FastMCP) -> AsyncIterator[None]:
@@ -282,6 +294,8 @@ def create_mcp_server(
         setattr(mcp, "_recallkeeper_oauth_store", oauth_service.store)
         register_oauth_routes(mcp, oauth_service)
         install_resource_metadata(mcp, oauth_service)
+    elif shared_oauth_store is not None:
+        setattr(mcp, "_recallkeeper_oauth_store", shared_oauth_store)
     return _register_tools(mcp, settings, store, token_verifier)
 
 
@@ -839,7 +853,12 @@ def _register_tools(
                 client_id=policy.client_id,
                 include_hidden=include_hidden,
             )
-        store.note_use([r["id"] for r in results])  # memory only (R3-b use counts)
+        ids = [r["id"] for r in results]
+        if ids:
+            if getattr(store, "db_path", None) is None:
+                await _db_write(store.note_use, ids)
+            else:
+                store.note_use(ids)  # memory only (R3-b use counts)
         return {"results": results}
 
     @tool()
@@ -867,7 +886,12 @@ def _register_tools(
                 client_id=policy.client_id,
                 denied=_effective_denied(policy),
             )
-        store.note_use(_ask_ids(out))  # memory only (R3-b use counts)
+        ids = _ask_ids(out)
+        if ids:
+            if getattr(store, "db_path", None) is None:
+                await _db_write(store.note_use, ids)
+            else:
+                store.note_use(ids)  # memory only (R3-b use counts)
         return out
 
     @tool()
@@ -1547,7 +1571,14 @@ def run_server() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         mcp, settings = build_app()
-    except (dbguard.MissingDatabaseError, SchemaVersionError, ToolsetError, ScopeError, OAuthConfigError) as exc:
+    except (
+        dbguard.MissingDatabaseError,
+        SchemaVersionError,
+        ToolsetError,
+        ScopeError,
+        OAuthConfigError,
+        ValueError,
+    ) as exc:
         # A lost database, a schema newer than this code, or an unknown toolset name: one
         # plain sentence, exit 2.
         print(f"recallkeeper: {exc}", file=sys.stderr)

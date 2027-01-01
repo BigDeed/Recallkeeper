@@ -127,6 +127,8 @@ def resolve_entity(conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
     if not ref or not ref.strip():
         return None
     key = norm_text(ref)
+    if not key:
+        return None
     for row in conn.execute("SELECT * FROM entities"):
         names = {row["id"].replace("-", " "), row["name"], *json.loads(row["aliases"])}
         if key in {norm_text(n) for n in names}:
@@ -134,12 +136,20 @@ def resolve_entity(conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
     return None
 
 
-def require_entities(conn: sqlite3.Connection, refs: list[str]) -> list[str]:
+def require_entities(
+    conn: sqlite3.Connection,
+    refs: list[str],
+    *,
+    can_view: Callable[[str], bool] | None = None,
+) -> list[str]:
     slugs: list[str] = []
     for ref in refs:
         row = resolve_entity(conn, ref)
         if row is None:
-            valid = ", ".join(r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id"))
+            all_ids = [r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id")]
+            if can_view is not None:
+                all_ids = [eid for eid in all_ids if can_view(eid)]
+            valid = ", ".join(all_ids)
             raise ValueError(
                 f"Unknown entity {ref!r}. Valid entities: {valid}. Use add_entity to create one."
             )
@@ -171,7 +181,14 @@ def add_entity(
         if can_view_entity is not None and not can_view_entity(existing["id"]):
             raise ValueError("Entity name is unavailable.")
         raise ValueError(f"Entity already exists: {existing['id']}")
-    alias_list = [a.strip() for a in (aliases or []) if a and a.strip()]
+    alias_list: list[str] = []
+    for raw in aliases or []:
+        if not raw or not raw.strip():
+            continue
+        cleaned = raw.strip()
+        if not norm_text(cleaned):
+            raise ValueError(f"Invalid alias {raw!r}: must contain at least one letter or digit.")
+        alias_list.append(cleaned)
     conn.execute(
         "INSERT INTO entities (id, name, type, aliases, description, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -253,7 +270,8 @@ def _active_memories(
     """
     sql = (
         "SELECT m.id, m.content, m.subject, m.tags FROM memories m "
-        "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL" + visible_sql
+        "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+        + visible_sql
     )
     return sql, tuple(visible_params)
 
@@ -381,7 +399,10 @@ def update_entity(
 ) -> dict[str, object]:
     row = resolve_entity(conn, entity)
     if row is None:
-        valid = ", ".join(r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id"))
+        all_ids = [r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id")]
+        if can_view_entity is not None:
+            all_ids = [eid for eid in all_ids if can_view_entity(eid)]
+        valid = ", ".join(all_ids)
         raise ValueError(
             f"Unknown entity {entity!r}. Valid entities: {valid}. Use add_entity to create one."
         )
@@ -409,6 +430,8 @@ def update_entity(
         a = raw.strip()
         if not a:
             continue
+        if not norm_text(a):
+            raise ValueError(f"Invalid alias {raw!r}: must contain at least one letter or digit.")
         if norm_text(a) in {norm_text(x) for x in new_aliases}:
             continue
         other = resolve_entity(conn, a)
@@ -423,6 +446,15 @@ def update_entity(
 
     new_name = name.strip() if name is not None else row["name"]
     new_desc = description if description is not None else row["description"]
+
+    if name is not None and new_name:
+        existing = resolve_entity(conn, new_name)
+        if existing is not None and existing["id"] != slug:
+            if can_view_entity is not None and not can_view_entity(existing["id"]):
+                raise ValueError("Entity name is unavailable.")
+            raise ValueError(
+                f"Entity name {new_name!r} already belongs to entity {existing['id']!r} ({existing['name']})."
+            )
 
     name_changed = name is not None and norm_text(name) != norm_text(row["name"])
     alias_changed = bool(to_add or aliases_removed)

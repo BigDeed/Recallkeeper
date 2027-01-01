@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hmac
 import logging
 import os
@@ -9,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
 from mcp.server.auth.provider import AccessToken
@@ -165,11 +166,16 @@ class FileTokenVerifier:
         self.token_file = token_file
         self.tokens_dir = tokens_dir
         self._oidc_verifier = oidc_verifier
+        self._oauth_store: Any = None
         self._oidc_lock = threading.Lock()
         self._oidc_policies: dict[str, tuple[ClientPolicy, float, float]] = {}
         self._force = False
         self._state = self._load()
         self._next_check = _now() + RELOAD_INTERVAL_SECONDS
+
+    def attach_oauth_store(self, oauth_store: Any) -> None:
+        """Attach a shared OAuthStore/PostgresOAuthStore for cross-replica OIDC iat checks."""
+        self._oauth_store = oauth_store
 
     # ---- state building -------------------------------------------------------------
 
@@ -467,8 +473,29 @@ class FileTokenVerifier:
                 )
                 if verified is not None:
                     access, policy, claims = verified
+                    raw_iat = claims.get("iat")
+                    norm_iat = (
+                        int(raw_iat)
+                        if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool)
+                        else None
+                    )
+                    if self._oauth_store is not None:
+                        try:
+                            allowed = await anyio.to_thread.run_sync(
+                                functools.partial(
+                                    self._oauth_store.check_and_update_oidc_iat,
+                                    policy.client_id,
+                                    iat=norm_iat,
+                                    exp=int(access.expires_at or 0),
+                                )
+                            )
+                        except ValueError:
+                            logger.error("Shared OIDC state check failed; rejecting JWT")
+                            return None
+                        if not allowed:
+                            return None
                     if not self._remember_oidc_policy(
-                        policy, access.expires_at, issued_at=claims.get("iat")
+                        policy, access.expires_at, issued_at=raw_iat
                     ):
                         return None
                     return access

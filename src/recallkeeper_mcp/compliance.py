@@ -92,7 +92,11 @@ def _append_jsonl_sink(event: dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with _SINK_LOCK:
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = os.open(
+                str(path),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
             try:
                 view = memoryview(line)
                 sent = 0
@@ -718,6 +722,7 @@ def _scrub_subject_aux_tables(
     entity_id: str | None,
     entity_name_keys: Sequence[str] = (),
     entity_deleted: bool,
+    scrub_rejected: bool = True,
 ) -> None:
     """Remove residual references to purged memories/entities from auxiliary tables."""
     if delete_ids:
@@ -726,7 +731,8 @@ def _scrub_subject_aux_tables(
             chunk = sorted_ids[start : start + 500]
             marks = ",".join("?" * len(chunk))
             conn.execute(f"DELETE FROM feedback WHERE memory_id IN ({marks})", chunk)
-            conn.execute(f"DELETE FROM rejected_values WHERE memory_id IN ({marks})", chunk)
+            if scrub_rejected:
+                conn.execute(f"DELETE FROM rejected_values WHERE memory_id IN ({marks})", chunk)
             conn.execute(f"DELETE FROM summary_state WHERE summary_id IN ({marks})", chunk)
     if entity_deleted and entity_id is not None:
         esc_eid = _like_escape(entity_id)

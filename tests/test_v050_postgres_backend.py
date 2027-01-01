@@ -149,6 +149,26 @@ class _FakeCursor:
             self._conn.audit.append(rec)
             self._rows = [{"seq": seq}]
             return
+        if sql.startswith("SELECT m.source_bot, m.provenance, m.sensitivity"):
+            self._rows = [
+                {
+                    "source_bot": r.get("source_bot"),
+                    "provenance": r.get("provenance"),
+                    "sensitivity": r.get("sensitivity"),
+                    "no_vec": r.get("embedding") is None,
+                }
+                for r in self._conn.memories.values()
+                if not r.get("forgotten_at")
+            ]
+            return
+        if sql.startswith("SELECT pg_database_size("):
+            self._rows = [{"sz": 4096}]
+            return
+        if sql.startswith("SELECT * FROM rejected_values WHERE content_hash = %s") or sql.startswith(
+            "SELECT * FROM rejected_values WHERE value_key = %s"
+        ):
+            self._rows = []
+            return
         if sql.startswith("SELECT * FROM access_audit_log ORDER BY seq ASC"):
             self._rows = [dict(r) for r in self._conn.audit]
             return
@@ -368,9 +388,21 @@ def test_postgres_crud_rrf_parameterization_legal_hold_secrets_and_audit() -> No
             assert asked["confidence"] == "sure" and asked["current"]["id"] == mid
             briefed = store.brief(viewer="pike", client_id="eng-worker", topic="rotation")
             assert briefed["recent"] and briefed["recent"][0]["id"] == mid
+            # Seed a project-scoped rotation fact for bubble() (team:eng facts must stay excluded from project details).
+            api_mid = store.remember_detailed(
+                "API project rotation window",
+                "fact",
+                "pike",
+                subject="rotation",
+                tags=["goal"],
+                write_scope=WriteScope("project", "api"),
+                client_id="eng-worker",
+            )["id"]
+            assert api_mid in conn.memories
             bubbled = store.bubble(project="api", topic="rotation", viewer="pike", client_id="eng-worker")
             assert bubbled["version"] == 1 and bubbled["details"]
-            assert any("rotation" in item["text"] for item in bubbled["details"])
+            assert any("API project rotation window" in item["text"] for item in bubbled["details"])
+            assert not any("DROP TABLE" in item["text"] for item in bubbled["details"])
             # 16-hex bubble cursor returns unchanged mode, and denied tools must not query.
             bubbled_cursor = store.bubble(
                 project="api",

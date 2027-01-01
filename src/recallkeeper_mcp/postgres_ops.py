@@ -39,20 +39,30 @@ from recallkeeper_mcp.bubbles import (
     unchanged_bubble,
 )
 from recallkeeper_mcp.client_policy import get_policy, may_replace_owner_rules, owner_level
-from recallkeeper_mcp.dates import parse_iso_date
+from recallkeeper_mcp.dates import normalize_created_at, parse_created_at, parse_iso_date
 from recallkeeper_mcp.embeddings import EmbeddingService
-from recallkeeper_mcp.entities import ENTITY_TYPES, slugify
-from recallkeeper_mcp.provenance import GOVERNED_KINDS
+from recallkeeper_mcp.entities import (
+    ENTITY_TYPES,
+    EntityMatcher,
+    memory_haystack,
+    norm_text,
+    slugify,
+)
+from recallkeeper_mcp.ingest import ref_hash as ingest_ref_hash
+from recallkeeper_mcp.kinds import parse_kind
+from recallkeeper_mcp.policy_enforcement import strip_owner_words_if_needed
+from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind, default_provenance
+from recallkeeper_mcp.rejections import RejectedValueError
 from recallkeeper_mcp.scopes import WriteScope, call_scope, visibility_now
-from recallkeeper_mcp.secrets_guard import check_no_secrets
-from recallkeeper_mcp.sensitivity import parse_sensitivity, privileged_listing, resolve_viewer
+from recallkeeper_mcp.secrets_guard import SecretFound, check_no_secrets
+from recallkeeper_mcp.sensitivity import classify, parse_sensitivity, privileged_listing, rank, resolve_viewer
 from recallkeeper_mcp.site_profile import current_profile
-from recallkeeper_mcp.store_locks import content_hash, utc_now_iso
+from recallkeeper_mcp.store_locks import content_hash, normalize_content, parse_tags, utc_now_iso
 from recallkeeper_mcp.visibility import FLEET_CLIENT_ID, _projects_of, _teams_of, report_scope_for, scope_for
 
 log = logging.getLogger(__name__)
 
-_MAX_INGEST_BATCH = 500
+_MAX_INGEST_BATCH = 200
 _FEEDBACK_NOTE_CHARS = 300
 _RECEIPTS_MAX = 100
 _MAX_CARDS = 50
@@ -84,6 +94,18 @@ class _PgHost(Protocol):
     def _flag_visible(
         self, memory_ids: Sequence[str], viewer: str | None, client_id: str
     ) -> bool: ...
+    def _refuse_rejected_pg(
+        self,
+        content: str,
+        ch: str,
+        subject: str | None,
+        owner_words: bool,
+        *,
+        bot: str | None,
+        client_id: str,
+        entities: Sequence[str] = (),
+        tags: Sequence[str] = (),
+    ) -> None: ...
     def metrics_gauges(self) -> tuple[int, int]: ...
     def review_cards(
         self,
@@ -256,11 +278,13 @@ def _scrub_pg_aux_tables(
     entity_id: str | None = None,
     entity_name_keys: Sequence[str] = (),
     entity_deleted: bool = False,
+    scrub_rejected: bool = True,
 ) -> None:
     """Mirror compliance._scrub_subject_aux_tables for Postgres backends."""
     for mid in sorted(delete_ids):
         host._execute("DELETE FROM feedback WHERE memory_id = %s", [mid])
-        host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
+        if scrub_rejected:
+            host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
         host._execute("DELETE FROM summary_state WHERE summary_id = %s", [mid])
     if entity_deleted and entity_id is not None:
         esc_eid = _like_escape(entity_id)
@@ -323,8 +347,24 @@ def _scrub_pg_aux_tables(
 
 
 def _subject_hash(entity_id: str | None, principal: str | None) -> str:
-    raw = f"entity={entity_id or ''}|principal={principal or ''}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    canonical = json.dumps(
+        {"entity": entity_id, "principal": principal},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _audit_partition(row: dict[str, Any]) -> tuple[str, str, str]:
+    sc = str(row.get("scope") or "shared")
+    sk = str(row.get("scope_key") or "")
+    author = (
+        (canonical_bot(str(row.get("source_bot") or "")) or "")
+        if sc in ("private", "session")
+        else ""
+    )
+    return (sc, sk, author)
 
 
 def _norm_project_key(raw: str) -> str:
@@ -336,6 +376,56 @@ def _tag_applies_to(tags: Sequence[str], project: str) -> bool:
     return any(t.strip().lower() == needle for t in tags)
 
 
+def _pg_priority_sql() -> tuple[str, str, list[Any]]:
+    lowered = [t.lower() for t in BUBBLE_PRIORITY_TAGS]
+    likes = " OR ".join(
+        "EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) = %s)"
+        for _ in lowered
+    )
+    order = (
+        "CASE "
+        + " ".join(
+            f"WHEN EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) = %s) THEN {i}"
+            for i in range(len(lowered))
+        )
+        + f" ELSE {len(lowered)} END"
+    )
+    return likes, order, lowered
+
+
+def _narrowest_replace_scope(mem_rows: Sequence[dict[str, Any]]) -> WriteScope:
+    scopes = [WriteScope.from_row(r) for r in mem_rows]
+    priv_authors = {
+        canonical_bot(str(r.get("source_bot") or ""))
+        for r, sc in zip(mem_rows, scopes, strict=True)
+        if sc.scope == "private"
+    }
+    if len(priv_authors) > 1:
+        raise ValueError("Cannot replace private memories from different authors.")
+    sessions = {sc.key for sc in scopes if sc.scope == "session"}
+    if len(sessions) > 1:
+        raise ValueError("Cannot replace memories from different session scopes.")
+    projects = {sc.key for sc in scopes if sc.scope == "project"}
+    if len(projects) > 1:
+        raise ValueError("Cannot replace memories from different project scopes.")
+    teams = {sc.key for sc in scopes if sc.scope == "team"}
+    if len(teams) > 1:
+        raise ValueError("Cannot replace memories from different team scopes.")
+    if projects and teams:
+        raise ValueError("Cannot replace memories from incompatible project and team scopes.")
+    expiries = [str(sc.expires_at) for sc in scopes if sc.expires_at is not None]
+    min_exp = min(expiries) if expiries else None
+    if priv_authors:
+        return WriteScope("private", None, expires_at=min_exp)
+    if sessions:
+        return WriteScope("session", next(iter(sessions)), expires_at=min_exp)
+    if projects:
+        return WriteScope("project", next(iter(projects)), expires_at=min_exp)
+    if teams:
+        return WriteScope("team", next(iter(teams)), expires_at=min_exp)
+    return WriteScope("shared", None, expires_at=min_exp)
+
+
 def _priority_rank(tags: Sequence[str]) -> int:
     lowered = {t.strip().lower() for t in tags}
     for idx, tag in enumerate(BUBBLE_PRIORITY_TAGS):
@@ -344,7 +434,7 @@ def _priority_rank(tags: Sequence[str]) -> int:
     return len(BUBBLE_PRIORITY_TAGS)
 
 
-def _safe_int_vec(vec: Any, expected_dim: int) -> str:
+def _safe_int_vec(vec: Any, expected_dim: int) -> str | None:
     from recallkeeper_mcp.postgres_backend import _format_vector_literal
 
     return _format_vector_literal(vec, expected_dim=expected_dim)
@@ -476,7 +566,6 @@ class PostgresOpsMixin:
         viewer: str | None = None,
         client_id: str = "fleet",
     ) -> dict[str, Any]:
-        del viewer
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("Entity name must not be empty")
@@ -488,9 +577,15 @@ class PostgresOpsMixin:
         now = utc_now_iso()
         with self._lock:
             try:
-                existing = self._fetchone("SELECT * FROM entities WHERE id = %s", [eid])
-                if existing is not None:
-                    raise ValueError(f"Entity already exists: {eid}")
+                existing_id = self._resolve_entity_id(clean_name)
+                if existing_id is None:
+                    existing = self._fetchone("SELECT * FROM entities WHERE id = %s", [eid])
+                    if existing is not None:
+                        existing_id = str(existing["id"])
+                if existing_id is not None:
+                    if not self._can_view_entity(existing_id, viewer, client_id):
+                        raise ValueError("Entity name is unavailable.")
+                    raise ValueError(f"Entity already exists: {existing_id}")
                 self._execute(
                     "INSERT INTO entities (id, name, type, aliases, description, created_at, source) "
                     "VALUES (%s, %s, %s, %s::jsonb, %s, %s, 'manual')",
@@ -535,41 +630,117 @@ class PostgresOpsMixin:
             new_name = (name or "").strip() if name is not None else str(row["name"])
             if not new_name:
                 raise ValueError("Entity name must not be empty")
+            if name is not None:
+                existing_id = self._resolve_entity_id(new_name)
+                if existing_id is not None and existing_id != eid:
+                    if not self._can_view_entity(existing_id, viewer, client_id):
+                        raise ValueError("Entity name is unavailable.")
+                    raise ValueError(
+                        f"Entity name {new_name!r} already belongs to entity {existing_id!r}."
+                    )
             new_desc = description.strip() if description is not None else str(row.get("description") or "")
             aliases = _json_list(row.get("aliases"))
-            add_clean = [a.strip() for a in (add_aliases or []) if a and a.strip()]
-            rem_lower = {a.strip().lower() for a in (remove_aliases or []) if a and a.strip()}
-            updated_aliases = [a for a in aliases if a.lower() not in rem_lower]
-            existing_lower = {a.lower() for a in updated_aliases}
-            for alias in add_clean:
-                if alias.lower() not in existing_lower:
-                    updated_aliases.append(alias)
-                    existing_lower.add(alias.lower())
-            if not dry_run:
-                try:
+            rem_keys = {norm_text(a) for a in (remove_aliases or []) if a and norm_text(a)}
+            updated_aliases = [a for a in aliases if norm_text(a) not in rem_keys]
+            existing_keys = {norm_text(a) for a in updated_aliases}
+            to_add: list[str] = []
+            for raw_alias in add_aliases or []:
+                alias = raw_alias.strip()
+                if not alias:
+                    continue
+                akey = norm_text(alias)
+                if not akey:
+                    raise ValueError(f"Invalid alias {raw_alias!r}: must contain at least one letter or digit.")
+                if akey in existing_keys:
+                    continue
+                other_id = self._resolve_entity_id(alias)
+                if other_id is not None and other_id != eid:
+                    if not self._can_view_entity(other_id, viewer, client_id):
+                        raise ValueError(f"Alias {alias!r} is unavailable.")
+                    raise ValueError(f"Alias {alias!r} already belongs to entity {other_id!r}.")
+                updated_aliases.append(alias)
+                to_add.append(alias)
+                existing_keys.add(akey)
+            matching_changed = (
+                (name is not None and norm_text(new_name) != norm_text(str(row["name"])))
+                or bool(to_add)
+                or len(updated_aliases) != len(aliases)
+            )
+            links_added: list[dict[str, str]] = []
+            links_removed: list[dict[str, str]] = []
+            try:
+                if matching_changed:
+                    all_ents = self._fetchall("SELECT id, name, aliases FROM entities")
+                    matcher_rows = [
+                        (
+                            str(er["id"]),
+                            new_name if str(er["id"]) == eid else str(er["name"]),
+                            updated_aliases if str(er["id"]) == eid else _json_list(er.get("aliases")),
+                        )
+                        for er in all_ents
+                    ]
+                    matcher = EntityMatcher.from_rows(matcher_rows)
+                    mem_rows = self._fetchall(
+                        "SELECT * FROM memories "
+                        "WHERE forgotten_at IS NULL AND superseded_by IS NULL AND hidden_by IS NULL"
+                    )
+                    now = utc_now_iso()
+                    for mr in mem_rows:
+                        mid = str(mr["id"])
+                        if not self._can_view(mr, viewer, client_id):
+                            continue
+                        hay = memory_haystack(
+                            str(mr.get("content") or ""),
+                            mr.get("subject"),
+                            _json_list(mr.get("tags")),
+                        )
+                        wants = eid in matcher.match(hay)
+                        cur_links = self._fetchall(
+                            "SELECT entity_id, source FROM memory_entities WHERE memory_id = %s",
+                            [mid],
+                        )
+                        cur_entry = next((cl for cl in cur_links if str(cl["entity_id"]) == eid), None)
+                        if wants and cur_entry is None:
+                            links_added.append({"memory_id": mid, "entity_id": eid})
+                            if not dry_run:
+                                self._execute(
+                                    "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
+                                    "VALUES (%s, %s, 'auto', %s) ON CONFLICT DO NOTHING",
+                                    [mid, eid, now],
+                                )
+                        elif not wants and cur_entry is not None and str(cur_entry.get("source") or "") == "auto":
+                            links_removed.append({"memory_id": mid, "entity_id": eid})
+                            if not dry_run:
+                                self._execute(
+                                    "DELETE FROM memory_entities "
+                                    "WHERE memory_id = %s AND entity_id = %s AND source = 'auto'",
+                                    [mid, eid],
+                                )
+                if not dry_run:
                     self._execute(
                         "UPDATE entities SET name = %s, description = %s, aliases = %s::jsonb "
                         "WHERE id = %s",
                         [new_name, new_desc, json.dumps(updated_aliases), eid],
                     )
                     self._commit()
-                except Exception:
-                    self._rollback()
-                    raise
+            except Exception:
+                self._rollback()
+                raise
         ent_out = {
             **_entity_dict(row),
             "name": new_name,
             "description": new_desc,
             "aliases": updated_aliases,
         }
+        affected = sorted({x["memory_id"] for x in (*links_added, *links_removed)})
         return {
             "entity": ent_out,
             "dry_run": bool(dry_run),
-            "links_added": [],
-            "links_removed": [],
-            "links_added_count": 0,
-            "links_removed_count": 0,
-            "affected_memory_ids": [],
+            "links_added": links_added,
+            "links_removed": links_removed,
+            "links_added_count": len(links_added),
+            "links_removed_count": len(links_removed),
+            "affected_memory_ids": affected,
         }
 
     def about(
@@ -641,9 +812,9 @@ class PostgresOpsMixin:
         with self._acquire_read_conn():
             if subject and subject.strip():
                 eid = self._resolve_entity_id(subject)
+                if eid is not None and not self._can_view_entity(eid, viewer, client_id):
+                    eid = None
                 if eid is not None:
-                    if not self._can_view_entity(eid, viewer, client_id):
-                        raise ValueError(f"Unknown entity {subject!r}")
                     where += (
                         " AND EXISTS (SELECT 1 FROM memory_entities me "
                         "WHERE me.memory_id = m.id AND me.entity_id = %s)"
@@ -719,7 +890,12 @@ class PostgresOpsMixin:
                 }
             best = hits[0]
             earlier_hits = hits[1:]
-            confidence = "sure" if best.get("matched_by") == "both" else "pretty sure"
+            if not self.embeddings.enabled:
+                confidence = "not sure"
+            elif best.get("matched_by") == "both":
+                confidence = "sure"
+            else:
+                confidence = "fairly sure"
             disputed = False
             dispute_note: str | None = None
             if "review_cards" not in denied:
@@ -735,7 +911,9 @@ class PostgresOpsMixin:
                         ):
                             disputed = True
                             dispute_note = str(fl.get("summary") or "Open conflict pending review.")
-                            confidence = "uncertain"
+                            confidence = CONFIDENCE_LEVELS[
+                                max(1, CONFIDENCE_LEVELS.index(confidence) - 1)
+                            ]
                             break
             return {
                 "status": "ok",
@@ -857,89 +1035,204 @@ class PostgresOpsMixin:
         clean_topic = (topic or "").strip()
         allowed_projects = _projects_of(client_id)
         if allowed_projects is not None and clean_proj not in allowed_projects:
-            return empty_bubble("unavailable")
+            allowed = ", ".join(sorted(allowed_projects)) or "none"
+            raise ValueError(
+                f"Token client {client_id!r} may not use project {clean_proj!r}; "
+                f"allowed projects: {allowed}."
+            )
         allowed_teams = _teams_of(client_id)
+        owning_teams = tuple(
+            t
+            for t in current_profile().teams_for_project(clean_proj)
+            if allowed_teams is None or t in allowed_teams
+        )
+        can_read_any_project = allowed_projects is None
+        other_allowed = None if allowed_projects is None else sorted(allowed_projects - {clean_proj})
+        foreign_permitted = can_read_any_project or bool(other_allowed)
+        now_sec = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         prior_cursor = parse_since(since)
         core_entries: list[tuple[str, BubbleItem]] = []
         detail_candidates: list[tuple[str, BubbleItem, str | None]] = []
         seen_core: set[str] = set()
+        seen_core_content: set[str] = set()
         seen_details: set[str] = set()
+        seen_detail_content: set[str] = set()
         unresolved_ids: set[str] = set()
         has_review_card = False
+        incomplete = False
+        active = "m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+        governed = "m.provenance = 'owner_words' AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0"
+        core_order = (
+            " ORDER BY CASE WHEN m.kind = 'rule' THEN 0 ELSE 1 END,"
+            " m.created_at ASC, m.id ASC LIMIT %s"
+        )
+        team_clause = ""
+        team_params: list[Any] = []
+        if owning_teams:
+            t_marks = ",".join("%s" for _ in owning_teams)
+            team_clause = f" OR (m.scope = 'team' AND m.scope_key IN ({t_marks}) AND {governed})"
+            team_params = list(owning_teams)
+        eligible_sql = (
+            " AND m.sensitivity = 'normal'"
+            f" AND ((m.scope = 'shared' AND {governed}){team_clause}"
+            " OR (m.scope = 'project' AND m.scope_key = %s))"
+            " AND (m.expires_at IS NULL OR m.expires_at > %s)"
+        )
 
         with self._acquire_read_conn():
-            vis_sql, vis_params = _vis_sql(viewer, client_id)
-            if "decisions" not in denied:
-                with call_scope(project=clean_proj):
-                    pvis_sql, pvis_params = _vis_sql(viewer, client_id)
-                core_rows = self._fetchall(
-                    "SELECT m.* FROM memories m "
-                    "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL "
-                    "AND m.note = 0 AND m.kind IN ('decision', 'rule')"
-                    f"{pvis_sql} ORDER BY m.created_at DESC, m.id DESC LIMIT %s",
-                    [*pvis_params, _BUBBLE_CORE_LIMIT],
+            with call_scope(project=clean_proj):
+                pvis_sql, pvis_params = _vis_sql(viewer, client_id)
+            base_where = f"{active}{pvis_sql}{eligible_sql}"
+            base_params: list[Any] = [*pvis_params, *team_params, clean_proj, now_sec]
+
+            incoming_where = ""
+            incoming_params: list[Any] = []
+            if foreign_permitted:
+                sens_sql_raw, sens_params_raw = scope_for(viewer, client_id).sql_fragment("m")
+                sens_sql = sens_sql_raw.replace("?", "%s")
+                if can_read_any_project:
+                    foreign_scope_sql = " AND m.scope = 'project' AND m.scope_key <> %s"
+                    foreign_scope_params: list[Any] = [clean_proj]
+                else:
+                    marks = ",".join("%s" for _ in (other_allowed or ()))
+                    foreign_scope_sql = f" AND m.scope = 'project' AND m.scope_key IN ({marks})"
+                    foreign_scope_params = list(other_allowed or ())
+                incoming_where = (
+                    f"{active}{sens_sql} AND m.sensitivity = 'normal'"
+                    " AND (m.expires_at IS NULL OR m.expires_at > %s)"
+                    f"{foreign_scope_sql}"
+                    " AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t"
+                    " WHERE LOWER(t) = %s)"
                 )
-                for row in core_rows:
+                incoming_params = [
+                    *sens_params_raw,
+                    now_sec,
+                    *foreign_scope_params,
+                    f"applies-to-{clean_proj}",
+                ]
+
+            if "decisions" not in denied:
+                project_rows = self._fetchall(
+                    f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
+                    f" AND m.scope = 'project'{core_order}",
+                    [*base_params, _BUBBLE_CORE_LIMIT + 1],
+                )
+                team_rows: list[dict[str, Any]] = []
+                if owning_teams:
+                    team_rows = self._fetchall(
+                        f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
+                        f" AND m.scope = 'team'{core_order}",
+                        [*base_params, _BUBBLE_CORE_LIMIT + 1],
+                    )
+                in_core_rows: list[dict[str, Any]] = []
+                if foreign_permitted:
+                    in_core_rows = self._fetchall(
+                        f"SELECT m.* FROM memories m WHERE {incoming_where} AND {governed}{core_order}",
+                        [*incoming_params, _BUBBLE_CORE_LIMIT + 1],
+                    )
+                relevance = (
+                    " AND (LOWER(TRIM(COALESCE(m.subject, ''))) = %s"
+                    " OR LOWER(TRIM(COALESCE(m.subject, ''))) = %s"
+                    " OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t"
+                    " WHERE LOWER(t) IN (%s, 'global')))"
+                )
+                relevance_params = [clean_proj, " ".join(clean_topic.lower().split()), clean_proj]
+                shared_rows = self._fetchall(
+                    f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
+                    f" AND m.scope = 'shared'{relevance}{core_order}",
+                    [*base_params, *relevance_params, _BUBBLE_CORE_LIMIT + 1],
+                )
+                incomplete = (
+                    len(project_rows) > _BUBBLE_CORE_LIMIT
+                    or len(team_rows) > _BUBBLE_CORE_LIMIT
+                    or len(in_core_rows) > _BUBBLE_CORE_LIMIT
+                    or len(shared_rows) > _BUBBLE_CORE_LIMIT
+                )
+                for row in (
+                    *project_rows[:_BUBBLE_CORE_LIMIT],
+                    *team_rows[:_BUBBLE_CORE_LIMIT],
+                    *in_core_rows[:_BUBBLE_CORE_LIMIT],
+                    *shared_rows[:_BUBBLE_CORE_LIMIT],
+                ):
                     mid = str(row["id"])
-                    rscope = str(row.get("scope") or "shared")
-                    rkey = str(row.get("scope_key") or "").lower()
-                    tags = _json_list(row.get("tags"))
-                    lowered_tags = {t.strip().lower() for t in tags}
-                    subj = str(row.get("subject") or "").strip().lower()
-                    include = False
-                    if rscope == "project" and rkey == clean_proj:
-                        include = True
-                    elif rscope == "project" and _tag_applies_to(tags, clean_proj):
-                        include = allowed_projects is None or rkey in allowed_projects
-                    elif rscope == "team":
-                        include = (allowed_teams is None or rkey in allowed_teams) and (
-                            "global" in lowered_tags or _tag_applies_to(tags, clean_proj) or subj == clean_proj
-                        )
-                    elif rscope == "shared":
-                        include = (
-                            "global" in lowered_tags
-                            or clean_proj in lowered_tags
-                            or _tag_applies_to(tags, clean_proj)
-                            or (bool(subj) and subj == clean_proj)
-                        )
-                    if include and mid not in seen_core:
-                        seen_core.add(mid)
-                        core_entries.append((mid, item_from_row(row)))
+                    norm_c = normalize_content(str(row.get("content") or ""))
+                    if mid in seen_core or norm_c in seen_core_content:
+                        continue
+                    seen_core.add(mid)
+                    seen_core_content.add(norm_c)
+                    core_entries.append((mid, item_from_row(row)))
 
             if "recall" not in denied:
-                with call_scope(project=clean_proj):
-                    rvis_sql, rvis_params = _vis_sql(viewer, client_id)
+                prio_filter, prio_order, prio_tags = _pg_priority_sql()
+                proj_where = f"{base_where} AND m.scope = 'project'"
+                if "decisions" in denied:
+                    proj_where += f" AND NOT ({governed})"
                 proj_rows = self._fetchall(
-                    "SELECT m.* FROM memories m "
-                    "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL "
-                    "AND m.scope = 'project' AND m.scope_key = %s"
-                    f"{rvis_sql} ORDER BY m.created_at DESC, m.id DESC LIMIT %s",
-                    [clean_proj, *rvis_params, _BUBBLE_DETAIL_LIMIT],
+                    f"SELECT m.* FROM memories m WHERE {proj_where} AND ({prio_filter})"
+                    f" ORDER BY {prio_order}, m.created_at DESC, m.id ASC LIMIT %s",
+                    [*base_params, *prio_tags, *prio_tags, _BUBBLE_DETAIL_LIMIT + 1],
                 )
-                proj_rows.sort(
-                    key=lambda r: str(r.get("created_at") or ""), reverse=True
-                )
-                proj_rows.sort(
-                    key=lambda r: _priority_rank(_json_list(r.get("tags")))
-                )
-                for row in proj_rows:
+                incomplete = incomplete or len(proj_rows) > _BUBBLE_DETAIL_LIMIT
+                in_detail_rows: list[dict[str, Any]] = []
+                if foreign_permitted:
+                    in_detail_where = incoming_where + (
+                        f" AND NOT ({governed})" if "decisions" in denied else ""
+                    )
+                    in_detail_rows = self._fetchall(
+                        f"SELECT m.* FROM memories m WHERE {in_detail_where}"
+                        f" ORDER BY {prio_order}, m.created_at DESC, m.id ASC LIMIT %s",
+                        [*incoming_params, *prio_tags, _BUBBLE_DETAIL_LIMIT + 1],
+                    )
+                    incomplete = incomplete or len(in_detail_rows) > _BUBBLE_DETAIL_LIMIT
+                for row in (*proj_rows[:_BUBBLE_DETAIL_LIMIT], *in_detail_rows[:_BUBBLE_DETAIL_LIMIT]):
                     mid = str(row["id"])
-                    if mid in seen_core or mid in seen_details:
+                    norm_c = normalize_content(str(row.get("content") or ""))
+                    if mid in seen_core or mid in seen_details or norm_c in seen_core_content or norm_c in seen_detail_content:
                         continue
                     seen_details.add(mid)
+                    seen_detail_content.add(norm_c)
                     detail_candidates.append(
                         (mid, item_from_row(row), row.get("subject"))
                     )
                 if clean_topic:
                     with call_scope(project=clean_proj):
                         topic_hits = self.recall(
-                            clean_topic, limit=12, viewer=viewer, client_id=client_id
+                            clean_topic,
+                            limit=_BUBBLE_DETAIL_LIMIT,
+                            viewer=viewer,
+                            client_id=client_id,
                         )
+                    kept_topic = 0
                     for hit in topic_hits:
+                        if kept_topic >= 12:
+                            break
+                        if str(hit.get("sensitivity") or "normal") != "normal":
+                            continue
+                        if str(hit.get("scope") or "shared") != "project":
+                            continue
+                        if str(hit.get("project") or "") != clean_proj:
+                            continue
+                        exp = hit.get("expires_at")
+                        if exp is not None and str(exp) <= now_sec:
+                            continue
+                        if (
+                            "decisions" in denied
+                            and str(hit.get("provenance") or "") == "owner_words"
+                            and str(hit.get("kind") or "") in ("rule", "decision")
+                        ):
+                            continue
                         hid = str(hit["id"])
-                        if hid in seen_core or hid in seen_details:
+                        kept_topic += 1
+                        norm_h = normalize_content(str(hit.get("content") or ""))
+                        if (
+                            hid in seen_core
+                            or hid in seen_details
+                            or norm_h in seen_core_content
+                            or norm_h in seen_detail_content
+                        ):
                             continue
                         seen_details.add(hid)
+                        seen_detail_content.add(norm_h)
                         detail_candidates.append(
                             (hid, item_from_row(hit), hit.get("subject"))
                         )
@@ -959,7 +1252,6 @@ class PostgresOpsMixin:
                     ):
                         unresolved_ids.update(fids)
                         has_review_card = True
-            del vis_sql, vis_params
 
         pruned = prune_stale_next_steps(detail_candidates, unresolved_ids)
         details: list[tuple[str, BubbleItem]] = [(mid, item) for mid, item, _subj in pruned]
@@ -968,7 +1260,7 @@ class PostgresOpsMixin:
             core_entries,
             details,
             cap,
-            incomplete=False,
+            incomplete=incomplete,
             has_candidates=bool(core_entries or details),
             unresolved_ids=unresolved_ids,
             project=clean_proj,
@@ -1014,23 +1306,25 @@ class PostgresOpsMixin:
                     "AND superseded_by IS NULL AND hidden_by IS NULL"
                 )
                 detected: list[tuple[str, str, str, list[str], str]] = []
-                by_hash: dict[str, list[dict[str, Any]]] = {}
+                by_hash: dict[tuple[str, tuple[str, str, str]], list[dict[str, Any]]] = {}
                 for r in rows:
-                    by_hash.setdefault(str(r.get("content_hash") or ""), []).append(r)
-                for ch, grp in by_hash.items():
-                    if not ch or len(grp) < 2:
+                    ch = str(r.get("content_hash") or "")
+                    if ch:
+                        by_hash.setdefault((ch, _audit_partition(r)), []).append(r)
+                for (_ch, _part), grp in by_hash.items():
+                    if len(grp) < 2:
                         continue
                     mids = sorted(str(x["id"]) for x in grp)
                     fp = _fingerprint("duplicate", mids)
                     detected.append(
                         (fp, "duplicate", "warning", mids, f"Duplicate content across {len(mids)} active memories.")
                     )
-                by_subj: dict[str, list[dict[str, Any]]] = {}
+                by_subj: dict[tuple[str, tuple[str, str, str]], list[dict[str, Any]]] = {}
                 for r in rows:
                     subj = str(r.get("subject") or "").strip().lower()
                     if subj and _is_governed_row(r):
-                        by_subj.setdefault(subj, []).append(r)
-                for subj, grp in by_subj.items():
+                        by_subj.setdefault((subj, _audit_partition(r)), []).append(r)
+                for (subj, _part), grp in by_subj.items():
                     if len(grp) < 2:
                         continue
                     contents = {str(x.get("content") or "").strip().lower() for x in grp}
@@ -1199,6 +1493,8 @@ class PostgresOpsMixin:
         client_id: str = "fleet",
         with_last_run: bool = True,
     ) -> dict[str, Any]:
+        from recallkeeper_mcp.cards import _display_bot, _source_words, _when, for_bot, snippet
+
         k = max(1, min(int(limit), _MAX_CARDS))
         cards: list[dict[str, Any]] = []
         with self._acquire_read_conn():
@@ -1216,6 +1512,33 @@ class PostgresOpsMixin:
                 mids = _json_list(row.get("memory_ids"))
                 if not self._flag_visible(mids, viewer, client_id):
                     continue
+                mem_rows = [
+                    mr
+                    for mid in mids
+                    if (mr := self._fetchone("SELECT * FROM memories WHERE id = %s", [mid])) is not None
+                ]
+                mem_rows.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")))
+                topic = next(
+                    (str(r["subject"]).strip() for r in reversed(mem_rows) if str(r.get("subject") or "").strip()),
+                    "this topic",
+                )
+                ftype = str(row["flag_type"])
+                if ftype == "conflict":
+                    headline = f"{len(mem_rows)} memories about {topic} disagree."
+                    question = "Which one should Recallkeeper keep?"
+                else:
+                    headline = str(row.get("summary") or f"Review needed about {topic}.")
+                    question = "How should Recallkeeper handle this?"
+                answers = [
+                    {
+                        "number": i,
+                        "said_by": _display_bot(str(r.get("source_bot") or "")),
+                        "when": _when(str(r.get("created_at") or "")),
+                        "source": _source_words(str(r.get("provenance") or "bot_inferred")),
+                        "text": snippet(str(r.get("content") or ""), 200),
+                    }
+                    for i, r in enumerate(mem_rows, start=1)
+                ]
                 card_id = f"pg-{row['id']}"
                 choices = [
                     {"key": "keep_both", "label": "Keep both"},
@@ -1232,11 +1555,19 @@ class PostgresOpsMixin:
                     {
                         "card_id": card_id,
                         "flag_id": int(row["id"]),
-                        "flag_type": str(row["flag_type"]),
+                        "flag_type": ftype,
+                        "type": ftype,
                         "severity": str(row["severity"]),
                         "summary": str(row["summary"]),
                         "memory_ids": mids,
+                        "topic": topic,
+                        "headline": headline,
+                        "question": question,
+                        "answers": answers,
+                        "likely": None,
                         "choices": choices,
+                        "needs_text": [c["key"] for c in choices if c["key"] == "replace"],
+                        "for_bot": for_bot(),
                     }
                 )
         return {
@@ -1306,29 +1637,87 @@ class PostgresOpsMixin:
                         raise ValueError("Only an owner-level token may retire governed memories.")
 
                 now = utc_now_iso()
+                extra: dict[str, Any] = {}
                 if choice == "replace" and mem_rows:
                     base = mem_rows[0]
+                    clean_new = (new_text or "").strip()
+                    effective_prov = strip_owner_words_if_needed(
+                        get_policy(client_id), provenance, by, None
+                    )
+                    if (
+                        any(_is_governed_row(rr) for rr in mem_rows)
+                        and (effective_prov or default_provenance(by)) != "owner_words"
+                    ):
+                        raise ValueError("Only an owner-level token may retire governed memories.")
+                    tags_union = list(
+                        dict.fromkeys(t for r in mem_rows for t in _json_list(r.get("tags")))
+                    )
+                    subject = next((r.get("subject") for r in mem_rows if r.get("subject")), None)
+                    auto_sens = classify(clean_new, subject, tags_union)
+                    max_sens = max(
+                        [*(str(r.get("sensitivity") or "normal") for r in mem_rows), auto_sens],
+                        key=rank,
+                    )
+                    replace_scope = _narrowest_replace_scope(mem_rows)
+                    inherited_eids: list[str] = []
+                    seen_eids: set[str] = set()
+                    for rr in mem_rows:
+                        erows = self._fetchall(
+                            "SELECT entity_id FROM memory_entities WHERE memory_id = %s ORDER BY entity_id",
+                            [str(rr["id"])],
+                        )
+                        for er in erows:
+                            eid = str(er["entity_id"])
+                            if eid not in seen_eids:
+                                seen_eids.add(eid)
+                                inherited_eids.append(eid)
                     created = self.remember_detailed(
-                        (new_text or "").strip(),
-                        str(base["kind"]),
+                        clean_new,
+                        "note" if base.get("note") else str(base["kind"]),
                         by,
-                        subject=base.get("subject"),
-                        tags=_json_list(base.get("tags")),
-                        provenance=provenance,
-                        sensitivity=str(base.get("sensitivity") or "normal"),
+                        subject=subject,
+                        tags=tags_union,
+                        provenance=effective_prov,
+                        sensitivity=max_sens,
                         client_id=client_id,
-                        write_scope=WriteScope.from_row(base),
+                        write_scope=replace_scope,
+                        _inherited_entity_ids=inherited_eids,
                         _commit=False,
                     )
                     winner_id = str(created["id"])
+                    extra = {
+                        "stored_kind": created["kind"],
+                        "stored_provenance": created["provenance"],
+                        "warnings": list(created.get("warnings") or []),
+                    }
+                    if created.get("duplicate"):
+                        if inherited_eids:
+                            for eid in inherited_eids:
+                                self._execute(
+                                    "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
+                                    "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                                    [winner_id, eid, "inherited", now],
+                                )
+                        if rank(max_sens) > rank(str(created.get("sensitivity") or "normal")):
+                            self._execute(
+                                "UPDATE memories SET sensitivity = %s, sensitivity_source = %s WHERE id = %s",
+                                [max_sens, "inherited", winner_id],
+                            )
                 for rr in retire_rows:
                     rr_id = str(rr["id"])
                     if winner_id is not None and rr_id != winner_id:
-                        self._execute(
+                        cur = self._execute(
                             "UPDATE memories SET superseded_by = %s "
-                            "WHERE id = %s AND id != %s AND superseded_by IS NULL AND legal_hold = 0",
-                            [winner_id, rr_id, winner_id],
+                            "WHERE id = %s AND id != %s "
+                            "AND (superseded_by IS NULL OR superseded_by = %s) "
+                            "AND forgotten_at IS NULL AND legal_hold = 0",
+                            [winner_id, rr_id, winner_id, winner_id],
                         )
+                        rc = getattr(cur, "rowcount", None)
+                        if isinstance(rc, int) and rc >= 0 and rc != 1:
+                            raise ValueError(
+                                f"Memory {rr_id} changed concurrently and could not be superseded."
+                            )
                         replaced += 1
                 self._execute(
                     "UPDATE pending_review SET status = 'resolved', resolved_at = %s, "
@@ -1345,6 +1734,7 @@ class PostgresOpsMixin:
             "flags_closed": 1,
             "memories_replaced": replaced,
             "summary": f"Applied {choice}.",
+            **extra,
         }
 
     # ------------------------------------------------------------------ sensitivity, feedback, receipts, undo
@@ -1502,30 +1892,68 @@ class PostgresOpsMixin:
                 if kind in ("goal_superseded", "owner_update"):
                     old_id = ref.get("old_id")
                     new_id = ref.get("new_id")
-                    if old_id and new_id:
-                        self._execute(
-                            "UPDATE memories SET superseded_by = NULL WHERE id = %s AND superseded_by = %s",
-                            [str(old_id), str(new_id)],
+                    if not old_id or not new_id:
+                        raise ValueError("This change can no longer be undone.")
+                    old_row = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(old_id)])
+                    new_row = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(new_id)])
+                    if (
+                        old_row is None
+                        or old_row.get("forgotten_at") is not None
+                        or str(old_row.get("superseded_by") or "") != str(new_id)
+                    ):
+                        raise ValueError(
+                            "The previous project goal changed again since, so this replacement cannot be undone."
                         )
-                        summary = "Restored the superseded memory."
+                    if (
+                        new_row is None
+                        or new_row.get("forgotten_at") is not None
+                        or new_row.get("superseded_by") is not None
+                    ):
+                        raise ValueError(
+                            "The newer project goal changed again since, so this replacement cannot be undone."
+                        )
+                    cur = self._execute(
+                        "UPDATE memories SET superseded_by = NULL WHERE id = %s AND superseded_by = %s",
+                        [str(old_id), str(new_id)],
+                    )
+                    rc = getattr(cur, "rowcount", None)
+                    if isinstance(rc, int) and rc >= 0 and rc != 1:
+                        raise ValueError(
+                            "The previous project goal changed again since, so this replacement cannot be undone."
+                        )
+                    summary = "Restored the superseded memory."
                 elif kind == "summary_built":
                     sid = ref.get("summary_id")
-                    if sid:
-                        srow = self._fetchone(
-                            "SELECT id, legal_hold FROM memories WHERE id = %s", [str(sid)]
+                    if not sid:
+                        raise ValueError(
+                            "This summary was already undone or retired, so there is nothing left to undo."
                         )
-                        if srow is not None and srow.get("legal_hold"):
-                            raise ValueError("This summary is under legal hold and cannot be retired.")
-                        self._execute(
-                            "UPDATE memories SET hidden_by = NULL WHERE hidden_by = %s", [str(sid)]
+                    srow = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(sid)])
+                    if srow is not None and srow.get("legal_hold"):
+                        raise ValueError("This summary is under legal hold and cannot be retired.")
+                    if (
+                        srow is None
+                        or srow.get("forgotten_at") is not None
+                        or srow.get("superseded_by") is not None
+                    ):
+                        raise ValueError(
+                            "This summary was already undone or retired, so there is nothing left to undo."
                         )
-                        self._execute(
-                            "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
-                            "forget_source_bot = 'system', forget_source_bot_raw = 'system', "
-                            "forget_written_by = %s WHERE id = %s AND legal_hold = 0",
-                            [stamp, "Summary undone by the owner; the original notes are back.", client_id, str(sid)],
+                    self._execute(
+                        "UPDATE memories SET hidden_by = NULL WHERE hidden_by = %s", [str(sid)]
+                    )
+                    cur = self._execute(
+                        "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
+                        "forget_source_bot = 'system', forget_source_bot_raw = 'system', "
+                        "forget_written_by = %s WHERE id = %s AND forgotten_at IS NULL AND legal_hold = 0",
+                        [stamp, "Summary undone by the owner; the original notes are back.", client_id, str(sid)],
+                    )
+                    rc = getattr(cur, "rowcount", None)
+                    if isinstance(rc, int) and rc >= 0 and rc != 1:
+                        raise ValueError(
+                            "This summary was already undone or retired, so there is nothing left to undo."
                         )
-                        summary = "The summary is gone and the original notes are back."
+                    summary = "The summary is gone and the original notes are back."
                 self._execute(
                     "UPDATE auto_changes SET undone_at = %s, undone_by = %s WHERE key = %s",
                     [stamp, client_id, receipt_id],
@@ -1555,60 +1983,206 @@ class PostgresOpsMixin:
             "error": 0,
             "rejected": 0,
         }
+        str_fields = (
+            "content",
+            "source_ref",
+            "source_bot",
+            "kind",
+            "subject",
+            "provenance",
+            "created_at",
+            "event_date",
+            "sensitivity",
+        )
+        policy = get_policy(client_id)
         results: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
+            sref = str(item.get("source_ref") or "").strip() if isinstance(item, dict) else ""
+            res: dict[str, Any] = {"index": idx, "source_ref": sref}
             try:
+                if not isinstance(item, dict):
+                    raise ValueError(f"item must be an object, got {type(item).__name__}")
+                for field in str_fields:
+                    val = item.get(field)
+                    if val is not None and not isinstance(val, str):
+                        raise ValueError(f"{field} must be a string, got {type(val).__name__}")
+                for field in ("tags", "entities"):
+                    val = item.get(field)
+                    if val is not None and (
+                        not isinstance(val, list) or not all(isinstance(v, str) for v in val)
+                    ):
+                        raise ValueError(f"{field} must be a list of strings")
                 content = str(item.get("content") or "").strip()
                 if not content:
-                    raise ValueError("content is required")
-                bot = str(item.get("source_bot") or default_bot or "import")
+                    raise ValueError("content must not be empty")
+                if not sref:
+                    raise ValueError("source_ref is required (file path, journal line, chat id)")
+                try:
+                    check_no_secrets(sref, cards=False)
+                except SecretFound:
+                    res["source_ref"] = "<redacted>"
+                    raise
+                bot = require_bot(item.get("source_bot") or default_bot)
                 kind = str(item.get("kind") or "fact")
-                sref = str(item.get("source_ref") or f"ingest:{idx}:{content_hash(content)}")
-                ref_hash = hashlib.sha256(sref.encode("utf-8")).hexdigest()
-                with self._lock:
-                    seen = self._fetchone(
-                        "SELECT memory_id FROM ingest_log WHERE ref_hash = %s", [ref_hash]
-                    )
-                if seen is not None:
-                    counts["already_ingested"] += 1
-                    results.append({"index": idx, "outcome": "already_ingested"})
-                    continue
-                if dry_run:
-                    counts["imported"] += 1
-                    results.append({"index": idx, "outcome": "would_import"})
-                    continue
-                out = self.remember_detailed(
-                    content,
-                    kind,
-                    bot,
-                    tags=item.get("tags"),
-                    subject=item.get("subject"),
-                    created_at=item.get("created_at"),
-                    entities=item.get("entities"),
-                    provenance=item.get("provenance"),
-                    source_ref=sref,
-                    event_date=item.get("event_date"),
-                    sensitivity=item.get("sensitivity"),
-                    client_id=client_id,
+                if kind != "note":
+                    parse_kind(kind)
+                effective_prov = strip_owner_words_if_needed(
+                    policy, item.get("provenance"), bot, sref
                 )
-                outcome = "duplicate" if out["duplicate"] else "imported"
-                counts[outcome] += 1
+                owner_words = effective_prov == "owner_words"
+                raw_sens = item.get("sensitivity")
+                if raw_sens:
+                    parse_sensitivity(raw_sens)
+                raw_ev = item.get("event_date")
+                if raw_ev:
+                    parse_iso_date(raw_ev)
+                raw_created = item.get("created_at")
+                if raw_created:
+                    parse_created_at(raw_created)
+                    normalize_created_at(raw_created)
+                parsed_tags = parse_tags(item.get("tags"))
+                subject = item.get("subject")
+                check_no_secrets(content, subject, " ".join(parsed_tags))
+
+                ch = content_hash(content)
+                global_rh = ingest_ref_hash(sref, content)
+                scoped_rh = hashlib.sha256(
+                    f"{client_id}\x00{bot}\x00{sref}\x00{ch}".encode("utf-8")
+                ).hexdigest()
+                final = (
+                    ("imported",)
+                    if owner_words
+                    else ("imported", "duplicate", "previously_retired")
+                )
+
+                with self._acquire_read_conn():
+                    prior_rows = self._fetchall(
+                        "SELECT ref_hash, outcome, memory_id FROM ingest_log "
+                        "WHERE ref_hash IN (%s, %s)",
+                        [scoped_rh, global_rh],
+                    )
+                    by_rh = {str(r["ref_hash"]): r for r in prior_rows}
+                    matched_prior: dict[str, Any] | None = None
+                    for candidate_rh in (scoped_rh, global_rh):
+                        cand = by_rh.get(candidate_rh)
+                        if cand is None or str(cand.get("outcome") or "") not in final:
+                            continue
+                        mid = cand.get("memory_id")
+                        if mid is None:
+                            if candidate_rh == scoped_rh or client_id == FLEET_CLIENT_ID:
+                                matched_prior = cand
+                                break
+                            continue
+                        prior_mem = self._fetchone(
+                            "SELECT * FROM memories WHERE id = %s", [str(mid)]
+                        )
+                        if prior_mem is None:
+                            if client_id == FLEET_CLIENT_ID:
+                                matched_prior = cand
+                                break
+                            continue
+                        if self._can_view(prior_mem, bot, client_id):
+                            matched_prior = cand
+                            break
+
+                    if matched_prior is not None:
+                        res.update(
+                            outcome="already_ingested",
+                            id=matched_prior.get("memory_id"),
+                            previous=str(matched_prior.get("outcome") or ""),
+                        )
+                        counts["already_ingested"] += 1
+                        results.append(res)
+                        continue
+
+                    if dry_run:
+                        resolved_ents: list[str] = []
+                        for ref_ent in item.get("entities") or ():
+                            eid = self._resolve_entity_id(str(ref_ent))
+                            if eid is None or not self._can_view_entity(eid, bot, client_id):
+                                if client_id == FLEET_CLIENT_ID:
+                                    vis_ids = [
+                                        str(r["id"])
+                                        for r in self._fetchall(
+                                            "SELECT id FROM entities ORDER BY id"
+                                        )
+                                    ]
+                                else:
+                                    vis_ids = sorted(self._visible_entity_ids(bot, client_id))
+                                valid = ", ".join(vis_ids)
+                                raise ValueError(
+                                    f"Unknown entity {ref_ent!r}. Valid entities: {valid}. "
+                                    "Use add_entity to create one."
+                                )
+                            if eid not in resolved_ents:
+                                resolved_ents.append(eid)
+                        self._refuse_rejected_pg(
+                            content,
+                            ch,
+                            subject,
+                            owner_words and owner_level(client_id),
+                            bot=bot,
+                            client_id=client_id,
+                            entities=resolved_ents,
+                            tags=parsed_tags,
+                        )
+                        preview_kind = decide_kind(kind, effective_prov, sref, bot, True).effective_kind
+                        res.update(outcome="would_import", kind=preview_kind)
+                        counts["imported"] += 1
+                        results.append(res)
+                        continue
+
                 with self._lock:
                     try:
+                        out = self.remember_detailed(
+                            content,
+                            kind,
+                            bot,
+                            tags=parsed_tags,
+                            subject=subject,
+                            created_at=raw_created,
+                            entities=item.get("entities"),
+                            provenance=effective_prov,
+                            source_ref=sref,
+                            event_date=raw_ev,
+                            sensitivity=raw_sens,
+                            client_id=client_id,
+                            _commit=False,
+                        )
+                        outcome = "duplicate" if out["duplicate"] else "imported"
+                        stamp = utc_now_iso()
+                        self._execute(
+                            "INSERT INTO ingest_log (ref_hash, source_ref, source_bot, memory_id, outcome, detail, created_at) "
+                            "VALUES (%s, %s, %s, %s, %s, '', %s) "
+                            "ON CONFLICT (ref_hash) DO UPDATE SET "
+                            "source_ref = EXCLUDED.source_ref, source_bot = EXCLUDED.source_bot, "
+                            "memory_id = EXCLUDED.memory_id, outcome = EXCLUDED.outcome, "
+                            "detail = EXCLUDED.detail, created_at = EXCLUDED.created_at",
+                            [scoped_rh, sref, bot, out["id"], outcome, stamp],
+                        )
                         self._execute(
                             "INSERT INTO ingest_log (ref_hash, source_ref, source_bot, memory_id, outcome, detail, created_at) "
                             "VALUES (%s, %s, %s, %s, %s, '', %s) ON CONFLICT (ref_hash) DO NOTHING",
-                            [ref_hash, sref, bot, out["id"], outcome, utc_now_iso()],
+                            [global_rh, sref, bot, out["id"], outcome, stamp],
                         )
                         self._commit()
                     except Exception:
                         self._rollback()
                         raise
-                results.append({"index": idx, "outcome": outcome, "id": out["id"]})
+                counts[outcome] += 1
+                res.update(outcome=outcome, id=out["id"])
+                if outcome == "imported":
+                    res["kind"] = out["kind"]
+                results.append(res)
+            except RejectedValueError as exc:
+                counts["rejected"] += 1
+                res.update(outcome="rejected", reason=str(exc))
+                results.append(res)
             except Exception as exc:  # noqa: BLE001 - per-item errors match ingest_items
                 counts["error"] += 1
-                results.append({"index": idx, "outcome": "error", "error": str(exc)})
-        return {**counts, "results": results}
+                res.update(outcome="error", error=str(exc))
+                results.append(res)
+        return {**counts, "dry_run": dry_run, "results": results}
 
     def import_markdown_bullets(self: _PgHost, text: str, defaults: dict[str, Any]) -> list[str]:
         ids: list[str] = []
@@ -1651,6 +2225,8 @@ class PostgresOpsMixin:
             try:
                 for row, vec in zip(rows, vecs):
                     lit = _safe_int_vec(vec, self.vector_dim)
+                    if lit is None:
+                        continue
                     self._execute(
                         "UPDATE memories SET embedding = %s::vector WHERE id = %s AND embedding IS NULL",
                         [lit, str(row["id"])],
@@ -1801,38 +2377,35 @@ class PostgresOpsMixin:
         n_days = note_days if note_days is not None else note_max_days
         e_days = event_days if event_days is not None else event_max_days
         if n_days is None and e_days is None:
-            return {"dry_run": bool(dry_run), "notes": 0, "events": 0, "total": 0}
+            if dry_run:
+                return {"dry_run": True, "notes_would_retire": 0, "events_would_retire": 0, "total": 0}
+            return {"dry_run": False, "notes_retired": 0, "events_retired": 0, "total": 0}
         for label, val in (("note_days", n_days), ("event_days", e_days)):
             if val is not None and val < 1:
                 raise ValueError(f"{label} must be >= 1")
         ref = today or datetime.now(timezone.utc).date()
-        note_cutoff = ref - timedelta(days=n_days) if n_days is not None else None
-        event_cutoff = ref - timedelta(days=e_days) if e_days is not None else None
+        note_cutoff = (ref - timedelta(days=n_days)).isoformat() if n_days is not None else None
+        event_cutoff = (ref - timedelta(days=e_days)).isoformat() if e_days is not None else None
         note_ids: list[str] = []
         event_ids: list[str] = []
         stamp = utc_now_iso()
         with self._lock:
             try:
                 rows = self._fetchall(
-                    "SELECT * FROM memories WHERE forgotten_at IS NULL AND hidden_by IS NULL "
-                    "AND legal_hold = 0"
+                    "SELECT * FROM memories WHERE forgotten_at IS NULL AND superseded_by IS NULL "
+                    "AND hidden_by IS NULL AND legal_hold = 0"
                 )
                 for row in rows:
                     if _is_summary_row(row) or _is_governed_row(row):
                         continue
-                    day = _iso_day(row.get("event_date")) or _iso_day(row.get("created_at"))
-                    if day is None:
-                        continue
-                    is_note = bool(row.get("note"))
-                    if note_cutoff is not None and is_note and day <= note_cutoff:
+                    is_note = bool(row.get("note")) or str(row.get("kind") or "") == "note"
+                    created_day = str(row.get("created_at") or "")[:10]
+                    if note_cutoff is not None and is_note and created_day and created_day <= note_cutoff:
                         note_ids.append(str(row["id"]))
-                    elif (
-                        event_cutoff is not None
-                        and not is_note
-                        and str(row.get("kind") or "") == "event"
-                        and day <= event_cutoff
-                    ):
-                        event_ids.append(str(row["id"]))
+                    elif event_cutoff is not None and not is_note and str(row.get("kind") or "") == "event":
+                        ev_day = str(row.get("event_date") or created_day)[:10]
+                        if ev_day and ev_day <= event_cutoff:
+                            event_ids.append(str(row["id"]))
                 if not dry_run:
                     for ids, reason in (
                         (note_ids, f"retention policy: note older than {n_days} days"),
@@ -1863,10 +2436,17 @@ class PostgresOpsMixin:
                 detail=f"notes={len(note_ids)} events={len(event_ids)}",
                 emit_sink=True,
             )
+        if dry_run:
+            return {
+                "dry_run": True,
+                "notes_would_retire": len(note_ids),
+                "events_would_retire": len(event_ids),
+                "total": len(retired),
+            }
         return {
-            "dry_run": bool(dry_run),
-            "notes": len(note_ids),
-            "events": len(event_ids),
+            "dry_run": False,
+            "notes_retired": len(note_ids),
+            "events_retired": len(event_ids),
             "total": len(retired),
         }
 
@@ -1901,7 +2481,7 @@ class PostgresOpsMixin:
                 self._execute(
                     "UPDATE ingest_log SET memory_id = NULL WHERE memory_id = %s", [memory_id]
                 )
-                _scrub_pg_aux_tables(self, delete_ids={memory_id})
+                _scrub_pg_aux_tables(self, delete_ids={memory_id}, scrub_rejected=False)
                 if row is not None:
                     self._execute("DELETE FROM memories WHERE id = %s", [memory_id])
                     purged = True
@@ -1924,6 +2504,12 @@ class PostgresOpsMixin:
         prin_ref = (principal or "").strip() or None
         if ent_ref is None and prin_ref is None:
             raise ValueError("Provide entity and/or principal to purge_subject.")
+        if client_id != FLEET_CLIENT_ID:
+            policy = get_policy(client_id)
+            if not policy.write or not (policy.role == "admin" or owner_level(client_id)):
+                raise PermissionError(
+                    "Purging a subject requires fleet, owner-level, or admin write authority."
+                )
         with self._lock:
             try:
                 entity_id: str | None = None
@@ -1937,12 +2523,14 @@ class PostgresOpsMixin:
                         if erow_meta is not None and erow_meta.get("name"):
                             entity_name_keys.append(str(erow_meta["name"]))
                     if entity_id is None and prin_ref is None:
+                        digest = _subject_hash(entity_id=ent_ref.lower(), principal=None)
                         return {
                             "dry_run": bool(dry_run),
                             "matched": 0,
+                            "summaries_affected": 0,
                             "purged": 0,
-                            "summaries_purged": 0,
                             "entity_deleted": False,
+                            "subject_hash": digest,
                         }
                 matched_map: dict[str, dict[str, Any]] = {}
                 if entity_id is not None:
@@ -1960,15 +2548,50 @@ class PostgresOpsMixin:
                     for r in prows:
                         matched_map[str(r["id"])] = r
 
-                summary_ids: set[str] = set()
-                for r in matched_map.values():
-                    if r.get("hidden_by"):
-                        summary_ids.add(str(r["hidden_by"]))
-                all_delete_ids = set(matched_map) | summary_ids
-                for sid in list(summary_ids):
-                    srow = self._fetchone("SELECT * FROM memories WHERE id = %s", [sid])
-                    if srow is not None:
-                        matched_map[sid] = srow
+                matched_ids = set(matched_map)
+                cand_sids: set[str] = {
+                    str(r["hidden_by"]) for r in matched_map.values() if r.get("hidden_by")
+                }
+                if matched_ids:
+                    ac_rows = self._fetchall(
+                        "SELECT memory_ids, ref FROM auto_changes "
+                        "WHERE kind IN ('summary_built', 'summary_unfolded')"
+                    )
+                    for ac in ac_rows:
+                        ref_obj = _parse_json_any(ac.get("ref"), {})
+                        if not isinstance(ref_obj, dict):
+                            continue
+                        named_s: set[str] = set()
+                        for key_name in ("folded", "unfolded"):
+                            vals = ref_obj.get(key_name)
+                            if isinstance(vals, list):
+                                named_s.update(str(x) for x in vals)
+                        if matched_ids & named_s:
+                            sid_val = ref_obj.get("summary_id")
+                            if isinstance(sid_val, str) and sid_val:
+                                cand_sids.add(sid_val)
+                cand_sids -= matched_ids
+                summary_map: dict[str, dict[str, Any]] = {}
+                frontier = sorted(cand_sids)
+                while frontier:
+                    next_frontier: list[str] = []
+                    for sid in frontier:
+                        if sid in summary_map or sid in matched_ids:
+                            continue
+                        srow = self._fetchone("SELECT * FROM memories WHERE id = %s", [sid])
+                        if srow is None or not _is_summary_row(srow):
+                            continue
+                        summary_map[sid] = srow
+                        succ_s = srow.get("superseded_by")
+                        if isinstance(succ_s, str) and succ_s and succ_s not in summary_map and succ_s not in matched_ids:
+                            next_frontier.append(succ_s)
+                        hid_s = srow.get("hidden_by")
+                        if isinstance(hid_s, str) and hid_s and hid_s not in summary_map and hid_s not in matched_ids:
+                            next_frontier.append(hid_s)
+                    frontier = sorted(set(next_frontier))
+                summary_ids = set(summary_map)
+                matched_map.update(summary_map)
+                all_delete_ids = matched_ids | summary_ids
                 for mid in sorted(all_delete_ids):
                     row = matched_map.get(mid)
                     if row is not None and row.get("legal_hold"):
@@ -1976,13 +2599,18 @@ class PostgresOpsMixin:
                             f"Cannot purge subject: memory {mid} is under legal hold."
                         )
 
+                digest = _subject_hash(
+                    entity_id=entity_id if entity_id is not None else (ent_ref.lower() if ent_ref else None),
+                    principal=prin_ref,
+                )
                 if dry_run:
                     return {
                         "dry_run": True,
-                        "matched": len(all_delete_ids),
+                        "matched": len(matched_ids),
+                        "summaries_affected": len(summary_ids),
                         "purged": 0,
-                        "summaries_purged": len(summary_ids),
-                        "entity_deleted": False,
+                        "entity_deleted": entity_id is not None,
+                        "subject_hash": digest,
                     }
 
                 # Relink supersede chains around every deleted node.
@@ -2027,7 +2655,6 @@ class PostgresOpsMixin:
                 self._rollback()
                 raise
 
-        digest = _subject_hash(entity_id=entity_id, principal=prin_ref)
         self.record_audit_event(
             action="subject_purged",
             tool="purge_subject",
@@ -2042,8 +2669,10 @@ class PostgresOpsMixin:
         )
         return {
             "dry_run": False,
-            "matched": len(all_delete_ids),
+            "matched": len(matched_ids),
+            "summaries_affected": len(summary_ids),
             "purged": len(all_delete_ids),
             "summaries_purged": len(summary_ids),
             "entity_deleted": entity_deleted,
+            "subject_hash": digest,
         }

@@ -113,6 +113,15 @@ class _FullPgCursor:
                     self._s.memories[mid]["last_used_at"] = stamp
             self._rows = []
             return
+        if norm.startswith("SELECT id FROM entities ORDER BY id"):
+            self._rows = [{"id": eid} for eid in sorted(self._s.entities)]
+            return
+        if norm.startswith("SELECT id, name, aliases FROM entities"):
+            self._rows = [
+                {"id": e["id"], "name": e["name"], "aliases": e["aliases"]}
+                for e in self._s.entities.values()
+            ]
+            return
         if norm.startswith("SELECT id FROM entities WHERE id = %s OR LOWER(name) = LOWER(%s)"):
             ref = str(params[0]).lower()
             self._rows = [
@@ -216,6 +225,21 @@ class _FullPgCursor:
                 if _row_visible_for_test(r, norm, params):
                     rows.append(dict(r))
             self._rows = rows
+            return
+        if norm.startswith("SELECT entity_id, source FROM memory_entities WHERE memory_id = %s"):
+            mid = str(params[0])
+            self._rows = [
+                {"entity_id": leid, "source": src}
+                for m, leid, src in self._s.memory_entities
+                if m == mid
+            ]
+            return
+        if norm.startswith("DELETE FROM memory_entities WHERE memory_id = %s AND entity_id = %s"):
+            mid, leid = str(params[0]), str(params[1])
+            self._s.memory_entities = [
+                x for x in self._s.memory_entities if not (x[0] == mid and x[1] == leid and x[2] == "auto")
+            ]
+            self._rows = []
             return
         if norm.startswith("SELECT entity_id FROM memory_entities WHERE memory_id = %s"):
             mid = str(params[0])
@@ -332,7 +356,12 @@ class _FullPgCursor:
         if norm.startswith("UPDATE memories SET superseded_by = %s WHERE id = %s"):
             new_id, old_id = str(params[0]), str(params[1])
             r = self._s.memories.get(old_id)
-            if r and r.get("superseded_by") is None and not r.get("legal_hold"):
+            if (
+                r
+                and r.get("superseded_by") is None
+                and r.get("forgotten_at") is None
+                and not r.get("legal_hold")
+            ):
                 r["superseded_by"] = new_id
                 self.rowcount = 1
             else:
@@ -420,32 +449,6 @@ class _FullPgCursor:
                 and _row_visible_for_test(r, norm, params)
             ]
             return
-        if "m.kind IN ('decision', 'rule')" in norm:
-            rows = [
-                dict(r)
-                for r in self._s.memories.values()
-                if r.get("forgotten_at") is None
-                and r.get("superseded_by") is None
-                and r.get("hidden_by") is None
-                and not r.get("note")
-                and r["kind"] in ("decision", "rule")
-                and _row_visible_for_test(r, norm, params)
-            ]
-            self._rows = rows
-            return
-        if "m.scope = 'project' AND m.scope_key = %s" in norm:
-            proj = str(params[0])
-            self._rows = [
-                dict(r)
-                for r in self._s.memories.values()
-                if r.get("forgotten_at") is None
-                and r.get("superseded_by") is None
-                and r.get("hidden_by") is None
-                and r.get("scope") == "project"
-                and r.get("scope_key") == proj
-                and _row_visible_for_test(r, norm, params)
-            ]
-            return
         if norm.startswith("SELECT m.* FROM memories m WHERE "):
             rows = [
                 dict(r)
@@ -455,9 +458,42 @@ class _FullPgCursor:
             ]
             if "m.superseded_by IS NULL" in norm:
                 rows = [r for r in rows if r.get("superseded_by") is None]
+            if "m.sensitivity = 'normal'" in norm:
+                rows = [r for r in rows if str(r.get("sensitivity") or "normal") == "normal"]
+            if "m.provenance = 'owner_words'" in norm and "AND NOT (m.provenance = 'owner_words'" not in norm:
+                rows = [
+                    r
+                    for r in rows
+                    if str(r.get("provenance") or "") == "owner_words"
+                    and r.get("kind") in ("rule", "decision")
+                    and not r.get("note")
+                ]
+            if "AND m.scope = 'project'" in norm and "m.scope_key <> %s" in norm:
+                excl = str(params[-2]) if "applies-to-" in str(params[-1]) else str(params[0])
+                rows = [
+                    r
+                    for r in rows
+                    if r.get("scope") == "project" and str(r.get("scope_key") or "") != excl
+                ]
+            elif "AND m.scope = 'project'" in norm:
+                rows = [r for r in rows if r.get("scope") == "project"]
+            elif "AND m.scope = 'team'" in norm:
+                rows = [r for r in rows if r.get("scope") == "team"]
+            elif "AND m.scope = 'shared'" in norm:
+                rows = [r for r in rows if str(r.get("scope") or "shared") == "shared"]
             if "me.entity_id = %s" in norm:
                 linked = {m for m, e, _s in self._s.memory_entities if e == str(params[0])}
                 rows = [r for r in rows if r["id"] in linked]
+            if "LOWER(COALESCE(m.subject, '')) = LOWER(%s)" in norm:
+                needle = str(params[0]).lower()
+                rows = [r for r in rows if str(r.get("subject") or "").lower() == needle]
+            if "jsonb_array_elements_text(m.tags)" in norm and "applies-to-" in str(params):
+                tag_needle = next(str(p).lower() for p in params if str(p).lower().startswith("applies-to-"))
+                rows = [
+                    r
+                    for r in rows
+                    if tag_needle in {str(t).lower() for t in json.loads(str(r.get("tags") or "[]"))}
+                ]
             self._rows = rows
             return
         if norm.startswith("INSERT INTO audit_runs"):
@@ -574,12 +610,26 @@ class _FullPgCursor:
             self._s.pending_review.pop(int(params[0]), None)
             self._rows = []
             return
+        if norm.startswith("SELECT ref_hash, outcome, memory_id FROM ingest_log WHERE ref_hash IN"):
+            self._rows = [
+                {
+                    "ref_hash": rec["ref_hash"],
+                    "outcome": rec["outcome"],
+                    "memory_id": rec["memory_id"],
+                }
+                for p in params
+                if (rec := self._s.ingest_log.get(str(p))) is not None
+            ]
+            return
         if norm.startswith("SELECT memory_id FROM ingest_log WHERE ref_hash = %s"):
             rec = self._s.ingest_log.get(str(params[0]))
             self._rows = [{"memory_id": rec["memory_id"]}] if rec else []
             return
         if norm.startswith("INSERT INTO ingest_log"):
             rh, sr, bot, mid, outcome, ts = params
+            if "DO NOTHING" in norm and str(rh) in self._s.ingest_log:
+                self._rows = []
+                return
             self._s.ingest_log[str(rh)] = {
                 "ref_hash": str(rh),
                 "source_ref": str(sr),
@@ -614,11 +664,73 @@ class _FullPgCursor:
             self._s.feedback = [f for f in self._s.feedback if f.get("memory_id") != params[0]]
             self._rows = []
             return
+        if norm.startswith("SELECT * FROM rejected_values WHERE content_hash = %s"):
+            ch = str(params[0])
+            self._rows = [
+                dict(r)
+                for r in self._s.rejected_values
+                if r.get("content_hash") == ch and r.get("removed_at") is None
+            ]
+            return
+        if norm.startswith("SELECT * FROM rejected_values WHERE value_key = %s"):
+            vk = str(params[0])
+            self._rows = [
+                dict(r)
+                for r in self._s.rejected_values
+                if r.get("value_key") == vk and r.get("removed_at") is None
+            ]
+            return
+        if norm.startswith("INSERT INTO rejected_values"):
+            key, ch, subj_key, val_key, mid, reason, ts, by, wb = params
+            existing = next((r for r in self._s.rejected_values if r.get("key") == key), None)
+            if existing is not None:
+                existing.update(reason=reason, removed_at=None, removed_by=None)
+            else:
+                self._s.rejected_values.append(
+                    {
+                        "id": len(self._s.rejected_values) + 1,
+                        "key": key,
+                        "content_hash": ch,
+                        "subject_key": subj_key,
+                        "value_key": val_key,
+                        "memory_id": mid,
+                        "reason": reason,
+                        "created_at": ts,
+                        "created_by": by,
+                        "written_by": wb,
+                        "removed_at": None,
+                        "removed_by": None,
+                    }
+                )
+            self._rows = []
+            return
         if norm.startswith("DELETE FROM rejected_values WHERE memory_id = %s"):
             self._s.rejected_values = [
                 r for r in self._s.rejected_values if r.get("memory_id") != params[0]
             ]
             self._rows = []
+            return
+        if norm.startswith("SELECT m.source_bot, m.provenance, m.sensitivity"):
+            self._rows = [
+                {
+                    "source_bot": r.get("source_bot"),
+                    "provenance": r.get("provenance"),
+                    "sensitivity": r.get("sensitivity"),
+                    "no_vec": r.get("embedding") is None,
+                }
+                for r in self._s.memories.values()
+                if r.get("forgotten_at") is None and _row_visible_for_test(r, norm, params)
+            ]
+            return
+        if norm.startswith("SELECT pg_database_size("):
+            self._rows = [{"sz": 4096}]
+            return
+        if norm.startswith("SELECT memory_ids, ref FROM auto_changes"):
+            self._rows = [
+                {"memory_ids": r.get("memory_ids"), "ref": r.get("ref")}
+                for r in self._s.auto_changes.values()
+                if r.get("kind") in ("summary_built", "summary_unfolded")
+            ]
             return
         if norm.startswith("SELECT * FROM auto_changes WHERE key = %s"):
             ac = self._s.auto_changes.get(str(params[0]))
@@ -840,8 +952,8 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         assert ab["counts"]["active"] == 1
         tl = pg.timeline(subject=eid, viewer="claude-code", client_id="limited")
         assert tl["match"] == "entity" and tl["count"] == 1
-        with pytest.raises(ValueError, match="Unknown entity"):
-            pg.timeline(subject=m_hidden_ent, viewer="claude-code", client_id="limited")
+        tl_hidden = pg.timeline(subject=m_hidden_ent, viewer="claude-code", client_id="limited")
+        assert tl_hidden["match"] == "subject" and tl_hidden["count"] == 0 and tl_hidden["events"] == []
 
         # Audit, review_queue, resolve_review, review_cards, answer_card.
         pg.remember_detailed(
@@ -894,6 +1006,7 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         sens_res = pg.set_sensitivity(m_pub, "internal", as_bot="robin")
         assert sens_res["sensitivity"] == "internal"
         assert pg.feedback("right", "ask", confidence="sure", memory_id=m_pub, note="accurate")["ok"] is True
+        state.memories[m_pub]["superseded_by"] = m_med
         state.auto_changes["rcpt-1"] = {
             "id": 1,
             "key": "rcpt-1",
@@ -908,6 +1021,7 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         }
         assert pg.receipts(viewer="robin")["total"] == 1
         assert pg.undo("rcpt-1", client_id="fleet")["undone"] is True
+        assert state.memories[m_pub]["superseded_by"] is None
 
         # Ingest, markdown bullets, backfill, note_use, gauges, unregistered_author_count.
         ing = pg.ingest(
@@ -951,7 +1065,7 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         )["id"]
         state.memories[folded_note]["hidden_by"] = "sum-1"
         ret = pg.apply_retention_policy(note_max_days=30, today=date(2026, 1, 1))
-        assert ret["notes"] == 1
+        assert ret["notes_retired"] == 1
         assert state.memories[old_note]["forgotten_at"] is not None
         assert state.memories[gov_note]["forgotten_at"] is None
         assert state.memories[folded_note]["forgotten_at"] is None
@@ -1225,7 +1339,7 @@ def test_postgres_w5b_purge_escape_answer_replace_self_cycle_and_single_read_con
             call()
             assert checkouts[0] == 1
 
-        # 4. hard_purge_detailed also cleans feedback/rejected_values/summary_state/auto_changes.
+        # 4. hard_purge_detailed cleans feedback/summary_state/auto_changes while keeping rejected_values tombstone (R3-d1).
         state.feedback.append({"memory_id": m2, "rating": "wrong"})
         state.rejected_values.append({"id": 12, "memory_id": m2, "subject_key": None})
         state.summary_state["sum-m2"] = {"scope": "sum-m2", "summary_id": m2}
@@ -1243,7 +1357,7 @@ def test_postgres_w5b_purge_escape_answer_replace_self_cycle_and_single_read_con
         }
         pg.hard_purge_detailed(m2)
         assert not any(f.get("memory_id") == m2 for f in state.feedback)
-        assert not any(r.get("memory_id") == m2 for r in state.rejected_values)
+        assert any(r.get("memory_id") == m2 for r in state.rejected_values)
         assert "sum-m2" not in state.summary_state
         assert "ac-m2" not in state.auto_changes
     finally:

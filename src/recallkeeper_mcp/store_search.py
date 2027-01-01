@@ -157,7 +157,7 @@ class StoreSearchMixin(_StoreMixinHost):
                         with_dispute="review_cards" not in denied,
                         today=today,
                     )
-                    return self._summary_answer(built, filtered)
+                    return self._summary_answer(built, filtered, viewer=viewer, client_id=client_id)
 
             out = _eval_candidates(candidates)
             if (
@@ -207,7 +207,7 @@ class StoreSearchMixin(_StoreMixinHost):
         added row strictly against the original question text and embedding so expanded queries
         never inflate confidence.
         """
-        from recallkeeper_mcp.ask import _content_words, common_entities
+        from recallkeeper_mcp.ask import common_entities
         from recallkeeper_mcp.cues import entity_cues
         from recallkeeper_mcp.entities import resolve_entity
         from recallkeeper_mcp.vector_index import normalized
@@ -215,6 +215,7 @@ class StoreSearchMixin(_StoreMixinHost):
         with self._read_scope():
             common = common_entities(self, viewer, client_id)
             cued: list[str] = []
+            resolved_entity_id: str | None = None
             if entity is None:
                 cued = [
                     e for e in entity_cues(text, EntityMatcher(self._conn))
@@ -223,7 +224,10 @@ class StoreSearchMixin(_StoreMixinHost):
             else:
                 erow = resolve_entity(self._conn, entity)
                 if erow is not None and self._can_view_entity(erow["id"], viewer, client_id):
-                    cued = [erow["id"]]
+                    resolved_entity_id = erow["id"]
+                    cued = [resolved_entity_id]
+                else:
+                    return candidates
             entity_aliases: dict[str, list[str]] = {}
             text_low = text.lower()
             for eid in cued:
@@ -262,6 +266,7 @@ class StoreSearchMixin(_StoreMixinHost):
                     self.recall(
                         f"{text} {' '.join(alias_tokens)}",
                         limit=pool,
+                        entity=entity,
                         viewer=viewer,
                         client_id=client_id,
                     )
@@ -277,10 +282,24 @@ class StoreSearchMixin(_StoreMixinHost):
             subj_limit = max(limit * 2, 10)
             for subj in subjs:
                 extra.extend(
-                    self.recall(text, limit=subj_limit, subject=subj, viewer=viewer, client_id=client_id)
+                    self.recall(
+                        text,
+                        limit=subj_limit,
+                        subject=subj,
+                        entity=entity,
+                        viewer=viewer,
+                        client_id=client_id,
+                    )
                 )
                 extra.extend(
-                    self.recall("", limit=subj_limit, subject=subj, viewer=viewer, client_id=client_id)
+                    self.recall(
+                        "",
+                        limit=subj_limit,
+                        subject=subj,
+                        entity=entity,
+                        viewer=viewer,
+                        client_id=client_id,
+                    )
                 )
 
         seen = {c["id"] for c in candidates}
@@ -289,13 +308,38 @@ class StoreSearchMixin(_StoreMixinHost):
             if row["id"] not in seen:
                 seen.add(row["id"])
                 new_rows.append(row)
+        if resolved_entity_id is not None and new_rows:
+            linked_ids: set[str] = set()
+            row_ids = [r["id"] for r in new_rows]
+            with self._read_scope():
+                for start in range(0, len(row_ids), 500):
+                    chunk = row_ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    linked_ids.update(
+                        r[0]
+                        for r in self._conn.execute(
+                            "SELECT memory_id FROM memory_entities "
+                            f"WHERE entity_id = ? AND memory_id IN ({marks})",
+                            (resolved_entity_id, *chunk),
+                        )
+                    )
+            new_rows = [r for r in new_rows if r["id"] in linked_ids]
         if not new_rows:
             return candidates
 
         qvec = normalized(self._embed_foreground(text)) if self.embeddings.enabled and text.strip() else None
-        orig_words = set(_content_words(text))
         merged = list(candidates)
         with self._read_scope():
+            visible_sql, visible_params = self._visible_clause(viewer, client_id)
+            active = self._active_filter(False) + visible_sql
+            real_kw_ids = self._real_keyword_ids(
+                text,
+                [r["id"] for r in new_rows],
+                active,
+                visible_params,
+                viewer=viewer,
+                client_id=client_id,
+            )
             snap: VectorSnapshot | None = None
             scores: np.ndarray | None = None
             stats: tuple[float, float] | None = None
@@ -305,16 +349,13 @@ class StoreSearchMixin(_StoreMixinHost):
                     snap = cand_snap
                     scores = snap.scores(qvec)
                     if scores is not None:
-                        visible_sql, visible_params = self._visible_clause(viewer, client_id)
-                        active = self._active_filter(False) + visible_sql
                         population = self._population_positions(snap, active, visible_params)
                         stats = z_stats(scores[population], self.recall_floor.min_rows)
             for row in new_rows:
                 pos = snap.position(row["id"]) if (snap is not None and scores is not None) else None
                 raw_cos = float(scores[pos]) if (pos is not None and scores is not None) else None
                 true_cos = None if raw_cos is None else round(raw_cos, 4)
-                row_words = set(_content_words(f"{row.get('content') or ''} {row.get('subject') or ''}"))
-                has_orig_word = bool(orig_words & row_words)
+                has_orig_word = row["id"] in real_kw_ids
                 if raw_cos is not None:
                     z_arr = (
                         None
@@ -348,19 +389,29 @@ class StoreSearchMixin(_StoreMixinHost):
                 out[mid] = snap.mat[pos]
         return out
 
-    def _summary_answer(self, out: dict[str, Any], candidates: list[dict[str, Any]]) -> dict[str, Any]:
-        """When ask quotes a summary note (R3-b): from_summary true, originals (how many notes it
-        folded), confidence at most "fairly sure", and why says the original notes are kept."""
+    def _summary_answer(
+        self,
+        out: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        """When ask quotes a summary note (R3-b): from_summary true, originals (how many active
+        notes visible to the caller it folded), confidence at most "fairly sure", and why says
+        the original notes are kept."""
         from recallkeeper_mcp.summaries import is_summary
 
         current = out.get("current") or {}
         top = next((c for c in candidates if c.get("id") == current.get("id")), None)
         if top is None or not is_summary(top):
             return out
+        visible_sql, visible_params = self._visible_clause(viewer, client_id)
         out["from_summary"] = True
         out["originals"] = int(
             self._conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE hidden_by = ?", (current["id"],)
+                "SELECT COUNT(*) FROM memories m "
+                f"WHERE m.hidden_by = ? AND m.forgotten_at IS NULL{visible_sql}",
+                (current["id"], *visible_params),
             ).fetchone()[0]
         )
         if out.get("confidence") == "sure":
@@ -931,6 +982,7 @@ class StoreSearchMixin(_StoreMixinHost):
         clauses = [
             "forgotten_at IS NULL",
             "superseded_by IS NULL",
+            "hidden_by IS NULL",
             "kind IN ('decision', 'rule')",
             "note = 0",
         ]

@@ -284,8 +284,9 @@ def _check_regex_safety(raw_regex: str, table: str) -> None:
     """Reject obvious catastrophic-backtracking patterns in operator-supplied DLP regexes.
 
     Custom DLP patterns come from the operator-owned profile.toml (trusted config boundary).
-    This static AST check catches nested variable/unbounded quantifiers and overlapping
-    alternations inside unbounded repeats; it is not a formal ReDoS proof for arbitrary regexes.
+    This static AST check catches nested variable/unbounded quantifiers, bounded exponential
+    optional/branching repeats, consecutive overlapping unbounded repeats, and overlapping
+    alternations inside repeats; it is not a formal ReDoS proof for arbitrary regexes.
     """
     try:
         parsed = _re_parser.parse(raw_regex)
@@ -294,39 +295,80 @@ def _check_regex_safety(raw_regex: str, table: str) -> None:
     ignore_case = bool(parsed.state.flags & re.IGNORECASE)
 
     def walk(sub: Any, outer_max: int, in_unbounded: bool) -> None:
+        consec_unbounded = 0
+        prev_first: set[object] | None = None
         for op, av in sub:
             if op in _REPEAT_OPS:
                 min_c, max_c, inner = av
                 is_unbounded = max_c == _re_parser.MAXREPEAT
                 is_variable = max_c > min_c and max_c > 1
+                is_optional_or_var = max_c > min_c
                 if (is_variable and in_unbounded) or (is_unbounded and outer_max > 1):
                     raise ProfileError(
                         f"{table}.regex must not nest variable or unbounded quantifiers"
                     )
+                if is_optional_or_var and outer_max >= 4:
+                    choices = (max_c - min_c + 1) if not is_unbounded else 2
+                    if choices ** min(outer_max, 32) > 256:
+                        raise ProfileError(
+                            f"{table}.regex must not nest bounded optional/variable repeats with large bounds"
+                        )
+                if is_unbounded:
+                    cur_first = _branch_first(inner, ignore_case)
+                    if consec_unbounded > 0 and (
+                        prev_first is None or cur_first is None or bool(prev_first & cur_first)
+                    ):
+                        consec_unbounded += 1
+                    else:
+                        consec_unbounded = 1
+                    if prev_first is None or cur_first is None:
+                        prev_first = None
+                    else:
+                        prev_first = prev_first | cur_first
+                    if consec_unbounded >= 3:
+                        raise ProfileError(
+                            f"{table}.regex must not chain consecutive overlapping unbounded repeats"
+                        )
+                else:
+                    consec_unbounded = 0
+                    prev_first = None
                 walk(inner, max(outer_max, max_c), in_unbounded or is_unbounded)
             elif op == _re_parser.POSSESSIVE_REPEAT:
+                consec_unbounded = 0
+                prev_first = None
                 walk(av[2], outer_max, in_unbounded)
             elif op == _re_parser.SUBPATTERN:
+                consec_unbounded = 0
+                prev_first = None
                 walk(av[3], outer_max, in_unbounded)
             elif op == _re_parser.BRANCH:
+                consec_unbounded = 0
+                prev_first = None
                 branches = av[1]
-                if in_unbounded and len(branches) > 1:
+                if (in_unbounded or outer_max >= 4) and len(branches) > 1:
                     seen_chars: set[object] = set()
                     for br in branches:
                         first = _branch_first(br, ignore_case)
                         if first is None or (seen_chars & first):
                             raise ProfileError(
-                                f"{table}.regex must not use overlapping alternatives inside an unbounded repeat"
+                                f"{table}.regex must not use overlapping alternatives inside a repeat"
                             )
                         seen_chars.update(first)
                 for br in branches:
                     walk(br, outer_max, in_unbounded)
             elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
+                consec_unbounded = 0
+                prev_first = None
                 walk(av[1], 1, False)
             elif op == _re_parser.GROUPREF_EXISTS:
+                consec_unbounded = 0
+                prev_first = None
                 walk(av[1], outer_max, in_unbounded)
                 if av[2] is not None:
                     walk(av[2], outer_max, in_unbounded)
+            else:
+                consec_unbounded = 0
+                prev_first = None
 
     walk(parsed, 1, False)
 

@@ -247,6 +247,39 @@ class _PgCursor:
         if "SELECT COUNT(*) AS cnt FROM memory_entities me JOIN memories m" in norm:
             self._rows = [{"cnt": len(self._state.memory_entities)}]
             return
+        if norm.startswith("SELECT m.source_bot, m.provenance, m.sensitivity"):
+            self._rows = [
+                {
+                    "source_bot": r.get("source_bot"),
+                    "provenance": r.get("provenance"),
+                    "sensitivity": r.get("sensitivity"),
+                    "no_vec": r.get("embedding") is None,
+                }
+                for r in self._state.memories.values()
+                if r.get("forgotten_at") is None
+            ]
+            return
+        if norm.startswith("SELECT pg_database_size("):
+            self._rows = [{"sz": 4096}]
+            return
+        if norm.startswith("SELECT id, name, aliases FROM entities"):
+            self._rows = [
+                {
+                    "id": e["id"],
+                    "name": e["name"],
+                    "aliases": e.get("aliases", "[]"),
+                }
+                for e in self._state.entities.values()
+            ]
+            return
+        if norm.startswith("SELECT id FROM entities ORDER BY id"):
+            self._rows = [{"id": eid} for eid in sorted(self._state.entities)]
+            return
+        if norm.startswith("SELECT * FROM rejected_values WHERE content_hash = %s") or norm.startswith(
+            "SELECT * FROM rejected_values WHERE value_key = %s"
+        ):
+            self._rows = []
+            return
         if norm.startswith("SELECT * FROM pending_review") or norm.startswith("SELECT id, memory_ids, summary FROM pending_review"):
             self._rows = []
             return

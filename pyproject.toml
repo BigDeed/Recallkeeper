@@ -1,6 +1,6 @@
 [project]
 name = "recallkeeper-mcp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Shared long-term memory for AI agents: an MCP server that Claude, Codex, Cursor or any other MCP client can recall from and remember to"
 readme = "README.md"
 license = "Apache-2.0"

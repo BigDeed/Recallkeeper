@@ -371,6 +371,8 @@ def _port_problem(host: str, port: int, timeout_s: float = 5.0) -> str | None:
     """None when a TCP connect to host:port is refused (nothing listens). Port only in messages."""
     # Windows loopback RST can take slightly over 2 seconds before raising ConnectionRefusedError.
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}.get(host, host)
+    if target.startswith("[") and target.endswith("]"):
+        target = target[1:-1]
     try:
         with socket.create_connection((target, port), timeout=timeout_s):
             return f"something is listening on the configured port {port}"

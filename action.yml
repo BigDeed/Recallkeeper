@@ -38,6 +38,10 @@ inputs:
     description: "Python version to install via actions/setup-python"
     required: false
     default: "3.12"
+  init-schema:
+    description: "Initialize database schema before syncing (true/false; for fresh Postgres DBs)"
+    required: false
+    default: "false"
   install-spec:
     description: "Package spec to install (defaults to this action repository path)"
     required: false
@@ -86,6 +90,7 @@ runs:
         INPUT_CHECK_CONFLICTS: ${{ inputs.check-conflicts }}
         INPUT_DATABASE_URL: ${{ inputs.database-url }}
         INPUT_PROFILE_PATH: ${{ inputs.profile-path }}
+        INPUT_INIT_SCHEMA: ${{ inputs.init-schema }}
       run: |
         set -euo pipefail
 
@@ -107,13 +112,14 @@ runs:
         approve_decisions="$(parse_bool "approve-decisions" "$INPUT_APPROVE_DECISIONS")"
         dry_run="$(parse_bool "dry-run" "$INPUT_DRY_RUN")"
         check_conflicts="$(parse_bool "check-conflicts" "$INPUT_CHECK_CONFLICTS")"
+        init_schema="$(parse_bool "init-schema" "$INPUT_INIT_SCHEMA")"
 
         if [[ -n "$INPUT_PROJECT" && -n "$INPUT_TEAM" ]]; then
           echo "Specify either 'project' or 'team', not both." >&2
           exit 2
         fi
 
-        args=("sync-repo" "$INPUT_REPO_PATH" "--json")
+        args=("sync-repo" "--json")
         if [[ -n "$INPUT_PROJECT" ]]; then
           args+=("--project=$INPUT_PROJECT")
         fi
@@ -129,6 +135,10 @@ runs:
         if [[ "$check_conflicts" == "true" ]]; then
           args+=("--check-conflicts")
         fi
+        if [[ "$init_schema" == "true" ]]; then
+          args+=("--init-schema")
+        fi
+        args+=("--" "$INPUT_REPO_PATH")
 
         if [[ -n "$INPUT_DATABASE_URL" ]]; then
           export RECALLKEEPER_DATABASE_URL="$INPUT_DATABASE_URL"

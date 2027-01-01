@@ -941,7 +941,15 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 ts = now_ts
                 event_basis = now_ts
                 explicit_created_at = False
-        explicit = require_entities(self._conn, entities) if entities else []
+        explicit = (
+            require_entities(
+                self._conn,
+                entities,
+                can_view=lambda eid: self._can_view_entity(eid, bot, client_id),
+            )
+            if entities
+            else []
+        )
         decision = decide_kind(kind, provenance, source_ref, bot, enforce)
         tag_list = parse_tags(tags)
         ref = source_ref.strip() if source_ref and source_ref.strip() else None
@@ -1447,62 +1455,52 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
     def supersede(self, *args: Any, **kwargs: Any) -> str:
         return self.supersede_detailed(*args, **kwargs)["id"]
 
-    @_locked
-    def supersede_detailed(
-        self,
-        old_id: str,
-        new_content: str,
-        source_bot: str,
-        kind: str | None = None,
-        tags: list[str] | None = None,
-        subject: str | None = None,
-        provenance: str | None = None,
-        source_ref: str | None = None,
-        client_id: str = "fleet",
-        *,
-        principal: str | None = None,
-    ) -> dict[str, Any]:
+    def _load_supersedable(self, old_id: str, bot: str, client_id: str) -> sqlite3.Row:
         old = self._conn.execute("SELECT * FROM memories WHERE id = ?", (old_id,)).fetchone()
-        require_bot(source_bot)  # validates the id; the slug is not needed here
-        if not old or old["forgotten_at"] or not self._can_view(old, source_bot, client_id):
+        if not old or old["forgotten_at"] or not self._can_view(old, bot, client_id):
             raise ValueError(f"Memory not found: {old_id}")
-        old_kind = "note" if old["note"] else old["kind"]
-        use_kind = kind or old_kind
-        use_subject = subject if subject is not None else old["subject"]
-        use_tags = tags if tags is not None else json.loads(old["tags"])
+        if old["superseded_by"]:
+            raise ValueError(f"Memory already superseded: {old_id}")
+        if old["legal_hold"]:
+            raise ValueError(f"Memory {old_id} is under legal hold and cannot be superseded")
+        return old
+
+    def supersede_detailed(
+        self, old_id: str, new_content: str, source_bot: str, kind: str | None = None,
+        tags: list[str] | None = None, subject: str | None = None, provenance: str | None = None,
+        source_ref: str | None = None, client_id: str = "fleet", *, principal: str | None = None,
+    ) -> dict[str, Any]:
+        require_bot(source_bot)
+        with self._read_scope():
+            old = self._load_supersedable(old_id, source_bot, client_id)
+            use_kind = kind or ("note" if old["note"] else old["kind"])
+            use_subject = subject if subject is not None else old["subject"]
+            use_tags = tags if tags is not None else json.loads(old["tags"])
         check_no_secrets(new_content, use_subject, " ".join(parse_tags(use_tags)))
         check_no_secrets(source_ref, cards=False)
-        vector = self._embed_foreground(new_content)  # before BEGIN IMMEDIATE
-        use_principal = (
-            principal
-            if principal is not None
-            else (_policy_principal(client_id) or old["principal"])
-        )
-        with self._write_transaction():
-            out = self._remember_detailed_in_tx(
-                new_content, use_kind, source_bot, tags=use_tags, subject=use_subject,
-                provenance=provenance, source_ref=source_ref, sensitivity=old["sensitivity"],
-                supersedes_id=old_id, client_id=client_id, skip_secret_check=True,
-                inherit_entities_from=old_id, vector=vector,
-                write_scope=WriteScope.from_row(old), principal=use_principal,
-            )
-        return self._after_owner_write(out, source_bot, client_id)
+        vector = self._embed_foreground(new_content)
+        with self._hold_write_lock():
+            with self._write_transaction():
+                old = self._load_supersedable(old_id, source_bot, client_id)
+                use_kind = kind or ("note" if old["note"] else old["kind"])
+                use_subject = subject if subject is not None else old["subject"]
+                use_tags = tags if tags is not None else json.loads(old["tags"])
+                use_principal = principal if principal is not None else (_policy_principal(client_id) or old["principal"])
+                out = self._remember_detailed_in_tx(
+                    new_content, use_kind, source_bot, tags=use_tags, subject=use_subject,
+                    provenance=provenance, source_ref=source_ref, sensitivity=old["sensitivity"],
+                    supersedes_id=old_id, client_id=client_id, skip_secret_check=True,
+                    inherit_entities_from=old_id, vector=vector,
+                    write_scope=WriteScope.from_row(old), principal=use_principal,
+                )
+            return self._after_owner_write(out, source_bot, client_id)
 
     @_locked
     def forget(
-        self,
-        memory_id: str,
-        reason: str,
-        source_bot: str,
-        client_id: str = "fleet",
-        *,
-        rejected: bool = False,
+        self, memory_id: str, reason: str, source_bot: str,
+        client_id: str = "fleet", *, rejected: bool = False,
     ) -> dict[str, bool]:
-        """Retire a memory with a reason (kept in forget_reason). With `rejected`, the owner said
-        the value is wrong: an owner-level token (client_policy.owner_level) also writes a
-        rejected_values tombstone, so the value cannot be stored again (see rejections.py). Any
-        other token still forgets, and `rejected` comes back False (a downgrade, not an error).
-        Returns {"rejected": bool}."""
+        """Retire a memory with a reason; owner-level tokens with rejected=True also tombstone it."""
         from recallkeeper_mcp.client_policy import owner_level
 
         check_no_secrets(reason)
@@ -1518,21 +1516,19 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 raise ValueError(f"Memory not found: {memory_id}")
             if row["legal_hold"]:
                 raise ValueError(f"Memory {memory_id} is under legal hold and cannot be deleted")
+            already_forgotten = row["forgotten_at"] is not None
             now = utc_now_iso()
             if may_reject:
                 from recallkeeper_mcp.rejections import reject
 
                 reject(self, row, reason=reason, by=bot, client_id=client_id, now=now)
-            self._conn.execute(
-                """
-                UPDATE memories
-                SET forgotten_at = ?, forget_reason = ?, forget_source_bot = ?, forget_source_bot_raw = ?,
-                    forget_written_by = ?
-                WHERE id = ?
-                """,
-                (now, reason, bot, source_bot, client_id, memory_id),
-            )
-            self._unfold_if_summary(row, "retired")
+            if not already_forgotten:
+                self._conn.execute(
+                    "UPDATE memories SET forgotten_at = ?, forget_reason = ?, forget_source_bot = ?, "
+                    "forget_source_bot_raw = ?, forget_written_by = ? WHERE id = ? AND forgotten_at IS NULL",
+                    (now, reason, bot, source_bot, client_id, memory_id),
+                )
+                self._unfold_if_summary(row, "retired")
         return {"rejected": may_reject}
 
     def hard_purge(self, memory_id: str) -> bool:
@@ -1541,17 +1537,9 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
 
     @_locked
     def hard_purge_detailed(self, memory_id: str) -> dict[str, Any]:
-        """Delete a memory for good and tidy everything that pointed at it.
-
-        Rows that this memory superseded are re-pointed to its successor. When it had no
-        successor (it was the chain head), they become current again and their ids are
-        returned in "revived". Review flags that name it are deleted (a flag summary quotes
-        memory text). Its ingest_log rows stay with memory_id NULL, so a re-sent item still
-        answers already_ingested and does not bring the content back. The cleanup also runs
-        when the row is already gone. The delete runs with secure_delete on, then the FTS
-        index is optimized, the file is vacuumed and the WAL is checkpointed, so the text does not stay in free pages.
-        """
+        """Hard-delete a memory, relink supersede chains, scrub aux tables, optimize FTS, and vacuum."""
         from recallkeeper_mcp.audit import flag_memory_ids
+        from recallkeeper_mcp.compliance import _scrub_subject_aux_tables
 
         with self._hold_write_lock():
             prior_secure = self._conn.execute("PRAGMA secure_delete").fetchone()[0]
@@ -1603,10 +1591,9 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                         "UPDATE memories SET hidden_by = NULL WHERE hidden_by = ?", (memory_id,)
                     )
                     self._conn.execute("DELETE FROM memory_use WHERE memory_id = ?", (memory_id,))
-                    # The vector goes with the row (also by ON DELETE CASCADE); the index drops
-                    # it after the COMMIT.
-                    self._conn.execute(
-                        "DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,)
+                    self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+                    _scrub_subject_aux_tables(
+                        self._conn, delete_ids={memory_id}, entity_id=None, entity_deleted=False, scrub_rejected=False
                     )
                     self._vec_queue.append(("remove", memory_id))
                     cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
@@ -1956,16 +1943,9 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
 
         return review_cards(self, **kwargs)
 
-    @_locked
     def answer_card(
-        self,
-        card_id: str,
-        choice: str,
-        answered_by: str,
-        new_text: str | None = None,
-        note: str = "",
-        provenance: str | None = "owner_words",
-        client_id: str = "fleet",
+        self, card_id: str, choice: str, answered_by: str, new_text: str | None = None,
+        note: str = "", provenance: str | None = "owner_words", client_id: str = "fleet",
     ) -> dict[str, Any]:
         """Apply one answer to a review card in one write transaction (see cards.answer_card)."""
         from recallkeeper_mcp.cards import answer_card
@@ -1974,12 +1954,13 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         vector = None
         if new_text is not None and new_text.strip():
             check_no_secrets(new_text)
-            if choice == "replace":
-                vector = self._embed_foreground(new_text.strip())  # before BEGIN IMMEDIATE
-        with self._write_transaction():
-            return answer_card(
-                self, card_id, choice, answered_by, new_text=new_text, note=note,
-                provenance=provenance, client_id=client_id, vector=vector,
-            )
+            if choice.strip().lower() == "replace":
+                vector = self._embed_foreground(new_text.strip())
+        with self._hold_write_lock():
+            with self._write_transaction():
+                return answer_card(
+                    self, card_id, choice, answered_by, new_text=new_text, note=note,
+                    provenance=provenance, client_id=client_id, vector=vector,
+                )
 
 

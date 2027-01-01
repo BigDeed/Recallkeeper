@@ -276,6 +276,17 @@ def _validate_item(item: Any) -> None:
         parse_iso_date(event_date)
 
 
+def _effective_policy(client_id: str) -> Any:
+    from recallkeeper_mcp.client_policy import FLEET_CLIENT_ID, FLEET_DEFAULT, get_policy
+
+    try:
+        return get_policy(client_id)
+    except RuntimeError:
+        if client_id == FLEET_CLIENT_ID:
+            return FLEET_DEFAULT
+        return None
+
+
 def ingest_items(
     store: MemoryStore,
     items: list[dict[str, Any]],
@@ -285,8 +296,21 @@ def ingest_items(
 ) -> dict[str, Any]:
     """Ingest a batch. Duplicate checks only match rows the item's bot may see under the
     calling client's policy, so a result never names a hidden memory."""
+    if getattr(store, "db_path", None) is None:
+        backend: Any = store
+        return dict(
+            backend.ingest(
+                items,
+                default_bot=default_bot,
+                dry_run=dry_run,
+                client_id=client_id,
+            )
+        )
     if len(items) > MAX_BATCH:
         raise ValueError(f"Batch too large: {len(items)} items (max {MAX_BATCH})")
+    from recallkeeper_mcp.policy_enforcement import strip_owner_words_if_needed
+
+    caller_policy = _effective_policy(client_id)
     counts = {
         "imported": 0, "duplicate": 0, "near_duplicate": 0, "already_ingested": 0, "error": 0,
         # R3-b: items that repeat a value the owner said is wrong are skipped and counted.
@@ -314,7 +338,14 @@ def ingest_items(
                 raise
             bot = require_bot(item.get("source_bot") or default_bot)
             rh = ref_hash(ref, content)
-            owner_words = normalize_provenance(item.get("provenance")) == "owner_words"
+            raw_prov = item.get("provenance")
+            if caller_policy is not None:
+                eff_prov = strip_owner_words_if_needed(caller_policy, raw_prov, bot, ref)
+            elif normalize_provenance(raw_prov) == "owner_words":
+                eff_prov = "bot_inferred"
+            else:
+                eff_prov = raw_prov
+            owner_words = normalize_provenance(eff_prov) == "owner_words"
             prior = store._conn.execute(
                 "SELECT outcome, memory_id FROM ingest_log WHERE ref_hash = ?", (rh,)
             ).fetchone()
@@ -348,7 +379,7 @@ def ingest_items(
                 if exact and owner_words:
                     if kind != "note":
                         parse_kind(kind)
-                    decision = decide_kind(kind, "owner_words", ref, bot, True)
+                    decision = decide_kind(kind, "owner_words", ref, bot, owner_words)
                     upgrade = _authority(
                         decision.provenance, decision.note, decision.stored_kind
                     ) > _authority(exact["provenance"], exact["note"], exact["kind"])
@@ -569,13 +600,48 @@ def ingest_file(
     return _ingest_chunked(store, items, bot, dry_run)
 
 
+def _write_text_nofollow(path: Path, text: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _safe_subdir(inbox: Path, inbox_resolved: Path, name: str) -> Path:
+    dest = inbox / name
+    if dest.is_symlink():
+        raise ValueError(f"refused symlink directory in inbox: {name}")
+    dest.mkdir(exist_ok=True)
+    if dest.is_symlink() or not dest.resolve().is_relative_to(inbox_resolved):
+        raise ValueError(f"refused directory outside inbox: {name}")
+    return dest
+
+
+def _safe_dest_file(dest_dir: Path, inbox_resolved: Path, filename: str) -> Path:
+    target = dest_dir / filename
+    if target.is_symlink():
+        raise ValueError(f"refused symlink destination: {filename}")
+    if not target.resolve().is_relative_to(inbox_resolved):
+        raise ValueError(f"refused destination outside inbox: {filename}")
+    return target
+
+
 def _reject(inbox: Path, path: Path, stamp: str, message: str) -> str | None:
     """Move a file to rejected/ with an .err file beside it. Returns a problem text on failure."""
     try:
-        dest = inbox / "rejected"
-        dest.mkdir(exist_ok=True)
-        shutil.move(str(path), dest / f"{path.name}.{stamp}")
-        (dest / f"{path.name}.{stamp}.err").write_text(message + "\n", encoding="utf-8")
+        inbox_resolved = inbox.resolve()
+        dest = _safe_subdir(inbox, inbox_resolved, "rejected")
+        moved = _safe_dest_file(dest, inbox_resolved, f"{path.name}.{stamp}")
+        err_path = _safe_dest_file(dest, inbox_resolved, f"{path.name}.{stamp}.err")
+        shutil.move(str(path), moved)
+        _write_text_nofollow(err_path, message + "\n")
     except Exception as exc:  # noqa: BLE001 - a failed move must not abort the run
         return f"could not move to rejected/: {type(exc).__name__}: {exc}"
     return None
@@ -586,9 +652,11 @@ def _write_item_errors(
 ) -> str | None:
     """Keep the items that failed for good, with reasons, in rejected/ beside an .err summary."""
     try:
-        dest = inbox / "rejected"
-        dest.mkdir(exist_ok=True)
-        base = dest / f"{path.name}.{stamp}"
+        inbox_resolved = inbox.resolve()
+        dest = _safe_subdir(inbox, inbox_resolved, "rejected")
+        base_name = f"{path.name}.{stamp}"
+        items_path = _safe_dest_file(dest, inbox_resolved, f"{base_name}.items.jsonl")
+        err_path = _safe_dest_file(dest, inbox_resolved, f"{base_name}.err")
         lines = [
             json.dumps(
                 {
@@ -606,11 +674,10 @@ def _write_item_errors(
             )
             for r in permanent
         ]
-        Path(f"{base}.items.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        summary_text = f"{len(permanent)} of {len(items)} items failed validation; see {base.name}.items.jsonl\n"
-        err = Path(f"{base}.err")
-        if not err.exists():
-            err.write_text(summary_text, encoding="utf-8")
+        _write_text_nofollow(items_path, "\n".join(lines) + "\n")
+        summary_text = f"{len(permanent)} of {len(items)} items failed validation; see {base_name}.items.jsonl\n"
+        if not err_path.exists():
+            _write_text_nofollow(err_path, summary_text)
     except Exception as exc:  # noqa: BLE001
         return f"could not write item errors: {type(exc).__name__}: {exc}"
     return None
@@ -622,12 +689,20 @@ def ingest_inbox(store: MemoryStore, inbox: Path, dry_run: bool = False) -> dict
     One bad file never stops the run. A file that hit a locked database, or has any retryable
     item, stays in the inbox for the next run (already imported items are skipped then).
     """
+    if inbox.is_symlink():
+        raise ValueError("refused symlink inbox directory")
     inbox.mkdir(parents=True, exist_ok=True)
     summary: dict[str, Any] = {
         "files": 0, "imported": 0, "skipped": 0, "errors": 0, "item_errors": [], "details": [],
     }
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     inbox_resolved = inbox.resolve()
+    for sub in ("rejected", "processed"):
+        sub_path = inbox / sub
+        if sub_path.is_symlink():
+            raise ValueError(f"refused symlink directory in inbox: {sub}")
+        if sub_path.exists() and not sub_path.resolve().is_relative_to(inbox_resolved):
+            raise ValueError(f"refused directory outside inbox: {sub}")
     candidates: list[Path] = []
     for p in sorted(inbox.iterdir()):
         if p.name.startswith("."):
@@ -690,9 +765,9 @@ def ingest_inbox(store: MemoryStore, inbox: Path, dry_run: bool = False) -> dict
                 problem = _reject(inbox, path, stamp, f"all {len(permanent)} items failed") or problem
             else:
                 try:
-                    dest = inbox / "processed"
-                    dest.mkdir(exist_ok=True)
-                    shutil.move(str(path), dest / f"{path.name}.{stamp}")
+                    dest = _safe_subdir(inbox, inbox_resolved, "processed")
+                    moved = _safe_dest_file(dest, inbox_resolved, f"{path.name}.{stamp}")
+                    shutil.move(str(path), moved)
                 except Exception as exc:  # noqa: BLE001
                     problem = f"could not move to processed/: {type(exc).__name__}: {exc}"
             if problem:

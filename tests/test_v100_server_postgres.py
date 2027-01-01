@@ -356,14 +356,18 @@ def test_server_http_endpoints_and_all_26_tools_on_postgres(
                 )
                 assert fb["ok"] is True
 
+                loser = next(
+                    mid for mid in (m1, m2) if state.memories[mid]["superseded_by"] is not None
+                )
+                winner = str(state.memories[loser]["superseded_by"])
                 state.auto_changes["rcpt-1"] = {
                     "id": 1,
                     "key": "rcpt-1",
                     "created_at": "2026-01-01T00:00:00+00:00",
                     "kind": "goal_superseded",
                     "description": "Replaced goal",
-                    "memory_ids": json.dumps([m1]),
-                    "ref": json.dumps({"old_id": m1, "new_id": m2}),
+                    "memory_ids": json.dumps([loser, winner]),
+                    "ref": json.dumps({"old_id": loser, "new_id": winner}),
                     "actor": "system",
                     "undone_at": None,
                     "undone_by": None,

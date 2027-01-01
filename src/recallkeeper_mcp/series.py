@@ -97,7 +97,7 @@ def value_labels(text: str) -> list[tuple[str, str, frozenset[str]]]:
     found.sort(key=lambda f: f[0])
     out = []
     for start, kind, value, _m in found:
-        before = text[:start]
+        before = text[max(0, start - 256) : start]
         for rx in (_EMAIL, _PHONE, _MONEY, _PCT, _ID, _MONTH, _NUMBER):
             before = rx.sub(" ", before)
         words = [_stem(w) for w in _WORD.findall(before.lower()[-80:]) if w not in _STOP]

@@ -85,7 +85,8 @@ check_path RECALLKEEPER_DATA_DIR "${DATA_DIR}"
 check_path RECALLKEEPER_TOKEN_FILE "${TOKEN_FILE}"
 check_path RECALLKEEPER_SITE_ENV "${SITE_ENV}"
 check_path HOME "${HOME%/}"
-[[ "${HOST}" =~ ^[A-Za-z0-9.:_-]+$ ]] || die "RECALLKEEPER_HOST has unexpected characters"
+HOST_RE='^([A-Za-z0-9.:_-]+|\[[A-Za-z0-9.:_-]+\])$'
+[[ "${HOST}" =~ ${HOST_RE} ]] || die "RECALLKEEPER_HOST has unexpected characters"
 [[ "${PORT}" =~ ^[0-9]{1,5}$ ]] || die "RECALLKEEPER_PORT must be a number"
 
 # env_file_value <file> <NAME>: the last NAME=value in a systemd EnvironmentFile, or nothing.

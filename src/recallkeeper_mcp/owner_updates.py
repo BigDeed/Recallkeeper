@@ -80,8 +80,11 @@ def _owner_kind(row: dict[str, Any]) -> str | None:
     kind = row.get("effective_kind")
     if kind in OWNER_KINDS:
         return kind
-    if kind == "note" and row.get("requested_kind") in OWNER_KINDS:
-        return row["requested_kind"]
+    if kind == "note":
+        if row.get("requested_kind") in OWNER_KINDS:
+            return row["requested_kind"]
+        if row.get("kind") in OWNER_KINDS:
+            return row["kind"]
     return None
 
 

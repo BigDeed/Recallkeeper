@@ -5,13 +5,16 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<USAGE
-Usage: $0 NAME [--bot ID]... [--read-only] [--sensitivity-read medical|id]... [--owner-words]
+Usage: $0 NAME [--bot ID]... [--read-only] [--sensitivity-read internal|confidential|restricted|medical|id]... [--owner-words] [--principal ID] [--team SLUG]... [--role admin|approver|member|service]
 
   NAME                       client name: ^[a-z0-9][a-z0-9-]{0,39}\$ ("fleet" and "token" are reserved)
   --bot ID                   bot id this client may use (repeatable). Default: NAME, if NAME is a registered bot id.
   --read-only                policy write=false (default write=true)
-  --sensitivity-read CLASS   allow reading medical or id rows (repeatable). Default: none.
+  --sensitivity-read CLASS   allow reading internal, confidential, restricted, medical, or id rows (repeatable). Default: none.
   --owner-words               allow owner_words provenance (default: off)
+  --principal ID              principal identity bound to this token
+  --team SLUG                 team scope this token may access (repeatable)
+  --role ROLE                 governance role: admin, approver, member, or service
 
 Writes NAME.policy.json first, then the token file NAME, both mode 600 in a mode 700 dir.
 Prints the token file path, never the token itself.

@@ -275,6 +275,14 @@ def test_postgres_store_parallel_reads_and_atomic_answer_card_replace() -> None:
             if norm.startswith("SELECT entry_hash FROM access_audit_log"):
                 self._rows = []
                 return
+            if norm.startswith("SELECT entity_id FROM memory_entities WHERE memory_id = %s"):
+                self._rows = []
+                return
+            if norm.startswith("SELECT * FROM rejected_values WHERE content_hash = %s") or norm.startswith(
+                "SELECT * FROM rejected_values WHERE value_key = %s"
+            ):
+                self._rows = []
+                return
             if norm.startswith("INSERT INTO access_audit_log"):
                 self._rows = [{"seq": 1}]
                 return
@@ -352,7 +360,7 @@ def test_postgres_store_parallel_reads_and_atomic_answer_card_replace() -> None:
             "Boundary day note", "note", "claude-code", created_at="2025-12-02T10:00:00+00:00"
         )["id"]
         ret = store.apply_retention_policy(note_days=30, today=date(2026, 1, 1))
-        assert ret["notes"] == 1
+        assert ret["notes_retired"] == 1
         assert memories[cutoff_note]["forgotten_at"] is not None
 
         # Standalone _fetchone() / _fetchall() work cleanly without holding _lock.
