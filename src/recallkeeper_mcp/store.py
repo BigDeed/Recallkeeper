@@ -1592,7 +1592,9 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                     )
                     self._conn.execute("DELETE FROM memory_use WHERE memory_id = ?", (memory_id,))
                     self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
-                    _scrub_subject_aux_tables(self._conn, delete_ids={memory_id}, entity_id=None, entity_deleted=False)
+                    _scrub_subject_aux_tables(
+                        self._conn, delete_ids={memory_id}, entity_id=None, entity_deleted=False, scrub_rejected=False
+                    )
                     self._vec_queue.append(("remove", memory_id))
                     cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
                     purged = cur.rowcount > 0

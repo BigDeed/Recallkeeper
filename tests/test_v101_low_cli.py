@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 import yaml  # type: ignore[import-untyped]
 
-from recallkeeper_mcp import cli, repo_sync
+from recallkeeper_mcp import __version__, cli, repo_sync
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -186,7 +186,9 @@ def test_l07_repo_sync_frontmatter_whitespace_and_dir_fd(
 
 def test_l08_compose_issue_token_helm_and_dashes() -> None:
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
-    assert compose["services"]["recallkeeper"]["image"] == "recallkeeper:1.0.0"
+    image = str(compose["services"]["recallkeeper"]["image"])
+    assert "0.5.0" not in image
+    assert image.endswith(f":{__version__}")
 
     issue_sh = (ROOT / "scripts" / "issue-token.sh").read_text(encoding="utf-8")
     for tier in ("internal", "confidential", "restricted", "medical", "id"):

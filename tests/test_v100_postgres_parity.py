@@ -1339,7 +1339,7 @@ def test_postgres_w5b_purge_escape_answer_replace_self_cycle_and_single_read_con
             call()
             assert checkouts[0] == 1
 
-        # 4. hard_purge_detailed also cleans feedback/rejected_values/summary_state/auto_changes.
+        # 4. hard_purge_detailed cleans feedback/summary_state/auto_changes while keeping rejected_values tombstone (R3-d1).
         state.feedback.append({"memory_id": m2, "rating": "wrong"})
         state.rejected_values.append({"id": 12, "memory_id": m2, "subject_key": None})
         state.summary_state["sum-m2"] = {"scope": "sum-m2", "summary_id": m2}
@@ -1357,7 +1357,7 @@ def test_postgres_w5b_purge_escape_answer_replace_self_cycle_and_single_read_con
         }
         pg.hard_purge_detailed(m2)
         assert not any(f.get("memory_id") == m2 for f in state.feedback)
-        assert not any(r.get("memory_id") == m2 for r in state.rejected_values)
+        assert any(r.get("memory_id") == m2 for r in state.rejected_values)
         assert "sum-m2" not in state.summary_state
         assert "ac-m2" not in state.auto_changes
     finally:

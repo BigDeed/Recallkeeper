@@ -125,6 +125,22 @@ class _PgW2Cursor:
                 self._s.memory_entities.append((pair[0], pair[1], str(params[2])))
             self._rows = []
             return
+        if norm.startswith("SELECT id, superseded_by, legal_hold FROM memories WHERE id = %s"):
+            r = self._s.memories.get(str(params[0]))
+            self._rows = (
+                [{"id": r["id"], "superseded_by": r.get("superseded_by"), "legal_hold": r.get("legal_hold", 0)}]
+                if r is not None
+                else []
+            )
+            return
+        if norm.startswith("SELECT id FROM memories WHERE superseded_by = %s AND id != %s"):
+            tid = str(params[0])
+            self._rows = [
+                {"id": r["id"]}
+                for r in self._s.memories.values()
+                if r.get("superseded_by") == tid and r["id"] != tid
+            ]
+            return
         if norm.startswith("SELECT * FROM memories WHERE id = %s"):
             r = self._s.memories.get(str(params[0]))
             self._rows = [dict(r)] if r else []
@@ -367,8 +383,8 @@ class _PgW2Cursor:
             self._rows = []
             return
         if norm.startswith("DELETE FROM auto_changes WHERE id = %s"):
-            tid = int(params[0])
-            self._s.auto_changes = {k: v for k, v in self._s.auto_changes.items() if int(v["id"]) != tid}
+            ac_id = int(params[0])
+            self._s.auto_changes = {k: v for k, v in self._s.auto_changes.items() if int(v["id"]) != ac_id}
             self._rows = []
             return
         if norm.startswith("UPDATE ingest_log SET memory_id = NULL"):
@@ -378,6 +394,9 @@ class _PgW2Cursor:
             self._rows = []
             return
         if norm.startswith("DELETE FROM rejected_values"):
+            self._s.rejected_values = [
+                r for r in self._s.rejected_values if r.get("memory_id") != params[0]
+            ]
             self._rows = []
             return
         if norm.startswith("DELETE FROM summary_state"):
@@ -462,10 +481,16 @@ def test_m11_sqlite_hard_purge_scrubs_aux_tables(tmp_path: Path) -> None:
         assert store.hard_purge_detailed(mid)["purged"] is True
         for tbl, col in (
             ("feedback", "memory_id"),
-            ("rejected_values", "memory_id"),
             ("summary_state", "summary_id"),
         ):
             assert store._conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {col} = ?", (mid,)).fetchone()[0] == 0
+        # R3-d1 privacy contract: hard_purge preserves rejected_values tombstone for privileged fleet writers.
+        assert (
+            store._conn.execute(
+                "SELECT COUNT(*) FROM rejected_values WHERE memory_id = ?", (mid,)
+            ).fetchone()[0]
+            == 1
+        )
         assert store._conn.execute("SELECT COUNT(*) FROM auto_changes WHERE key = 'ac-1'").fetchone()[0] == 0
     finally:
         store.close()
@@ -721,6 +746,11 @@ def test_m16_m17_m18_m19_m20_m21_m22_m23_m24_postgres_medium_fixes() -> None:
         }
         up_res = pg.answer_card("pg-61", "replace", "robin", new_text="Upgrade me text", provenance="owner_words")
         assert up_res["memories_replaced"] == 2
+        # Also confirm Postgres hard_purge_detailed preserves rejected_values tombstone (R3-d1 parity).
+        hp_id = pg.remember_detailed("HP reject row", "fact", "claude-code")["id"]
+        state.rejected_values.append({"id": 99, "memory_id": hp_id, "subject_key": None})
+        pg.hard_purge_detailed(hp_id)
+        assert any(r.get("memory_id") == hp_id for r in state.rejected_values)
     finally:
         install_policies({"fleet": FLEET_DEFAULT})
         pg.close()

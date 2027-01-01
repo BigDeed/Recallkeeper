@@ -105,12 +105,12 @@ def _read_safe_utf8(root: Path, resolved_root: Path, path: Path) -> tuple[str | 
         parts = rel.parts
         if not parts:
             return None, "not_regular_file"
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         dir_fd = -1
         fd = -1
         try:
-            dir_fd = os.open(str(resolved_root), os.O_RDONLY | os.O_DIRECTORY)
+            dir_fd = os.open(str(resolved_root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             for part in parts[:-1]:
                 if part in ("", ".", ".."):
                     return None, "path_escape_rejected"

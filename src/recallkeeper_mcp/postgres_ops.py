@@ -278,11 +278,13 @@ def _scrub_pg_aux_tables(
     entity_id: str | None = None,
     entity_name_keys: Sequence[str] = (),
     entity_deleted: bool = False,
+    scrub_rejected: bool = True,
 ) -> None:
     """Mirror compliance._scrub_subject_aux_tables for Postgres backends."""
     for mid in sorted(delete_ids):
         host._execute("DELETE FROM feedback WHERE memory_id = %s", [mid])
-        host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
+        if scrub_rejected:
+            host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
         host._execute("DELETE FROM summary_state WHERE summary_id = %s", [mid])
     if entity_deleted and entity_id is not None:
         esc_eid = _like_escape(entity_id)
@@ -2479,7 +2481,7 @@ class PostgresOpsMixin:
                 self._execute(
                     "UPDATE ingest_log SET memory_id = NULL WHERE memory_id = %s", [memory_id]
                 )
-                _scrub_pg_aux_tables(self, delete_ids={memory_id})
+                _scrub_pg_aux_tables(self, delete_ids={memory_id}, scrub_rejected=False)
                 if row is not None:
                     self._execute("DELETE FROM memories WHERE id = %s", [memory_id])
                     purged = True
