@@ -207,7 +207,7 @@ class StoreSearchMixin(_StoreMixinHost):
         added row strictly against the original question text and embedding so expanded queries
         never inflate confidence.
         """
-        from recallkeeper_mcp.ask import _content_words, common_entities
+        from recallkeeper_mcp.ask import common_entities
         from recallkeeper_mcp.cues import entity_cues
         from recallkeeper_mcp.entities import resolve_entity
         from recallkeeper_mcp.vector_index import normalized
@@ -328,9 +328,18 @@ class StoreSearchMixin(_StoreMixinHost):
             return candidates
 
         qvec = normalized(self._embed_foreground(text)) if self.embeddings.enabled and text.strip() else None
-        orig_words = set(_content_words(text))
         merged = list(candidates)
         with self._read_scope():
+            visible_sql, visible_params = self._visible_clause(viewer, client_id)
+            active = self._active_filter(False) + visible_sql
+            real_kw_ids = self._real_keyword_ids(
+                text,
+                [r["id"] for r in new_rows],
+                active,
+                visible_params,
+                viewer=viewer,
+                client_id=client_id,
+            )
             snap: VectorSnapshot | None = None
             scores: np.ndarray | None = None
             stats: tuple[float, float] | None = None
@@ -340,16 +349,13 @@ class StoreSearchMixin(_StoreMixinHost):
                     snap = cand_snap
                     scores = snap.scores(qvec)
                     if scores is not None:
-                        visible_sql, visible_params = self._visible_clause(viewer, client_id)
-                        active = self._active_filter(False) + visible_sql
                         population = self._population_positions(snap, active, visible_params)
                         stats = z_stats(scores[population], self.recall_floor.min_rows)
             for row in new_rows:
                 pos = snap.position(row["id"]) if (snap is not None and scores is not None) else None
                 raw_cos = float(scores[pos]) if (pos is not None and scores is not None) else None
                 true_cos = None if raw_cos is None else round(raw_cos, 4)
-                row_words = set(_content_words(f"{row.get('content') or ''} {row.get('subject') or ''}"))
-                has_orig_word = bool(orig_words & row_words)
+                has_orig_word = row["id"] in real_kw_ids
                 if raw_cos is not None:
                     z_arr = (
                         None

@@ -28,7 +28,7 @@ from typing import Any
 
 from recallkeeper_mcp.bots import REGISTRY, valid_ids
 from recallkeeper_mcp.client_policy import FLEET_CLIENT_ID, VALID_ROLES, load_policy_json
-from recallkeeper_mcp.oauth_store import revoke_bot_if_present
+from recallkeeper_mcp.oauth_store import PostgresOAuthStore, is_postgres_url, revoke_bot_if_present
 from recallkeeper_mcp.sensitivity import RESTRICTED
 
 log = logging.getLogger(__name__)
@@ -200,7 +200,13 @@ def issue_token(
     return {"client": name, "token_file": token_path, "policy_file": policy_path}
 
 
-def revoke_token(name: str, *, tokens_dir: Path, data_dir: Path | None = None) -> dict[str, Any]:
+def revoke_token(
+    name: str,
+    *,
+    tokens_dir: Path,
+    data_dir: Path | None = None,
+    database_url: str | None = None,
+) -> dict[str, Any]:
     """Move NAME and its policy into tokens/.revoked/<name>-<stamp>/ (never deletes)."""
     if name in RESERVED:
         raise TokenError(f"Refusing to revoke {name!r}: it is reserved.")
@@ -241,4 +247,10 @@ def revoke_token(name: str, *, tokens_dir: Path, data_dir: Path | None = None) -
         roots.insert(0, data_dir)
     for root in roots:
         revoke_bot_if_present(root, name)
+    if database_url is not None and is_postgres_url(database_url):
+        pg_oauth = PostgresOAuthStore(str(database_url).strip())
+        try:
+            pg_oauth.revoke_bot(name)
+        finally:
+            pg_oauth.close()
     return {"client": name, "moved_to": dest, "files": moved}

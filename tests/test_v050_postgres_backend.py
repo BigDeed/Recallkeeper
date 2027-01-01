@@ -149,6 +149,21 @@ class _FakeCursor:
             self._conn.audit.append(rec)
             self._rows = [{"seq": seq}]
             return
+        if sql.startswith("SELECT m.source_bot, m.provenance, m.sensitivity"):
+            self._rows = [
+                {
+                    "source_bot": r.get("source_bot"),
+                    "provenance": r.get("provenance"),
+                    "sensitivity": r.get("sensitivity"),
+                    "no_vec": r.get("embedding") is None,
+                }
+                for r in self._conn.memories.values()
+                if not r.get("forgotten_at")
+            ]
+            return
+        if sql.startswith("SELECT pg_database_size("):
+            self._rows = [{"sz": 4096}]
+            return
         if sql.startswith("SELECT * FROM rejected_values WHERE content_hash = %s") or sql.startswith(
             "SELECT * FROM rejected_values WHERE value_key = %s"
         ):

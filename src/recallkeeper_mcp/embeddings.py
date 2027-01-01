@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
+import socket
 import threading
 import urllib.error
 import urllib.parse
@@ -57,6 +59,52 @@ def _safe_url(url: str) -> str:
     return f"{parts.scheme}://{netloc}{parts.path}"
 
 
+def _norm_host(raw_host: str) -> str:
+    return raw_host.strip().rstrip(".").lower()
+
+
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip("[]")
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def _is_loopback_host(host: str) -> bool:
+    norm = _norm_host(host)
+    if norm in _LOOPBACK_HOSTS:
+        return True
+    ip = _parse_ip(norm)
+    return ip is not None and ip.is_loopback
+
+
+def _check_resolved_host(host: str, port: int) -> None:
+    if _parse_ip(host) is not None:
+        return
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+    for info in infos:
+        addr = info[4][0]
+        ip = _parse_ip(str(addr))
+        if ip is not None and _is_blocked_ip(ip):
+            raise RuntimeError(
+                f"Blocked embedding endpoint address for {host!r} "
+                "(link-local, metadata, unspecified, or multicast addresses are not allowed)"
+            )
+
+
 def _validate_http_url(raw_url: str | None, allow_http: bool) -> tuple[str | None, str | None]:
     url = (raw_url or "").strip()
     if not url:
@@ -75,8 +123,17 @@ def _validate_http_url(raw_url: str | None, allow_http: bool) -> tuple[str | Non
         return None, "Invalid RECALLKEEPER_EMBEDDING_URL: missing hostname"
     if parts.username is not None or parts.password is not None:
         return None, "Invalid RECALLKEEPER_EMBEDDING_URL: embedded credentials are not allowed"
-    host = parts.hostname.lower()
-    if scheme == "http" and host not in _LOOPBACK_HOSTS and not allow_http:
+    host = _norm_host(parts.hostname)
+    if not host:
+        return None, "Invalid RECALLKEEPER_EMBEDDING_URL: missing hostname"
+    ip = _parse_ip(host)
+    if ip is not None and _is_blocked_ip(ip):
+        return (
+            None,
+            f"Blocked RECALLKEEPER_EMBEDDING_URL address {host!r}: "
+            "link-local, metadata, unspecified, and multicast addresses are not allowed",
+        )
+    if scheme == "http" and not _is_loopback_host(host) and not allow_http:
         return (
             None,
             "HTTP embedding URL must use https:// (except loopback localhost/127.0.0.1/::1) "
@@ -187,13 +244,19 @@ class _HttpEmbeddingModel:
         self._model_name = model_name
         self._api_key = api_key
         self._timeout = timeout
-        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        self._transport: Any = None
+        host = _norm_host(urllib.parse.urlsplit(url).hostname or "")
         handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if host in _LOOPBACK_HOSTS:
+        if _is_loopback_host(host):
             handlers.insert(0, urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
 
     def embed(self, texts: list[str]) -> list[np.ndarray]:
+        parts = urllib.parse.urlsplit(self._url)
+        host = _norm_host(parts.hostname or "")
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        if self._transport is None:
+            _check_resolved_host(host, port)
         body = json.dumps({"model": self._model_name, "input": texts}).encode("utf-8")
         headers = {
             "Content-Type": "application/json",

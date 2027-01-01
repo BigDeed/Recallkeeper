@@ -247,6 +247,21 @@ class _PgCursor:
         if "SELECT COUNT(*) AS cnt FROM memory_entities me JOIN memories m" in norm:
             self._rows = [{"cnt": len(self._state.memory_entities)}]
             return
+        if norm.startswith("SELECT m.source_bot, m.provenance, m.sensitivity"):
+            self._rows = [
+                {
+                    "source_bot": r.get("source_bot"),
+                    "provenance": r.get("provenance"),
+                    "sensitivity": r.get("sensitivity"),
+                    "no_vec": r.get("embedding") is None,
+                }
+                for r in self._state.memories.values()
+                if r.get("forgotten_at") is None
+            ]
+            return
+        if norm.startswith("SELECT pg_database_size("):
+            self._rows = [{"sz": 4096}]
+            return
         if norm.startswith("SELECT id FROM entities ORDER BY id"):
             self._rows = [{"id": eid} for eid in sorted(self._state.entities)]
             return

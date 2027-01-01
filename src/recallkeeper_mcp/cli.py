@@ -680,7 +680,12 @@ def cmd_token_revoke(args: argparse.Namespace) -> int:
     settings = load_settings()
     tokens_dir = settings.tokens_dir or settings.data_dir / "tokens"
     try:
-        out = revoke_token(args.name, tokens_dir=tokens_dir, data_dir=settings.data_dir)
+        out = revoke_token(
+            args.name,
+            tokens_dir=tokens_dir,
+            data_dir=settings.data_dir,
+            database_url=settings.database_url,
+        )
     except TokenError as exc:
         print(f"recallkeeper: {exc}", file=sys.stderr)
         return 2

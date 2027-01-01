@@ -782,15 +782,42 @@ class StoreMaintenanceMixin(_StoreMixinHost):
         return total, missing
 
     def backup_to(self, dest: Path) -> None:
+        import tempfile
+
+        if dest.is_symlink():
+            raise ValueError(f"Refusing to back up to symlink: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self._hold_write_lock():
             if self._conn.in_transaction:
                 raise RuntimeError("Cannot back up while a write transaction is open")
-            fd = os.open(str(dest), os.O_RDWR | os.O_CREAT, 0o600)
-            os.close(fd)
-            bck = sqlite3.connect(str(dest))
+            if dest.is_symlink():
+                raise ValueError(f"Refusing to back up to symlink: {dest}")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent
+            )
+            tmp_path = Path(tmp_name)
             try:
-                self._conn.backup(bck)
-            finally:
-                bck.close()
-            os.chmod(dest, 0o600)
+                if os.name != "nt" and hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                os.close(fd)
+                fd = -1
+                bck = sqlite3.connect(str(tmp_path))
+                try:
+                    self._conn.backup(bck)
+                finally:
+                    bck.close()
+                if dest.is_symlink():
+                    raise ValueError(f"Refusing to back up to symlink: {dest}")
+                os.replace(tmp_path, dest)
+            except BaseException:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                for suffix in ("", "-wal", "-shm"):
+                    try:
+                        Path(str(tmp_path) + suffix).unlink()
+                    except OSError:
+                        pass
+                raise

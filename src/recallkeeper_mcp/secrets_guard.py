@@ -32,7 +32,7 @@ _TOKEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
     ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
     ("bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{20,}")),
-    ("URL with embedded credentials", re.compile(r"://[^\s/:@]+:[^\s/@]+@")),
+    ("URL with embedded credentials", re.compile(r"://[^\s/:@]*:[^\s/@]{4,}@")),
     ("SSN", re.compile(r"(?<![\d-])\d{3}-\d{2}-\d{4}(?![\d-])")),
     ("SSN", re.compile(r"(?<![\d.\-])\d{3}([ .])\d{2}\1\d{4}(?![\d.\-])")),
     ("SSN", re.compile(r"\bssn\b[^\d\n]{0,16}\d{9}\b", re.IGNORECASE)),
@@ -46,7 +46,8 @@ _KEYWORD = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_KEYWORD = re.compile(
-    r"\b(?:passwords?|passwd|pwd|pw|passphrase|secret)\b"
+    r"\b(?:passwords?|passwd|pwd|pw|passphrase|passcode|secret|api[ _-]?key|"
+    r"access[ _-]?token|auth[ _-]?token|client[ _-]?secret|token)\b"
     r"['\"`]?[ \t]*(?:[:=][ \t\r\n]*|[ \t]+is[ \t\r\n]+)"
     r"(?:'(?P<sq>[^'\r\n]{6,})'|\"(?P<dq>[^\"\r\n]{6,})\")",
     re.IGNORECASE,
@@ -54,6 +55,10 @@ _QUOTED_KEYWORD = re.compile(
 _QUOTED_PROSE_PREFIX = re.compile(
     r"^(?:see|check|ask|stored|kept|saved|in|none|n/a|tbd|redacted|unknown|forgotten|not\s+set|rotated)\b",
     re.IGNORECASE,
+)
+_HAS_SECRET_CHARS = re.compile(r"[\d_!@#$%^&*+=<>?~`|\\/]")
+_QUOTED_PLACEHOLDERS = frozenset(
+    {"redacted", "placeholder", "unknown", "forgotten", "unchanged", "disabled"}
 )
 _DLP_WINDOW_CHARS = 16384
 _DLP_OVERLAP_CHARS = 1024
@@ -121,7 +126,15 @@ def find_secret(text: str, *, cards: bool = True) -> str | None:
             return "password, PIN or token"
     for m in _QUOTED_KEYWORD.finditer(text):
         val = (m["sq"] if m["sq"] is not None else m["dq"]).strip()
-        if len(val) >= 6 and any(ch.isspace() for ch in val) and not _QUOTED_PROSE_PREFIX.match(val):
+        if len(val) >= 6 and any(ch.isspace() for ch in val):
+            if _QUOTED_PROSE_PREFIX.match(val) and not _HAS_SECRET_CHARS.search(val):
+                continue
+            return "password, PIN or token"
+        if (
+            len(val) >= 8
+            and val.isalpha()
+            and val.lower() not in _QUOTED_PLACEHOLDERS
+        ):
             return "password, PIN or token"
     for m in _CARD.finditer(text):
         raw = m[0]

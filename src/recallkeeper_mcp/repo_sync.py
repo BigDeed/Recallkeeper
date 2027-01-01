@@ -37,7 +37,12 @@ RULE_FILES = ("CLAUDE.md", "AGENTS.md")
 CURSOR_RULES_DIR = ".cursor/rules"
 
 _ACCEPTED_STATUSES = frozenset({"accepted", "approved", "active", "implemented"})
-_RETIRED_STATUSES = frozenset({"superseded", "deprecated", "rejected", "obsolete", "withdrawn"})
+_RETIRED_STATUSES = frozenset({
+    "superseded", "deprecated", "rejected", "obsolete", "withdrawn", "retired",
+})
+_RETIRED_MARKER_RE = re.compile(
+    r"(?<!not\s)(?<!never\s)\b(superseded|deprecated|obsolete|withdrawn|rejected|retired)\b"
+)
 _HEADING_RE = re.compile(r"^#\s+(.+?)\s*$")
 _H2_RE = re.compile(r"^##\s+(.+?)\s*$")
 _STATUS_LINE_RE = re.compile(r"^\s*(?:\*{1,2})?status(?:\*{1,2})?\s*:\s*(.+?)\s*$", re.IGNORECASE)
@@ -237,6 +242,11 @@ def _extract_adr_status(meta: dict[str, str], body: str, sections: list[tuple[st
     if not cleaned:
         return "proposed"
     word = re.split(r"[\s,;:()/-]+", cleaned, maxsplit=1)[0]
+    if word in _RETIRED_STATUSES:
+        return word
+    rm = _RETIRED_MARKER_RE.search(cleaned)
+    if rm:
+        return rm.group(1)
     return word or "proposed"
 
 

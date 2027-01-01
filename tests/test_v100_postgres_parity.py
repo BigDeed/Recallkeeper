@@ -695,6 +695,28 @@ class _FullPgCursor:
             ]
             self._rows = []
             return
+        if norm.startswith("SELECT m.source_bot, m.provenance, m.sensitivity"):
+            self._rows = [
+                {
+                    "source_bot": r.get("source_bot"),
+                    "provenance": r.get("provenance"),
+                    "sensitivity": r.get("sensitivity"),
+                    "no_vec": r.get("embedding") is None,
+                }
+                for r in self._s.memories.values()
+                if r.get("forgotten_at") is None and _row_visible_for_test(r, norm, params)
+            ]
+            return
+        if norm.startswith("SELECT pg_database_size("):
+            self._rows = [{"sz": 4096}]
+            return
+        if norm.startswith("SELECT memory_ids, ref FROM auto_changes"):
+            self._rows = [
+                {"memory_ids": r.get("memory_ids"), "ref": r.get("ref")}
+                for r in self._s.auto_changes.values()
+                if r.get("kind") in ("summary_built", "summary_unfolded")
+            ]
+            return
         if norm.startswith("SELECT * FROM auto_changes WHERE key = %s"):
             ac = self._s.auto_changes.get(str(params[0]))
             self._rows = [dict(ac)] if ac else []
@@ -969,6 +991,7 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         sens_res = pg.set_sensitivity(m_pub, "internal", as_bot="robin")
         assert sens_res["sensitivity"] == "internal"
         assert pg.feedback("right", "ask", confidence="sure", memory_id=m_pub, note="accurate")["ok"] is True
+        state.memories[m_pub]["superseded_by"] = m_med
         state.auto_changes["rcpt-1"] = {
             "id": 1,
             "key": "rcpt-1",
@@ -983,6 +1006,7 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         }
         assert pg.receipts(viewer="robin")["total"] == 1
         assert pg.undo("rcpt-1", client_id="fleet")["undone"] is True
+        assert state.memories[m_pub]["superseded_by"] is None
 
         # Ingest, markdown bullets, backfill, note_use, gauges, unregistered_author_count.
         ing = pg.ingest(
@@ -1026,7 +1050,7 @@ def test_postgres_full_26_tool_runtime_and_compliance_parity() -> None:
         )["id"]
         state.memories[folded_note]["hidden_by"] = "sum-1"
         ret = pg.apply_retention_policy(note_max_days=30, today=date(2026, 1, 1))
-        assert ret["notes"] == 1
+        assert ret["notes_retired"] == 1
         assert state.memories[old_note]["forgotten_at"] is not None
         assert state.memories[gov_note]["forgotten_at"] is None
         assert state.memories[folded_note]["forgotten_at"] is None

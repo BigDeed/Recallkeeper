@@ -435,6 +435,15 @@ def update_entity(
     new_name = name.strip() if name is not None else row["name"]
     new_desc = description if description is not None else row["description"]
 
+    if name is not None and new_name:
+        existing = resolve_entity(conn, new_name)
+        if existing is not None and existing["id"] != slug:
+            if can_view_entity is not None and not can_view_entity(existing["id"]):
+                raise ValueError("Entity name is unavailable.")
+            raise ValueError(
+                f"Entity name {new_name!r} already belongs to entity {existing['id']!r} ({existing['name']})."
+            )
+
     name_changed = name is not None and norm_text(name) != norm_text(row["name"])
     alias_changed = bool(to_add or aliases_removed)
     matching_changed = name_changed or alias_changed

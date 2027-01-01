@@ -779,7 +779,7 @@ class PostgresOAuthStore(_BaseOAuthStore):
             else:
                 import psycopg
 
-                conn = psycopg.connect(self._dsn)
+                conn = psycopg.connect(self._dsn, connect_timeout=5)
         except Exception:
             logger.error("Could not connect to Postgres OAuth state backend")
             raise ValueError("OAuth state store is unavailable") from None
@@ -787,6 +787,7 @@ class PostgresOAuthStore(_BaseOAuthStore):
         return conn
 
     def _drop_conn(self) -> None:
+        self._schema_ready = False
         conn = self._conn
         self._conn = None
         if conn is not None:
@@ -816,75 +817,94 @@ class PostgresOAuthStore(_BaseOAuthStore):
 
     def _read_locked(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
         with self._lock:
-            try:
-                conn = self._open_conn()
-                self._ensure_schema(conn)
-                cur = conn.cursor()
-                cur.execute("SELECT state_json FROM oauth_state WHERE id = 1")
-                raw = _extract_first_col(cur.fetchone())
-                conn.commit()
-            except ValueError:
-                self._drop_conn()
-                raise
-            except Exception:
+            raw: Any = None
+            reseeded = False
+            for attempt in range(2):
+                was_cached = self._conn is not None
                 try:
-                    if self._conn is not None:
-                        self._conn.rollback()
+                    conn = self._open_conn()
+                    self._ensure_schema(conn)
+                    cur = conn.cursor()
+                    cur.execute("SELECT state_json FROM oauth_state WHERE id = 1")
+                    raw = _extract_first_col(cur.fetchone())
+                    if raw is None:
+                        cur.execute(
+                            "INSERT INTO oauth_state (id, state_json, updated_at) "
+                            "VALUES (1, %s::jsonb, %s) ON CONFLICT (id) DO NOTHING",
+                            (json.dumps(_empty_state(), separators=(",", ":"), sort_keys=True), _now()),
+                        )
+                        reseeded = True
+                    conn.commit()
+                    break
+                except ValueError:
+                    self._drop_conn()
+                    raise
                 except Exception:
-                    pass
-                self._drop_conn()
-                logger.error("Failed reading Postgres OAuth state")
-                raise ValueError("OAuth state store is unreadable") from None
-            data = _parse_state(raw)
+                    try:
+                        if self._conn is not None:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                    self._drop_conn()
+                    if attempt == 0 and was_cached:
+                        continue
+                    logger.error("Failed reading Postgres OAuth state")
+                    raise ValueError("OAuth state store is unreadable") from None
+            data = _empty_state() if reseeded and raw is None else _parse_state(raw)
             if data is None:
                 raise ValueError("OAuth state store is unreadable")
             return fn(data)
 
     def _mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
         with self._lock:
-            try:
-                conn = self._open_conn()
-                self._ensure_schema(conn)
-                cur = conn.cursor()
-                cur.execute("SELECT state_json FROM oauth_state WHERE id = 1 FOR UPDATE")
-                raw = _extract_first_col(cur.fetchone())
-                if raw is None:
-                    cur.execute(
-                        "INSERT INTO oauth_state (id, state_json, updated_at) "
-                        "VALUES (1, %s::jsonb, %s) ON CONFLICT (id) DO NOTHING",
-                        (json.dumps(_empty_state(), separators=(",", ":"), sort_keys=True), _now()),
-                    )
+            for attempt in range(2):
+                was_cached = self._conn is not None
+                try:
+                    conn = self._open_conn()
+                    self._ensure_schema(conn)
+                    cur = conn.cursor()
                     cur.execute("SELECT state_json FROM oauth_state WHERE id = 1 FOR UPDATE")
                     raw = _extract_first_col(cur.fetchone())
-                data = _parse_state(raw)
-                if data is None:
-                    conn.rollback()
-                    raise ValueError("OAuth state store is unreadable")
-                self._purge(data)
-                result = fn(data)
-                text = json.dumps(data, separators=(",", ":"), sort_keys=True)
-                cur.execute(
-                    "UPDATE oauth_state SET state_json = %s::jsonb, updated_at = %s WHERE id = 1",
-                    (text, _now()),
-                )
-                conn.commit()
-                return result
-            except (OAuthLimit, ValueError):
-                try:
-                    if self._conn is not None:
-                        self._conn.rollback()
+                    if raw is None:
+                        cur.execute(
+                            "INSERT INTO oauth_state (id, state_json, updated_at) "
+                            "VALUES (1, %s::jsonb, %s) ON CONFLICT (id) DO NOTHING",
+                            (json.dumps(_empty_state(), separators=(",", ":"), sort_keys=True), _now()),
+                        )
+                        cur.execute("SELECT state_json FROM oauth_state WHERE id = 1 FOR UPDATE")
+                        raw = _extract_first_col(cur.fetchone())
+                    data = _parse_state(raw)
+                    if data is None:
+                        conn.rollback()
+                        raise ValueError("OAuth state store is unreadable")
+                    self._purge(data)
+                    result = fn(data)
+                    text = json.dumps(data, separators=(",", ":"), sort_keys=True)
+                    cur.execute(
+                        "UPDATE oauth_state SET state_json = %s::jsonb, updated_at = %s WHERE id = 1",
+                        (text, _now()),
+                    )
+                    conn.commit()
+                    return result
+                except (OAuthLimit, ValueError):
+                    try:
+                        if self._conn is not None:
+                            self._conn.rollback()
+                    except Exception:
+                        self._drop_conn()
+                    raise
                 except Exception:
-                    pass
-                raise
-            except Exception:
-                try:
-                    if self._conn is not None:
-                        self._conn.rollback()
-                except Exception:
-                    pass
-                self._drop_conn()
-                logger.error("Failed updating Postgres OAuth state")
-                raise ValueError("OAuth state store is unreadable") from None
+                    try:
+                        if self._conn is not None:
+                            self._conn.rollback()
+                    except Exception:
+                        pass
+                    self._drop_conn()
+                    if attempt == 0 and was_cached:
+                        continue
+                    logger.error("Failed updating Postgres OAuth state")
+                    raise ValueError("OAuth state store is unreadable") from None
+            raise ValueError("OAuth state store is unreadable")
 
     def close(self) -> None:
         with self._lock:

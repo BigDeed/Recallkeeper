@@ -73,6 +73,12 @@ def _validate_vector_dim(vector_dim: int) -> int:
 def postgres_schema_sql(vector_dim: int = 384) -> str:
     """Build Postgres + pgvector schema DDL for the given embedding dimension."""
     dim = _validate_vector_dim(vector_dim)
+    hnsw_index = (
+        "CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw\n"
+        "    ON memories USING hnsw (embedding vector_cosine_ops);"
+        if dim <= 2000
+        else "-- HNSW index omitted: pgvector vector index supports up to 2000 dimensions."
+    )
     return f"""
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -241,8 +247,7 @@ CREATE TABLE IF NOT EXISTS access_audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_tsv ON memories USING GIN (tsv);
-CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw
-    ON memories USING hnsw (embedding vector_cosine_ops);
+{hnsw_index}
 CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories (kind);
 CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories (content_hash);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories (created_at);
@@ -267,7 +272,7 @@ _scrub_dsn = scrub_dsn
 _validate_postgres_dsn = validate_postgres_dsn
 
 
-def _format_vector_literal(vec: Any, *, expected_dim: int | None = None) -> str:
+def _format_vector_literal(vec: Any, *, expected_dim: int | None = None) -> str | None:
     arr = np.asarray(vec, dtype=np.float32).reshape(-1)
     if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
         raise ValueError("Embedding vector must be non-empty and contain only finite values")
@@ -275,6 +280,9 @@ def _format_vector_literal(vec: Any, *, expected_dim: int | None = None) -> str:
         raise ValueError(
             f"Embedding vector dimension {int(arr.size)} does not match expected {expected_dim}"
         )
+    norm = float(np.linalg.norm(arr.astype(np.float64)))
+    if not math.isfinite(norm) or norm == 0.0:
+        return None
     return "[" + ",".join(f"{float(x):.8g}" for x in arr) + "]"
 
 
@@ -841,13 +849,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     [ch, *vis_params, *same_params],
                 )
                 replaces: dict[str, Any] | None = None
-                if existing is not None:
+                if existing is not None and not supersedes_id:
                     higher = self._is_higher_authority(
                         existing, decision.effective_kind, decision.provenance
                     )
-                    if supersedes_id and existing["id"] != supersedes_id:
-                        pass
-                    elif higher:
+                    if higher:
                         if existing.get("legal_hold"):
                             raise ValueError(
                                 f"Memory {existing['id']} is under legal hold and cannot be superseded"
@@ -1119,12 +1125,13 @@ class PostgresMemoryStore(PostgresOpsMixin):
             base_params = [*vis_params, *flt_params]
             if qvec is not None:
                 vec_lit = _format_vector_literal(qvec, expected_dim=self.vector_dim)
-                vec_rows = self._fetchall(
-                    "SELECT m.*, 1 - (m.embedding <=> %s::vector) AS cosine "
-                    f"FROM memories m WHERE {where_sql} AND m.embedding IS NOT NULL "
-                    "ORDER BY m.embedding <=> %s::vector LIMIT %s",
-                    [vec_lit, *base_params, vec_lit, k * 4],
-                )
+                if vec_lit is not None:
+                    vec_rows = self._fetchall(
+                        "SELECT m.*, 1 - (m.embedding <=> %s::vector) AS cosine "
+                        f"FROM memories m WHERE {where_sql} AND m.embedding IS NOT NULL "
+                        "ORDER BY m.embedding <=> %s::vector LIMIT %s",
+                        [vec_lit, *base_params, vec_lit, k * 4],
+                    )
             fts_rows: list[dict[str, Any]] = []
             if query.strip():
                 fts_rows = self._fetchall(
@@ -1263,6 +1270,41 @@ class PostgresMemoryStore(PostgresOpsMixin):
                 "GROUP BY 1",
                 vis_params,
             )
+            meta_rows = self._fetchall(
+                "SELECT m.source_bot, m.provenance, m.sensitivity, (m.embedding IS NULL) AS no_vec "
+                f"FROM memories m WHERE m.forgotten_at IS NULL{vis_sql}",
+                vis_params,
+            )
+            by_bot: dict[str, int] = {}
+            by_provenance: dict[str, int] = {}
+            by_sensitivity: dict[str, int] = {}
+            embeddings_missing = 0
+            for mr in meta_rows:
+                b_key = str(mr.get("source_bot") or "")
+                p_key = str(mr.get("provenance") or "bot_inferred")
+                s_key = str(mr.get("sensitivity") or "normal")
+                by_bot[b_key] = by_bot.get(b_key, 0) + 1
+                by_provenance[p_key] = by_provenance.get(p_key, 0) + 1
+                by_sensitivity[s_key] = by_sensitivity.get(s_key, 0) + 1
+                if mr.get("no_vec"):
+                    embeddings_missing += 1
+            pending_rows = self._fetchall("SELECT * FROM pending_review WHERE status = 'pending'")
+            pending_count = sum(
+                1
+                for pr in pending_rows
+                if self._flag_visible(
+                    json.loads(str(pr.get("memory_ids") or "[]"))
+                    if isinstance(pr.get("memory_ids"), str)
+                    else list(pr.get("memory_ids") or []),
+                    viewer,
+                    client_id,
+                )
+            )
+            db_size_bytes: int | None = None
+            if client_id == FLEET_CLIENT_ID:
+                sz_row = self._fetchone("SELECT pg_database_size(current_database()) AS sz")
+                raw_sz = (sz_row or {}).get("sz")
+                db_size_bytes = int(raw_sz) if isinstance(raw_sz, (int, float)) else None
             if client_id == FLEET_CLIENT_ID:
                 ent_row = self._fetchone("SELECT COUNT(*) AS cnt FROM entities")
                 link_row = self._fetchone("SELECT COUNT(*) AS cnt FROM memory_entities")
@@ -1284,6 +1326,12 @@ class PostgresMemoryStore(PostgresOpsMixin):
             "total": int((row or {}).get("total") or 0),
             "active": int((row or {}).get("active") or 0),
             "by_kind": {str(r["kind"]): int(r["cnt"]) for r in by_kind_rows},
+            "by_bot": by_bot,
+            "by_provenance": by_provenance,
+            "by_sensitivity": by_sensitivity,
+            "embeddings_missing": embeddings_missing,
+            "pending_review": pending_count,
+            "db_size_bytes": db_size_bytes,
             "entities": int((ent_row or {}).get("cnt") or 0),
             "entity_links": int((link_row or {}).get("cnt") or 0),
             "embedding_model": self.embeddings.model_name,
