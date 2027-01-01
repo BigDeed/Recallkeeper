@@ -601,6 +601,27 @@ def register_console_routes(
         note: str,
         provenance: str | None,
     ) -> dict[str, Any]:
+        if getattr(store, "db_path", None) is None:
+            out = store.answer_card(
+                card_id,
+                choice,
+                actor,
+                new_text=new_text,
+                note=note,
+                provenance=provenance,
+                client_id=policy.client_id,
+            )
+            record_audit_event(
+                store,
+                action="answer_card",
+                tool="console",
+                client_id=policy.client_id,
+                principal=policy.principal,
+                actor_bot=actor,
+                target_ids=[card_id],
+                detail=f"choice={choice}",
+            )
+            return out
         check_no_secrets(note)
         vector = None
         if new_text is not None and new_text.strip():
@@ -753,6 +774,23 @@ def register_console_routes(
         receipt_id: str,
         viewer: str | None,
     ) -> dict[str, Any]:
+        if getattr(store, "db_path", None) is None:
+            out = store.undo(
+                receipt_id,
+                client_id=policy.client_id,
+                viewer=viewer,
+            )
+            record_audit_event(
+                store,
+                action="undo",
+                tool="console",
+                client_id=policy.client_id,
+                principal=policy.principal,
+                actor_bot=viewer,
+                target_ids=[receipt_id],
+                detail="receipt undone",
+            )
+            return out
         with store._write_transaction():
             out = _undo_tx(
                 store,

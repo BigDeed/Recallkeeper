@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from recallkeeper_mcp.bots import author_match_slugs, require_bot
+from recallkeeper_mcp.client_policy import owner_level
 from recallkeeper_mcp.compliance import (
     GENESIS_HASH,
     _compute_entry_hash,
@@ -34,6 +35,7 @@ from recallkeeper_mcp.dates import (
     resolve_event_date,
 )
 from recallkeeper_mcp.embeddings import EmbeddingService
+from recallkeeper_mcp.entities import EntityMatcher, memory_haystack
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.postgres_ops import PostgresOpsMixin
 from recallkeeper_mcp.postgres_pool import (
@@ -45,9 +47,15 @@ from recallkeeper_mcp.postgres_pool import (
     validate_postgres_dsn,
 )
 from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind
+from recallkeeper_mcp.rejections import (
+    REJECTED_SENTENCE,
+    RejectedValueError,
+    _subjects_differ,
+    value_keys,
+)
 from recallkeeper_mcp.scopes import ScopeError, WriteScope, call_scope, current_call_scope, visibility_now
 from recallkeeper_mcp.secrets_guard import check_no_secrets
-from recallkeeper_mcp.sensitivity import classify, parse_sensitivity, rank
+from recallkeeper_mcp.sensitivity import classify, parse_sensitivity, rank, resolve_viewer
 from recallkeeper_mcp.store_locks import content_hash, parse_tags, utc_now_iso
 from recallkeeper_mcp.visibility import FLEET_CLIENT_ID, _projects_of, _teams_of, report_scope_for, scope_for
 
@@ -607,6 +615,96 @@ class PostgresMemoryStore(PostgresOpsMixin):
             return True
         return effective_kind in GOVERNED_KINDS and old_kind not in GOVERNED_KINDS
 
+    def _writer_may_see_rejection(
+        self, cand: dict[str, Any], bot: str | None, client_id: str
+    ) -> bool:
+        mid = cand.get("memory_id")
+        row = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(mid)]) if mid else None
+        if row is None:
+            return client_id == FLEET_CLIENT_ID and resolve_viewer(bot).privileged
+        return self._can_view(row, bot, client_id)
+
+    def _refuse_rejected_pg(
+        self,
+        content: str,
+        ch: str,
+        subject: str | None,
+        owner_words: bool,
+        *,
+        bot: str | None,
+        client_id: str,
+        entities: Sequence[str] = (),
+        tags: Sequence[str] = (),
+    ) -> None:
+        hash_cands = self._fetchall(
+            "SELECT * FROM rejected_values WHERE content_hash = %s AND removed_at IS NULL ORDER BY id",
+            [ch],
+        )
+        for cand in hash_cands:
+            raw_key = cand.get("subject_key")
+            old: dict[str, Any] | None = None
+            if raw_key:
+                try:
+                    parsed = json.loads(raw_key) if isinstance(raw_key, str) else raw_key
+                    old = parsed if isinstance(parsed, dict) else None
+                except ValueError:
+                    old = None
+            if old is not None and _subjects_differ(old.get("subject"), subject):
+                continue
+            if self._writer_may_see_rejection(cand, bot, client_id):
+                raise RejectedValueError(REJECTED_SENTENCE)
+        if owner_words:
+            return
+        value_key = value_keys(content, subject)[1]
+        if value_key is None:
+            return
+        val_cands = self._fetchall(
+            "SELECT * FROM rejected_values WHERE value_key = %s AND removed_at IS NULL ORDER BY id",
+            [value_key],
+        )
+        if not val_cands:
+            return
+        ent_rows_raw = self._fetchall("SELECT id, name, aliases FROM entities")
+        matcher_rows: list[tuple[str, str, list[str]]] = []
+        for er in ent_rows_raw:
+            raw_aliases = er.get("aliases")
+            if isinstance(raw_aliases, str):
+                try:
+                    al = [str(a) for a in json.loads(raw_aliases)]
+                except ValueError:
+                    al = []
+            elif isinstance(raw_aliases, list):
+                al = [str(a) for a in raw_aliases]
+            else:
+                al = []
+            matcher_rows.append((str(er["id"]), str(er["name"]), al))
+        linked = set(entities)
+        if matcher_rows:
+            linked.update(
+                EntityMatcher.from_rows(matcher_rows).match(
+                    memory_haystack(content, subject, list(tags))
+                )
+            )
+        new_subject_key = value_keys(content, subject, sorted(linked))[0]
+        if new_subject_key is None:
+            return
+        new_obj = json.loads(new_subject_key)
+        for cand in val_cands:
+            raw_key = cand.get("subject_key")
+            old = None
+            if raw_key:
+                try:
+                    parsed = json.loads(raw_key) if isinstance(raw_key, str) else raw_key
+                    old = parsed if isinstance(parsed, dict) else None
+                except ValueError:
+                    old = None
+            if old is None or _subjects_differ(old.get("subject"), new_obj["subject"]):
+                continue
+            if old.get("words") != new_obj["words"] or old.get("entities", []) != new_obj["entities"]:
+                continue
+            if self._writer_may_see_rejection(cand, bot, client_id):
+                raise RejectedValueError(REJECTED_SENTENCE)
+
     def remember_detailed(
         self,
         content: str,
@@ -699,10 +797,33 @@ class PostgresMemoryStore(PostgresOpsMixin):
                 resolved_entities: list[str] = []
                 for ref_ent in entities or ():
                     eid = self._resolve_entity_id(str(ref_ent))
-                    if eid is None:
-                        raise ValueError(f"Unknown entity {ref_ent!r}")
+                    if eid is None or not self._can_view_entity(eid, bot, client_id):
+                        if client_id == FLEET_CLIENT_ID:
+                            vis_ids = [
+                                str(r["id"])
+                                for r in self._fetchall("SELECT id FROM entities ORDER BY id")
+                            ]
+                        else:
+                            vis_ids = sorted(self._visible_entity_ids(bot, client_id))
+                        valid = ", ".join(vis_ids)
+                        raise ValueError(
+                            f"Unknown entity {ref_ent!r}. Valid entities: {valid}. "
+                            "Use add_entity to create one."
+                        )
                     if eid not in resolved_entities:
                         resolved_entities.append(eid)
+
+                owner_flag = decision.provenance == "owner_words" and owner_level(client_id)
+                self._refuse_rejected_pg(
+                    content,
+                    ch,
+                    subject,
+                    owner_flag,
+                    bot=bot,
+                    client_id=client_id,
+                    entities=[*resolved_entities, *(str(e) for e in _inherited_entity_ids)],
+                    tags=tag_list,
+                )
 
                 cur_scope = current_call_scope()
                 with call_scope(
@@ -902,7 +1023,12 @@ class PostgresMemoryStore(PostgresOpsMixin):
                         row.get("subject"),
                         [str(r["entity_id"]) for r in ent_rows],
                     )
-                    key = f"{ch}:{subj_key or ''}:{val_key or ''}"
+                    if subj_key is None:
+                        subj_key = json.dumps(
+                            {"subject": (str(row.get("subject") or "")).strip().lower()},
+                            sort_keys=True,
+                        )
+                    key = f"{ch}:{subj_key}:{val_key or ''}"
                     self._execute(
                         "INSERT INTO rejected_values ("
                         "key, content_hash, subject_key, value_key, memory_id, reason, created_at, "

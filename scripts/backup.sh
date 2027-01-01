@@ -465,10 +465,20 @@ shopt -u nullglob
 REDACT_PY='
 import re, sys
 src, dst, kind = sys.argv[1], sys.argv[2], sys.argv[3]
-SENS = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|WEBHOOK", re.I)
+SENS = re.compile(
+    r"TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|WEBHOOK|DATABASE_URL|DSN|BEARER|CRED",
+    re.I,
+)
+URL_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s\"\x27]+)@")
 ASSIGN = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)(.*)$", re.S)
 ENVLINE = re.compile(r"^(\s*Environment\s*=\s*)(.*)$", re.S | re.I)
 SQ = chr(39)
+
+def scrub_url_userinfo(text, quote=None):
+    if quote is not None:
+        pat = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s" + re.escape(quote) + r"]+)@")
+        return pat.sub(r"\1<redacted>@", text)
+    return URL_USERINFO.sub(r"\1<redacted>@", text)
 
 def split_nl(line):
     if line.endswith("\r\n"):
@@ -554,7 +564,7 @@ def redact_env_assignments(text):
             if eq > 0 and SENS.search(inner[:eq]):
                 out.append(q + inner[:eq] + "=<redacted>" + (q if closed else ""))
             else:
-                out.append(text[i:j])
+                out.append(q + scrub_url_userinfo(inner, q) + (q if closed else ""))
             i = j
             continue
         eq = i
@@ -580,7 +590,7 @@ def redact_env_assignments(text):
                     if is_sens:
                         out.append(key + "=" + q + "<redacted>" + (q if closed else ""))
                     else:
-                        out.append(text[i:k])
+                        out.append(scrub_url_userinfo(text[i:k], q))
                     i = k
                     continue
             in_q = None
@@ -609,7 +619,7 @@ def redact_env_assignments(text):
             if is_sens:
                 out.append(key + "=<redacted>")
             else:
-                out.append(text[i:j])
+                out.append(scrub_url_userinfo(text[i:j]))
             i = j
             continue
         j = i
@@ -643,7 +653,9 @@ while i < len(lines):
             if SENS.search(m.group(2)):
                 out.append(m.group(1) + m.group(2) + m.group(3) + "<redacted>" + end_nl)
             else:
-                out.extend(lines[i:nxt])
+                q_rhs = m.group(4).lstrip()[:1] if track_q else None
+                for raw_line in lines[i:nxt]:
+                    out.append(scrub_url_userinfo(raw_line, q_rhs))
             i = nxt
             continue
     out.append(lines[i])

@@ -247,6 +247,14 @@ class _PgCursor:
         if "SELECT COUNT(*) AS cnt FROM memory_entities me JOIN memories m" in norm:
             self._rows = [{"cnt": len(self._state.memory_entities)}]
             return
+        if norm.startswith("SELECT id FROM entities ORDER BY id"):
+            self._rows = [{"id": eid} for eid in sorted(self._state.entities)]
+            return
+        if norm.startswith("SELECT * FROM rejected_values WHERE content_hash = %s") or norm.startswith(
+            "SELECT * FROM rejected_values WHERE value_key = %s"
+        ):
+            self._rows = []
+            return
         if norm.startswith("SELECT * FROM pending_review") or norm.startswith("SELECT id, memory_ids, summary FROM pending_review"):
             self._rows = []
             return

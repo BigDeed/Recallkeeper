@@ -19,6 +19,7 @@ twice revokes the grant. The issuer URL is configuration, never the request Host
 from __future__ import annotations
 
 import anyio.to_thread
+import functools
 import hashlib
 import hmac
 import html
@@ -269,7 +270,6 @@ class OAuthService:
         self.oidc_authorize_url = oidc_authorize_url
         self.oidc_token_url = oidc_token_url
         self.oidc_redirect_uri = oidc_redirect_uri or f"{issuer}/oauth/oidc/callback"
-        self._oidc_txns: dict[str, tuple[str, str, float]] = {}
         self.failures = AttemptLimiter(failure_limit)
         self.transactions = AttemptLimiter(30)
         self.oidc_logins = AttemptLimiter(20, window=600.0)
@@ -635,10 +635,6 @@ class OAuthService:
         if self.oidc_logins.reached(peer):
             return self._error(429, "temporarily_unavailable", "too many sign-in attempts")
         self.oidc_logins.add(peer)
-        now = time.monotonic()
-        self._oidc_txns = {k: v for k, v in self._oidc_txns.items() if v[2] > now}
-        if len(self._oidc_txns) >= _MAX_OIDC_TXNS:
-            return self._error(429, "temporarily_unavailable", "too many pending sign-ins")
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier, challenge = generate_pkce_pair()
@@ -654,7 +650,20 @@ class OAuthService:
             )
         except ValueError:
             return self._error(500, "server_error", "OIDC login is misconfigured")
-        self._oidc_txns[state] = (nonce, verifier, now + 600.0)
+        try:
+            await anyio.to_thread.run_sync(
+                functools.partial(
+                    self.store.save_oidc_txn,
+                    state,
+                    {"nonce": nonce, "code_verifier": verifier, "created_at": time.time()},
+                    ttl_s=600.0,
+                    max_pending=_MAX_OIDC_TXNS,
+                )
+            )
+        except OAuthLimit:
+            return self._error(429, "temporarily_unavailable", "too many pending sign-ins")
+        except ValueError:
+            return self._error(500, "server_error", "OIDC login is unavailable")
         response = RedirectResponse(target, status_code=302, headers=self._headers())
         response.set_cookie(
             self._oidc_cookie_name(state),
@@ -683,8 +692,13 @@ class OAuthService:
         # Never clear pending cookies on state mismatch (prevents cross-site logout DoS).
         if not state or not _same(state, cookie_state):
             return self._error(400, "invalid_request", "OIDC state mismatch")
-        pending = self._oidc_txns.pop(state, None)
-        if pending is None or pending[2] <= time.monotonic():
+        try:
+            pending = await anyio.to_thread.run_sync(
+                functools.partial(self.store.pop_oidc_txn, state, ttl_s=600.0)
+            )
+        except ValueError:
+            return self._error(500, "server_error", "OIDC sign-in is unavailable")
+        if pending is None:
             resp = self._error(400, "invalid_request", "OIDC sign-in session expired or invalid")
             resp.delete_cookie(used_cookie, path="/oauth/oidc")
             return resp
@@ -696,7 +710,8 @@ class OAuthService:
             resp = self._error(400, "invalid_request", "OIDC state mismatch")
             resp.delete_cookie(used_cookie, path="/oauth/oidc")
             return resp
-        nonce, code_verifier, _exp = pending
+        nonce = str(pending.get("nonce") or "")
+        code_verifier = str(pending.get("code_verifier") or "")
         token_url = self.oidc_token_url or f"{self.oidc_verifier.issuer.rstrip('/')}/token"
         oidc_verifier = self.oidc_verifier
         try:
@@ -725,7 +740,27 @@ class OAuthService:
                     issued_at = raw_iat
             except jwt.PyJWTError:
                 issued_at = None
-        if not self.static._remember_oidc_policy(policy, access.expires_at, issued_at=issued_at):
+        norm_iat = int(issued_at) if issued_at is not None else None
+        try:
+            iat_allowed = await anyio.to_thread.run_sync(
+                functools.partial(
+                    self.store.check_and_update_oidc_iat,
+                    policy.client_id,
+                    iat=norm_iat,
+                    exp=int(access.expires_at or 0),
+                )
+            )
+        except ValueError:
+            resp = self._error(
+                503,
+                "temporarily_unavailable",
+                "OIDC session could not be registered",
+            )
+            resp.delete_cookie(used_cookie, path="/oauth/oidc")
+            return resp
+        if not iat_allowed or not self.static._remember_oidc_policy(
+            policy, access.expires_at, issued_at=issued_at
+        ):
             resp = self._error(
                 503,
                 "temporarily_unavailable",

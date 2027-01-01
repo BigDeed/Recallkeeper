@@ -941,7 +941,15 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 ts = now_ts
                 event_basis = now_ts
                 explicit_created_at = False
-        explicit = require_entities(self._conn, entities) if entities else []
+        explicit = (
+            require_entities(
+                self._conn,
+                entities,
+                can_view=lambda eid: self._can_view_entity(eid, bot, client_id),
+            )
+            if entities
+            else []
+        )
         decision = decide_kind(kind, provenance, source_ref, bot, enforce)
         tag_list = parse_tags(tags)
         ref = source_ref.strip() if source_ref and source_ref.strip() else None

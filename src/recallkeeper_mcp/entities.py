@@ -134,12 +134,20 @@ def resolve_entity(conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
     return None
 
 
-def require_entities(conn: sqlite3.Connection, refs: list[str]) -> list[str]:
+def require_entities(
+    conn: sqlite3.Connection,
+    refs: list[str],
+    *,
+    can_view: Callable[[str], bool] | None = None,
+) -> list[str]:
     slugs: list[str] = []
     for ref in refs:
         row = resolve_entity(conn, ref)
         if row is None:
-            valid = ", ".join(r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id"))
+            all_ids = [r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id")]
+            if can_view is not None:
+                all_ids = [eid for eid in all_ids if can_view(eid)]
+            valid = ", ".join(all_ids)
             raise ValueError(
                 f"Unknown entity {ref!r}. Valid entities: {valid}. Use add_entity to create one."
             )
@@ -381,7 +389,10 @@ def update_entity(
 ) -> dict[str, object]:
     row = resolve_entity(conn, entity)
     if row is None:
-        valid = ", ".join(r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id"))
+        all_ids = [r[0] for r in conn.execute("SELECT id FROM entities ORDER BY id")]
+        if can_view_entity is not None:
+            all_ids = [eid for eid in all_ids if can_view_entity(eid)]
+        valid = ", ".join(all_ids)
         raise ValueError(
             f"Unknown entity {entity!r}. Valid entities: {valid}. Use add_entity to create one."
         )

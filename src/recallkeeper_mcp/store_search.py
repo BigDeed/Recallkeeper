@@ -157,7 +157,7 @@ class StoreSearchMixin(_StoreMixinHost):
                         with_dispute="review_cards" not in denied,
                         today=today,
                     )
-                    return self._summary_answer(built, filtered)
+                    return self._summary_answer(built, filtered, viewer=viewer, client_id=client_id)
 
             out = _eval_candidates(candidates)
             if (
@@ -215,6 +215,7 @@ class StoreSearchMixin(_StoreMixinHost):
         with self._read_scope():
             common = common_entities(self, viewer, client_id)
             cued: list[str] = []
+            resolved_entity_id: str | None = None
             if entity is None:
                 cued = [
                     e for e in entity_cues(text, EntityMatcher(self._conn))
@@ -223,7 +224,10 @@ class StoreSearchMixin(_StoreMixinHost):
             else:
                 erow = resolve_entity(self._conn, entity)
                 if erow is not None and self._can_view_entity(erow["id"], viewer, client_id):
-                    cued = [erow["id"]]
+                    resolved_entity_id = erow["id"]
+                    cued = [resolved_entity_id]
+                else:
+                    return candidates
             entity_aliases: dict[str, list[str]] = {}
             text_low = text.lower()
             for eid in cued:
@@ -262,6 +266,7 @@ class StoreSearchMixin(_StoreMixinHost):
                     self.recall(
                         f"{text} {' '.join(alias_tokens)}",
                         limit=pool,
+                        entity=entity,
                         viewer=viewer,
                         client_id=client_id,
                     )
@@ -277,10 +282,24 @@ class StoreSearchMixin(_StoreMixinHost):
             subj_limit = max(limit * 2, 10)
             for subj in subjs:
                 extra.extend(
-                    self.recall(text, limit=subj_limit, subject=subj, viewer=viewer, client_id=client_id)
+                    self.recall(
+                        text,
+                        limit=subj_limit,
+                        subject=subj,
+                        entity=entity,
+                        viewer=viewer,
+                        client_id=client_id,
+                    )
                 )
                 extra.extend(
-                    self.recall("", limit=subj_limit, subject=subj, viewer=viewer, client_id=client_id)
+                    self.recall(
+                        "",
+                        limit=subj_limit,
+                        subject=subj,
+                        entity=entity,
+                        viewer=viewer,
+                        client_id=client_id,
+                    )
                 )
 
         seen = {c["id"] for c in candidates}
@@ -289,6 +308,22 @@ class StoreSearchMixin(_StoreMixinHost):
             if row["id"] not in seen:
                 seen.add(row["id"])
                 new_rows.append(row)
+        if resolved_entity_id is not None and new_rows:
+            linked_ids: set[str] = set()
+            row_ids = [r["id"] for r in new_rows]
+            with self._read_scope():
+                for start in range(0, len(row_ids), 500):
+                    chunk = row_ids[start : start + 500]
+                    marks = ",".join("?" * len(chunk))
+                    linked_ids.update(
+                        r[0]
+                        for r in self._conn.execute(
+                            "SELECT memory_id FROM memory_entities "
+                            f"WHERE entity_id = ? AND memory_id IN ({marks})",
+                            (resolved_entity_id, *chunk),
+                        )
+                    )
+            new_rows = [r for r in new_rows if r["id"] in linked_ids]
         if not new_rows:
             return candidates
 
@@ -348,19 +383,29 @@ class StoreSearchMixin(_StoreMixinHost):
                 out[mid] = snap.mat[pos]
         return out
 
-    def _summary_answer(self, out: dict[str, Any], candidates: list[dict[str, Any]]) -> dict[str, Any]:
-        """When ask quotes a summary note (R3-b): from_summary true, originals (how many notes it
-        folded), confidence at most "fairly sure", and why says the original notes are kept."""
+    def _summary_answer(
+        self,
+        out: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        """When ask quotes a summary note (R3-b): from_summary true, originals (how many active
+        notes visible to the caller it folded), confidence at most "fairly sure", and why says
+        the original notes are kept."""
         from recallkeeper_mcp.summaries import is_summary
 
         current = out.get("current") or {}
         top = next((c for c in candidates if c.get("id") == current.get("id")), None)
         if top is None or not is_summary(top):
             return out
+        visible_sql, visible_params = self._visible_clause(viewer, client_id)
         out["from_summary"] = True
         out["originals"] = int(
             self._conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE hidden_by = ?", (current["id"],)
+                "SELECT COUNT(*) FROM memories m "
+                f"WHERE m.hidden_by = ? AND m.forgotten_at IS NULL{visible_sql}",
+                (current["id"], *visible_params),
             ).fetchone()[0]
         )
         if out.get("confidence") == "sure":

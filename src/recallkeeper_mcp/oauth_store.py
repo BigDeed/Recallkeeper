@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 MAX_CLIENTS = 200
 MAX_GRANTS = 500
 MAX_TRANSACTIONS = 100
-_EMPTY_KEYS = ("clients", "transactions", "grants", "codes", "tokens")
+_EMPTY_KEYS = ("clients", "transactions", "grants", "codes", "tokens", "oidc_txns", "oidc_iat")
 
 
 def is_postgres_url(raw_url: str | None) -> bool:
@@ -198,6 +198,136 @@ class _BaseOAuthStore:
             for key, grant in data["grants"].items()
             if isinstance(grant, dict) and _keep_grant(key, grant)
         }
+        data["oidc_txns"] = {
+            key: value
+            for key, value in data["oidc_txns"].items()
+            if isinstance(value, dict)
+            and float(value.get("expires_at", float(value.get("created_at", 0)) + 600.0)) > now
+        }
+        data["oidc_iat"] = {
+            key: value
+            for key, value in data["oidc_iat"].items()
+            if isinstance(value, dict) and float(value.get("exp", 0)) >= now
+        }
+
+    def save_oidc_txn(
+        self,
+        state_key: str,
+        txn: dict[str, Any],
+        *,
+        ttl_s: float = 600.0,
+        max_pending: int = 256,
+    ) -> None:
+        """Persist a pending OIDC authorization transaction across replicas."""
+
+        def apply(data: dict[str, Any]) -> None:
+            now = _now()
+            txns = {
+                k: v
+                for k, v in data["oidc_txns"].items()
+                if isinstance(v, dict)
+                and float(v.get("created_at", 0.0)) >= now - ttl_s
+                and float(v.get("expires_at", float(v.get("created_at", 0.0)) + ttl_s)) > now
+            }
+            data["oidc_txns"] = txns
+            if state_key not in txns and len(txns) >= max_pending:
+                raise OAuthLimit("too many pending sign-ins")
+            entry = dict(txn)
+            created_at = float(entry.get("created_at", now))
+            entry["created_at"] = created_at
+            entry["expires_at"] = min(float(entry.get("expires_at", created_at + ttl_s)), now + ttl_s)
+            txns[state_key] = entry
+
+        self._mutate(apply)
+
+    def pop_oidc_txn(self, state_key: str, *, ttl_s: float = 600.0) -> dict[str, Any] | None:
+        """Atomically consume a pending OIDC transaction if it exists and is unexpired."""
+        found: dict[str, Any] | None = None
+
+        def apply(data: dict[str, Any]) -> None:
+            nonlocal found
+            entry = data["oidc_txns"].pop(state_key, None)
+            if not isinstance(entry, dict):
+                return
+            now = _now()
+            created_at = float(entry.get("created_at", 0.0))
+            expires_at = float(entry.get("expires_at", created_at + ttl_s))
+            if created_at < now - ttl_s or expires_at <= now:
+                return
+            found = dict(entry)
+
+        self._mutate(apply)
+        return found
+
+    def check_and_update_oidc_iat(
+        self,
+        client_id: str,
+        *,
+        iat: int | None,
+        exp: int,
+    ) -> bool:
+        """Check and advance the highest seen JWT iat for client_id across replicas.
+
+        Uses a read-only fast path when the stored iat already matches and exp covers
+        the presented token, avoiding unnecessary writes on repeat requests.
+        """
+        norm_iat = int(iat) if iat is not None else None
+        norm_exp = int(exp)
+
+        def _evaluate(entry: Any, now: float) -> bool | None:
+            if not isinstance(entry, dict):
+                return None
+            raw_exp = entry.get("exp")
+            raw_iat = entry.get("iat")
+            if not isinstance(raw_exp, (int, float)) or isinstance(raw_exp, bool):
+                return None
+            if float(raw_exp) < now:
+                return None
+            if not isinstance(raw_iat, (int, float)) or isinstance(raw_iat, bool):
+                return None
+            stored_iat = int(raw_iat)
+            stored_exp = int(raw_exp)
+            if stored_iat > 0 and (norm_iat is None or norm_iat < stored_iat):
+                return False
+            if norm_iat is not None and norm_iat == stored_iat and stored_exp >= norm_exp:
+                return True
+            if norm_iat is None and stored_iat == 0 and stored_exp >= norm_exp:
+                return True
+            return None
+
+        fast_result: bool | None = None
+
+        def read_check(data: dict[str, Any]) -> None:
+            nonlocal fast_result
+            fast_result = _evaluate(data["oidc_iat"].get(client_id), _now())
+
+        self._read_locked(read_check)
+        if fast_result is not None:
+            return fast_result
+
+        def apply(data: dict[str, Any]) -> bool:
+            now = _now()
+            iat_map = {
+                cid: val
+                for cid, val in data["oidc_iat"].items()
+                if isinstance(val, dict) and float(val.get("exp", 0)) >= now
+            }
+            data["oidc_iat"] = iat_map
+            existing = iat_map.get(client_id)
+            decided = _evaluate(existing, now)
+            if decided is not None:
+                return decided
+            new_iat = norm_iat if norm_iat is not None else 0
+            new_exp = norm_exp
+            if (
+                isinstance(existing, dict)
+                and int(existing.get("iat", -1)) == new_iat
+            ):
+                new_exp = max(new_exp, int(existing.get("exp", 0)))
+            iat_map[client_id] = {"iat": new_iat, "exp": new_exp}
+            return True
+
+        return bool(self._mutate(apply))
 
     def register_client(self, record: dict[str, Any]) -> dict[str, Any]:
         def apply(data: dict[str, Any]) -> dict[str, Any]:
