@@ -117,7 +117,7 @@ class PostgresRateLimitBackend:
                     conn = self._open_conn()
                     self._ensure_schema(conn)
                     cur = conn.cursor()
-                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
                     cutoff = ts - self.window_seconds
                     cur.execute(
                         "SELECT COUNT(*) FROM rate_limit_hits WHERE bucket_key = %s AND hit_ts > %s",
@@ -251,6 +251,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return True
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if request.url.path in ("/livez", "/readyz"):
+            return await call_next(request)
         now = time.monotonic()
         # Namespace client keys so no peer or forwarded value can collide with _GLOBAL_AUTH_FAIL_KEY.
         key = f"ip:{_trusted_client_ip(request, trust_proxy=self.trust_proxy)}"

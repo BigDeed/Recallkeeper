@@ -197,8 +197,10 @@ def resolve_write_scope(
                 f"Invalid project {project!r}: 'team:' shorthand is only allowed for scope 'team'."
             )
         key = parse_project(project)
+    elif chosen == "session":
+        key = parse_session(session)
     else:
-        key = {"session": session}.get(chosen)
+        key = None
     if chosen in ("team", "project", "session") and not key:
         arg = "project" if chosen == "team" else chosen
         raise ScopeError(f"scope {chosen} needs the {arg} argument.")

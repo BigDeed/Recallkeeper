@@ -18,6 +18,7 @@ Security invariants:
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import stat
@@ -49,6 +50,12 @@ _STATUS_LINE_RE = re.compile(r"^\s*(?:\*{1,2})?status(?:\*{1,2})?\s*:\s*(.+?)\s*
 _ADR_NUM_RE = re.compile(r"^(?:adr[-_\s]*)?0*(\d+)(?:\b|[-_\s:])", re.IGNORECASE)
 _SLUG_NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_SUPPORTS_DIR_FD = (
+    os.name != "nt"
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+)
 
 
 @dataclass(frozen=True)
@@ -93,11 +100,40 @@ def _read_safe_utf8(root: Path, resolved_root: Path, path: Path) -> tuple[str | 
         return None, "unresolvable_path"
     if not resolved.is_relative_to(resolved_root):
         return None, "path_escape_rejected"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        return None, f"open_failed:{type(exc).__name__}"
+    if _SUPPORTS_DIR_FD:
+        rel = path.relative_to(root)
+        parts = rel.parts
+        if not parts:
+            return None, "not_regular_file"
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0)
+        dir_fd = -1
+        fd = -1
+        try:
+            dir_fd = os.open(str(resolved_root), os.O_RDONLY | os.O_DIRECTORY)
+            for part in parts[:-1]:
+                if part in ("", ".", ".."):
+                    return None, "path_escape_rejected"
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            leaf = parts[-1]
+            if leaf in ("", ".", ".."):
+                return None, "path_escape_rejected"
+            fd = os.open(leaf, file_flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                return None, "symlink_rejected"
+            return None, f"open_failed:{type(exc).__name__}"
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
+    else:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError as exc:
+            return None, f"open_failed:{type(exc).__name__}"
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -121,20 +157,22 @@ def _read_safe_utf8(root: Path, resolved_root: Path, path: Path) -> tuple[str | 
 def _strip_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Strip leading YAML frontmatter block and capture simple scalar ``key: value`` pairs."""
     norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    if not norm.startswith("---\n"):
+    first_nl = norm.find("\n")
+    if first_nl == -1 or norm[:first_nl].rstrip(" \t") != "---":
         return {}, norm
-    end = norm.find("\n---", 4)
+    content_start = first_nl + 1
+    end = norm.find("\n---", first_nl)
     if end == -1:
         return {}, norm
     after_marker = norm.find("\n", end + 4)
     if after_marker == -1:
-        fm_block = norm[4:end]
+        fm_block = norm[content_start:end]
         body = ""
     else:
-        marker_tail = norm[end + 4 : after_marker].strip()
-        if marker_tail:
+        marker_tail = norm[end + 4 : after_marker]
+        if marker_tail.rstrip(" \t"):
             return {}, norm
-        fm_block = norm[4:end]
+        fm_block = norm[content_start:end]
         body = norm[after_marker + 1 :]
     meta: dict[str, str] = {}
     for line in fm_block.splitlines():

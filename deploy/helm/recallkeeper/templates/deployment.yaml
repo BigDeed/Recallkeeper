@@ -94,11 +94,13 @@ spec:
               containerPort: {{ .Values.service.port }}
               protocol: TCP
           env:
+            {{- if not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATABASE_URL") }}
             - name: RECALLKEEPER_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ required "postgres.existingSecret is required when postgres.enabled=true" .Values.postgres.existingSecret | quote }}
                   key: {{ .Values.postgres.secretKey | quote }}
+            {{- end }}
             {{- if not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATA_DIR") }}
             - name: RECALLKEEPER_DATA_DIR
               value: "/tmp/recallkeeper"

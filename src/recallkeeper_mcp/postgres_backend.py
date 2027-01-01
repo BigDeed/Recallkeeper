@@ -421,11 +421,10 @@ class PostgresMemoryStore(PostgresOpsMixin):
             timeout_s=pool_timeout_s,
         )
         self._lock = _PooledTxLock(self)
-        # Warm one connection eagerly so bad credentials/DSN fail fast on startup and single-conn
-        # unit-test harnesses keep self._conn populated.
-        first_conn = self.pool.acquire()
-        self._conn = first_conn
-        self.pool.release(first_conn)
+        # Warm one connection eagerly so bad credentials/DSN fail fast on startup
+        # without retaining a stale reference after pool eviction.
+        with self.pool.connection():
+            pass
         if init_schema:
             self.init_schema()
 
@@ -439,7 +438,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
     def _active_conn(self) -> Any:
         self._ensure_open()
         conn = getattr(self._tx_local, "conn", None)
-        return conn if conn is not None else self._conn
+        if conn is None:
+            raise RuntimeError(
+                "No active Postgres connection; acquire _lock or _acquire_read_conn() first."
+            )
+        return conn
 
     @contextmanager
     def _acquire_read_conn(self) -> Iterator[Any]:
@@ -496,8 +499,10 @@ class PostgresMemoryStore(PostgresOpsMixin):
         self._active_conn().commit()
 
     def _rollback(self) -> None:
+        conn = getattr(self._tx_local, "conn", None)
+        if conn is None:
+            return
         try:
-            conn = getattr(self._tx_local, "conn", None) or self._conn
             conn.rollback()
         except Exception:  # noqa: BLE001 - best-effort rollback
             log.debug("Postgres rollback failed", exc_info=True)
@@ -591,14 +596,28 @@ class PostgresMemoryStore(PostgresOpsMixin):
         return sql, params
 
     def _resolve_entity_id(self, ref: str) -> str | None:
+        from recallkeeper_mcp.entities import norm_text
+
         cleaned = ref.strip()
-        if not cleaned:
+        key = norm_text(cleaned)
+        if not key:
             return None
         row = self._fetchone(
             "SELECT id FROM entities WHERE id = %s OR LOWER(name) = LOWER(%s) LIMIT 1",
             [cleaned, cleaned],
         )
-        return str(row["id"]) if row is not None else None
+        if row is not None:
+            return str(row["id"])
+        for er in self._fetchall("SELECT id, name, aliases FROM entities"):
+            eid = str(er["id"])
+            names = {
+                eid.replace("-", " "),
+                str(er.get("name") or ""),
+                *_parse_tags_value(er.get("aliases")),
+            }
+            if key in {norm_text(n) for n in names if norm_text(n)}:
+                return eid
+        return None
 
     def _can_view_entity(self, entity_id: str, viewer: str | None, client_id: str) -> bool:
         if client_id == FLEET_CLIENT_ID:

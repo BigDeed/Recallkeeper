@@ -1571,7 +1571,14 @@ def run_server() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         mcp, settings = build_app()
-    except (dbguard.MissingDatabaseError, SchemaVersionError, ToolsetError, ScopeError, OAuthConfigError) as exc:
+    except (
+        dbguard.MissingDatabaseError,
+        SchemaVersionError,
+        ToolsetError,
+        ScopeError,
+        OAuthConfigError,
+        ValueError,
+    ) as exc:
         # A lost database, a schema newer than this code, or an unknown toolset name: one
         # plain sentence, exit 2.
         print(f"recallkeeper: {exc}", file=sys.stderr)

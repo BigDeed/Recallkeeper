@@ -226,6 +226,21 @@ class _FullPgCursor:
                     rows.append(dict(r))
             self._rows = rows
             return
+        if norm.startswith("SELECT entity_id, source FROM memory_entities WHERE memory_id = %s"):
+            mid = str(params[0])
+            self._rows = [
+                {"entity_id": leid, "source": src}
+                for m, leid, src in self._s.memory_entities
+                if m == mid
+            ]
+            return
+        if norm.startswith("DELETE FROM memory_entities WHERE memory_id = %s AND entity_id = %s"):
+            mid, leid = str(params[0]), str(params[1])
+            self._s.memory_entities = [
+                x for x in self._s.memory_entities if not (x[0] == mid and x[1] == leid and x[2] == "auto")
+            ]
+            self._rows = []
+            return
         if norm.startswith("SELECT entity_id FROM memory_entities WHERE memory_id = %s"):
             mid = str(params[0])
             self._rows = [

@@ -41,7 +41,13 @@ from recallkeeper_mcp.bubbles import (
 from recallkeeper_mcp.client_policy import get_policy, may_replace_owner_rules, owner_level
 from recallkeeper_mcp.dates import normalize_created_at, parse_created_at, parse_iso_date
 from recallkeeper_mcp.embeddings import EmbeddingService
-from recallkeeper_mcp.entities import ENTITY_TYPES, slugify
+from recallkeeper_mcp.entities import (
+    ENTITY_TYPES,
+    EntityMatcher,
+    memory_haystack,
+    norm_text,
+    slugify,
+)
 from recallkeeper_mcp.ingest import ref_hash as ingest_ref_hash
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.policy_enforcement import strip_owner_words_if_needed
@@ -622,41 +628,117 @@ class PostgresOpsMixin:
             new_name = (name or "").strip() if name is not None else str(row["name"])
             if not new_name:
                 raise ValueError("Entity name must not be empty")
+            if name is not None:
+                existing_id = self._resolve_entity_id(new_name)
+                if existing_id is not None and existing_id != eid:
+                    if not self._can_view_entity(existing_id, viewer, client_id):
+                        raise ValueError("Entity name is unavailable.")
+                    raise ValueError(
+                        f"Entity name {new_name!r} already belongs to entity {existing_id!r}."
+                    )
             new_desc = description.strip() if description is not None else str(row.get("description") or "")
             aliases = _json_list(row.get("aliases"))
-            add_clean = [a.strip() for a in (add_aliases or []) if a and a.strip()]
-            rem_lower = {a.strip().lower() for a in (remove_aliases or []) if a and a.strip()}
-            updated_aliases = [a for a in aliases if a.lower() not in rem_lower]
-            existing_lower = {a.lower() for a in updated_aliases}
-            for alias in add_clean:
-                if alias.lower() not in existing_lower:
-                    updated_aliases.append(alias)
-                    existing_lower.add(alias.lower())
-            if not dry_run:
-                try:
+            rem_keys = {norm_text(a) for a in (remove_aliases or []) if a and norm_text(a)}
+            updated_aliases = [a for a in aliases if norm_text(a) not in rem_keys]
+            existing_keys = {norm_text(a) for a in updated_aliases}
+            to_add: list[str] = []
+            for raw_alias in add_aliases or []:
+                alias = raw_alias.strip()
+                if not alias:
+                    continue
+                akey = norm_text(alias)
+                if not akey:
+                    raise ValueError(f"Invalid alias {raw_alias!r}: must contain at least one letter or digit.")
+                if akey in existing_keys:
+                    continue
+                other_id = self._resolve_entity_id(alias)
+                if other_id is not None and other_id != eid:
+                    if not self._can_view_entity(other_id, viewer, client_id):
+                        raise ValueError(f"Alias {alias!r} is unavailable.")
+                    raise ValueError(f"Alias {alias!r} already belongs to entity {other_id!r}.")
+                updated_aliases.append(alias)
+                to_add.append(alias)
+                existing_keys.add(akey)
+            matching_changed = (
+                (name is not None and norm_text(new_name) != norm_text(str(row["name"])))
+                or bool(to_add)
+                or len(updated_aliases) != len(aliases)
+            )
+            links_added: list[dict[str, str]] = []
+            links_removed: list[dict[str, str]] = []
+            try:
+                if matching_changed:
+                    all_ents = self._fetchall("SELECT id, name, aliases FROM entities")
+                    matcher_rows = [
+                        (
+                            str(er["id"]),
+                            new_name if str(er["id"]) == eid else str(er["name"]),
+                            updated_aliases if str(er["id"]) == eid else _json_list(er.get("aliases")),
+                        )
+                        for er in all_ents
+                    ]
+                    matcher = EntityMatcher.from_rows(matcher_rows)
+                    mem_rows = self._fetchall(
+                        "SELECT * FROM memories "
+                        "WHERE forgotten_at IS NULL AND superseded_by IS NULL AND hidden_by IS NULL"
+                    )
+                    now = utc_now_iso()
+                    for mr in mem_rows:
+                        mid = str(mr["id"])
+                        if not self._can_view(mr, viewer, client_id):
+                            continue
+                        hay = memory_haystack(
+                            str(mr.get("content") or ""),
+                            mr.get("subject"),
+                            _json_list(mr.get("tags")),
+                        )
+                        wants = eid in matcher.match(hay)
+                        cur_links = self._fetchall(
+                            "SELECT entity_id, source FROM memory_entities WHERE memory_id = %s",
+                            [mid],
+                        )
+                        cur_entry = next((cl for cl in cur_links if str(cl["entity_id"]) == eid), None)
+                        if wants and cur_entry is None:
+                            links_added.append({"memory_id": mid, "entity_id": eid})
+                            if not dry_run:
+                                self._execute(
+                                    "INSERT INTO memory_entities (memory_id, entity_id, source, created_at) "
+                                    "VALUES (%s, %s, 'auto', %s) ON CONFLICT DO NOTHING",
+                                    [mid, eid, now],
+                                )
+                        elif not wants and cur_entry is not None and str(cur_entry.get("source") or "") == "auto":
+                            links_removed.append({"memory_id": mid, "entity_id": eid})
+                            if not dry_run:
+                                self._execute(
+                                    "DELETE FROM memory_entities "
+                                    "WHERE memory_id = %s AND entity_id = %s AND source = 'auto'",
+                                    [mid, eid],
+                                )
+                if not dry_run:
                     self._execute(
                         "UPDATE entities SET name = %s, description = %s, aliases = %s::jsonb "
                         "WHERE id = %s",
                         [new_name, new_desc, json.dumps(updated_aliases), eid],
                     )
                     self._commit()
-                except Exception:
-                    self._rollback()
-                    raise
+            except Exception:
+                self._rollback()
+                raise
         ent_out = {
             **_entity_dict(row),
             "name": new_name,
             "description": new_desc,
             "aliases": updated_aliases,
         }
+        affected = sorted({x["memory_id"] for x in (*links_added, *links_removed)})
         return {
             "entity": ent_out,
             "dry_run": bool(dry_run),
-            "links_added": [],
-            "links_removed": [],
-            "links_added_count": 0,
-            "links_removed_count": 0,
-            "affected_memory_ids": [],
+            "links_added": links_added,
+            "links_removed": links_removed,
+            "links_added_count": len(links_added),
+            "links_removed_count": len(links_removed),
+            "affected_memory_ids": affected,
         }
 
     def about(
@@ -806,7 +888,12 @@ class PostgresOpsMixin:
                 }
             best = hits[0]
             earlier_hits = hits[1:]
-            confidence = "sure" if best.get("matched_by") == "both" else "pretty sure"
+            if not self.embeddings.enabled:
+                confidence = "not sure"
+            elif best.get("matched_by") == "both":
+                confidence = "sure"
+            else:
+                confidence = "fairly sure"
             disputed = False
             dispute_note: str | None = None
             if "review_cards" not in denied:
@@ -822,7 +909,9 @@ class PostgresOpsMixin:
                         ):
                             disputed = True
                             dispute_note = str(fl.get("summary") or "Open conflict pending review.")
-                            confidence = "uncertain"
+                            confidence = CONFIDENCE_LEVELS[
+                                max(1, CONFIDENCE_LEVELS.index(confidence) - 1)
+                            ]
                             break
             return {
                 "status": "ok",
@@ -1546,6 +1635,7 @@ class PostgresOpsMixin:
                         raise ValueError("Only an owner-level token may retire governed memories.")
 
                 now = utc_now_iso()
+                extra: dict[str, Any] = {}
                 if choice == "replace" and mem_rows:
                     base = mem_rows[0]
                     clean_new = (new_text or "").strip()
@@ -1593,6 +1683,11 @@ class PostgresOpsMixin:
                         _commit=False,
                     )
                     winner_id = str(created["id"])
+                    extra = {
+                        "stored_kind": created["kind"],
+                        "stored_provenance": created["provenance"],
+                        "warnings": list(created.get("warnings") or []),
+                    }
                     if created.get("duplicate"):
                         if inherited_eids:
                             for eid in inherited_eids:
@@ -1637,6 +1732,7 @@ class PostgresOpsMixin:
             "flags_closed": 1,
             "memories_replaced": replaced,
             "summary": f"Applied {choice}.",
+            **extra,
         }
 
     # ------------------------------------------------------------------ sensitivity, feedback, receipts, undo

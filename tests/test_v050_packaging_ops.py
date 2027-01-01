@@ -51,6 +51,7 @@ def _render_helm_template(
     replica_count: int = 1,
     pg_secret: str = "rk-pg",
     pg_secret_key: str = "database-url",
+    env: dict[str, str] | None = None,
 ) -> str:
     """Resolve minimal Helm expressions in our chart templates for offline YAML parsing."""
     lines = text.splitlines()
@@ -75,7 +76,9 @@ def _render_helm_template(
             elif cond == "not .Values.persistence.enabled":
                 stack.append(False)
             elif cond == 'not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATA_DIR")':
-                stack.append(True)
+                stack.append("RECALLKEEPER_DATA_DIR" not in (env or {}))
+            elif cond == 'not (hasKey (.Values.env | default dict) "RECALLKEEPER_DATABASE_URL")':
+                stack.append("RECALLKEEPER_DATABASE_URL" not in (env or {}))
             elif cond in (".Values.resources", ".Values.persistence.storageClassName"):
                 stack.append(False)
             else:

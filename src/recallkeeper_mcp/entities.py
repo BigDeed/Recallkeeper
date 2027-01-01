@@ -127,6 +127,8 @@ def resolve_entity(conn: sqlite3.Connection, ref: str) -> sqlite3.Row | None:
     if not ref or not ref.strip():
         return None
     key = norm_text(ref)
+    if not key:
+        return None
     for row in conn.execute("SELECT * FROM entities"):
         names = {row["id"].replace("-", " "), row["name"], *json.loads(row["aliases"])}
         if key in {norm_text(n) for n in names}:
@@ -179,7 +181,14 @@ def add_entity(
         if can_view_entity is not None and not can_view_entity(existing["id"]):
             raise ValueError("Entity name is unavailable.")
         raise ValueError(f"Entity already exists: {existing['id']}")
-    alias_list = [a.strip() for a in (aliases or []) if a and a.strip()]
+    alias_list: list[str] = []
+    for raw in aliases or []:
+        if not raw or not raw.strip():
+            continue
+        cleaned = raw.strip()
+        if not norm_text(cleaned):
+            raise ValueError(f"Invalid alias {raw!r}: must contain at least one letter or digit.")
+        alias_list.append(cleaned)
     conn.execute(
         "INSERT INTO entities (id, name, type, aliases, description, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -261,7 +270,8 @@ def _active_memories(
     """
     sql = (
         "SELECT m.id, m.content, m.subject, m.tags FROM memories m "
-        "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL" + visible_sql
+        "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+        + visible_sql
     )
     return sql, tuple(visible_params)
 
@@ -420,6 +430,8 @@ def update_entity(
         a = raw.strip()
         if not a:
             continue
+        if not norm_text(a):
+            raise ValueError(f"Invalid alias {raw!r}: must contain at least one letter or digit.")
         if norm_text(a) in {norm_text(x) for x in new_aliases}:
             continue
         other = resolve_entity(conn, a)

@@ -40,31 +40,48 @@ def redact_dsn(dsn: str) -> str:
 
 def scrub_dsn(message: str, dsn: str) -> str:
     out = message.replace(dsn, redact_dsn(dsn))
+    secrets: list[str] = []
+    # Scrub URL userinfo passwords including unencoded '@' characters.
+    pw_match = re.search(r"(?i)postgres(?:ql)?://[^:/?\s#]*:([^/?#\s]+)@[^/?#\s]+", dsn)
+    if pw_match:
+        raw_pw = pw_match.group(1)
+        secrets.extend([raw_pw, urllib.parse.unquote(raw_pw)])
+        if "@" in raw_pw:
+            secrets.extend(seg for seg in raw_pw.split("@") if len(seg) >= 4)
+    out = re.sub(
+        r"(?i)(postgres(?:ql)?://[^:/?\s#]*:)([^/?#\s]+)(@[^/?#\s]+)",
+        r"\1<redacted>\3",
+        out,
+    )
+    # Scrub quoted or unquoted key=value sensitive DSN parameters (including spaces).
+    for key in SENSITIVE_DSN_PARAMS:
+        out = re.sub(
+            rf"(?i)(\b{re.escape(key)}\s*=\s*)('(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|[^&\s'\"]+)",
+            r"\1<redacted>",
+            out,
+        )
     try:
         parts = urllib.parse.urlsplit(dsn)
-        secrets: list[str] = []
         if parts.password:
-            out = re.sub(
-                r"(?i)(postgres(?:ql)?://[^/@\s]+:)([^@\s]+)(@)",
-                r"\1<redacted>\3",
-                out,
-            )
             secrets.extend([parts.password, urllib.parse.unquote(parts.password)])
         for key, val in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
             if key.lower() in SENSITIVE_DSN_PARAMS and val:
-                out = re.sub(
-                    rf"(?i)({re.escape(key)}=)([^&\s'\"]+)",
-                    r"\1<redacted>",
-                    out,
-                )
                 secrets.extend(
                     [val, urllib.parse.unquote(val), urllib.parse.quote(val, safe="")]
                 )
-        for secret in sorted(set(secrets), key=len, reverse=True):
-            if len(secret) >= 4:
-                out = out.replace(secret, "<redacted>")
     except ValueError:
         pass
+    for key in SENSITIVE_DSN_PARAMS:
+        for m in re.finditer(
+            rf"(?i)\b{re.escape(key)}\s*=\s*('(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|[^&\s'\"]+)",
+            dsn,
+        ):
+            raw_val = m.group(1).strip("'\"")
+            if raw_val:
+                secrets.extend([raw_val, urllib.parse.unquote(raw_val)])
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        if len(secret) >= 4:
+            out = out.replace(secret, "<redacted>")
     return out
 
 

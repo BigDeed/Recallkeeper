@@ -24,6 +24,29 @@ _KNOWN_SEVERITIES = ("high", "medium", "low", "info")
 _VALID_FORMATS = frozenset({"auto", "slack", "teams", "generic"})
 
 
+def _parse_noncanonical_ipv4(host: str) -> str | None:
+    """Parse decimal/hex/octal/shorthand IPv4 literals via inet_aton into dotted-quad."""
+    trimmed = host.rstrip(".")
+    if not trimmed:
+        return None
+    labels = trimmed.split(".")
+    if len(labels) > 4:
+        return None
+    for label in labels:
+        if not label:
+            return None
+        low = label.lower()
+        if low.startswith("0x"):
+            if len(low) <= 2 or not all(ch in "0123456789abcdef" for ch in low[2:]):
+                return None
+        elif not all("0" <= ch <= "9" for ch in low):
+            return None
+    try:
+        return socket.inet_ntoa(socket.inet_aton(trimmed))
+    except OSError:
+        return None
+
+
 def _allow_private_webhooks() -> bool:
     return (env("WEBHOOK_ALLOW_PRIVATE") or "").strip() == "1"
 
@@ -131,13 +154,14 @@ def validate_webhook_url(
     if "%" in host and not allow_priv:
         raise ValueError("Webhook URL must not include an IPv6 zone identifier")
     host_for_ip = host.split("%", 1)[0]
+    canonical_ip: str | None = None
     try:
         ipaddress.ip_address(host_for_ip)
-        is_literal = True
+        canonical_ip = host_for_ip
     except ValueError:
-        is_literal = False
-    if is_literal:
-        if not allow_priv and _is_blocked_ip(host_for_ip):
+        canonical_ip = _parse_noncanonical_ipv4(host_for_ip)
+    if canonical_ip is not None:
+        if not allow_priv and _is_blocked_ip(canonical_ip):
             raise ValueError("Webhook URL targets a blocked IP address")
     elif not allow_priv and _is_blocked_hostname(host):
         raise ValueError("Webhook URL targets a blocked host")

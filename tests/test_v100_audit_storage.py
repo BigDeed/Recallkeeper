@@ -262,6 +262,16 @@ class _PgCursor:
         if norm.startswith("SELECT pg_database_size("):
             self._rows = [{"sz": 4096}]
             return
+        if norm.startswith("SELECT id, name, aliases FROM entities"):
+            self._rows = [
+                {
+                    "id": e["id"],
+                    "name": e["name"],
+                    "aliases": e.get("aliases", "[]"),
+                }
+                for e in self._state.entities.values()
+            ]
+            return
         if norm.startswith("SELECT id FROM entities ORDER BY id"):
             self._rows = [{"id": eid} for eid in sorted(self._state.entities)]
             return

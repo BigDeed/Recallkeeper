@@ -343,8 +343,17 @@ files=("${BACKUP_DIR}"/recallkeeper-*.corrupt)
 rotate "${CORRUPT_KEEP}" "" ${files[@]+"${files[@]}"} || { log "ERROR local corrupt cleanup failed"; LOCAL_RC=1; }
 shopt -u nullglob
 prune_pre_copies "${BACKUP_DIR}" || { log "ERROR pre-migration/pre-restore cleanup failed"; LOCAL_RC=1; }
+# Release the shared backup lock before row retention; prune_rows writes to the live DB
+# and must hold an exclusive lock (skipping cleanly when the server keeps the DB open).
+exec 9>&-
 if [[ -n "${RETAIN_DAYS}" ]] && [[ "${RETAIN_DAYS}" =~ ^[1-9][0-9]*$ ]]; then
-  prune_rows "${DB}" "${RETAIN_DAYS}" >> "${LOG}" 2>&1 || log "WARN row retention skipped"
+  exec 9>>"${DB}.lock"
+  if flock_fd -x -w 5 9; then
+    prune_rows "${DB}" "${RETAIN_DAYS}" >> "${LOG}" 2>&1 || log "WARN row retention skipped"
+  else
+    log "WARN row retention skipped (could not acquire exclusive database lock)"
+  fi
+  exec 9>&-
 fi
 log "Rotation keep=${KEEP}"
 

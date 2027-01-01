@@ -982,6 +982,7 @@ class StoreSearchMixin(_StoreMixinHost):
         clauses = [
             "forgotten_at IS NULL",
             "superseded_by IS NULL",
+            "hidden_by IS NULL",
             "kind IN ('decision', 'rule')",
             "note = 0",
         ]

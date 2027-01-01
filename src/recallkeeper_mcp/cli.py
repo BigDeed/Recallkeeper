@@ -904,7 +904,9 @@ def cmd_sync_repo(args: argparse.Namespace) -> int:
         return 2
     settings = load_settings()
     emb = _E(model_name="unused", enabled=False) if args.dry_run else EmbeddingService.create()
-    store = _open_cli_store(settings, emb, allow_create=True, migrate=False)
+    store = _open_cli_store(
+        settings, emb, allow_create=True, migrate=bool(getattr(args, "init_schema", False))
+    )
     try:
         try:
             res = sync_repo(
@@ -1375,6 +1377,11 @@ def main() -> None:
         "--check-conflicts",
         action="store_true",
         help="Check target scope for contradictions and exit 1 if any are found",
+    )
+    srep.add_argument(
+        "--init-schema",
+        action="store_true",
+        help="Initialize database schema before syncing (useful on fresh Postgres databases)",
     )
     srep.add_argument("--json", action="store_true", help="Print JSON output")
     srep.set_defaults(func=cmd_sync_repo)

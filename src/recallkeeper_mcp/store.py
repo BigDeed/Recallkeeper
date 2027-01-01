@@ -1516,21 +1516,19 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 raise ValueError(f"Memory not found: {memory_id}")
             if row["legal_hold"]:
                 raise ValueError(f"Memory {memory_id} is under legal hold and cannot be deleted")
+            already_forgotten = row["forgotten_at"] is not None
             now = utc_now_iso()
             if may_reject:
                 from recallkeeper_mcp.rejections import reject
 
                 reject(self, row, reason=reason, by=bot, client_id=client_id, now=now)
-            self._conn.execute(
-                """
-                UPDATE memories
-                SET forgotten_at = ?, forget_reason = ?, forget_source_bot = ?, forget_source_bot_raw = ?,
-                    forget_written_by = ?
-                WHERE id = ?
-                """,
-                (now, reason, bot, source_bot, client_id, memory_id),
-            )
-            self._unfold_if_summary(row, "retired")
+            if not already_forgotten:
+                self._conn.execute(
+                    "UPDATE memories SET forgotten_at = ?, forget_reason = ?, forget_source_bot = ?, "
+                    "forget_source_bot_raw = ?, forget_written_by = ? WHERE id = ? AND forgotten_at IS NULL",
+                    (now, reason, bot, source_bot, client_id, memory_id),
+                )
+                self._unfold_if_summary(row, "retired")
         return {"rejected": may_reject}
 
     def hard_purge(self, memory_id: str) -> bool:

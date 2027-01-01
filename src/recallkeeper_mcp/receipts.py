@@ -311,6 +311,13 @@ def _undo_entity(store: MemoryStore, ref: dict[str, Any], stamp: str, client_id:
     ).fetchone()[0]
     if manual:
         _refuse("A bot linked notes to that name on purpose since, so it is kept.")
+    held = conn.execute(
+        "SELECT COUNT(*) FROM memory_entities me JOIN memories m ON m.id = me.memory_id "
+        "WHERE me.entity_id = ? AND m.legal_hold != 0",
+        (eid,),
+    ).fetchone()[0]
+    if held:
+        _refuse("A memory linked to that name is under legal hold, so the name is kept.")
     # Summaries the job built on this name are taken apart first (with their own receipt), so
     # no original stays hidden under a summary of a name that is gone.
     from recallkeeper_mcp.summaries import SUMMARY_LINK_SOURCE, unfold

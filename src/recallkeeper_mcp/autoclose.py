@@ -43,6 +43,8 @@ def _plain_normal_live(row: Any) -> bool:
     if row["forgotten_at"] or row["superseded_by"] or row["hidden_by"]:
         return False
     if row["note"]:
+        if row["kind"] in GOVERNED:
+            return False
         return (row["requested_kind"] or "note") not in GOVERNED
     return row["kind"] == "fact"
 
