@@ -941,6 +941,84 @@ def cmd_sync_repo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_vault(args: argparse.Namespace) -> int:
+    import math
+
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.vault_sync import sync_vault, watch_vault
+
+    if args.project and args.team:
+        print("recallkeeper: pass either --project or --team, not both.", file=sys.stderr)
+        return 2
+    if args.watch is not None:
+        if args.dry_run:
+            print("recallkeeper: --watch cannot be combined with --dry-run.", file=sys.stderr)
+            return 2
+        if not math.isfinite(args.watch) or args.watch < 0.5:
+            print(
+                f"recallkeeper: --watch interval must be finite and >= 0.5 seconds (got {args.watch!r}).",
+                file=sys.stderr,
+            )
+            return 2
+
+    def _emit(res: dict[str, Any]) -> None:
+        if args.json:
+            print(json.dumps(res), flush=True)
+            return
+        prefix = "Dry run: " if res.get("dry_run") else ""
+        print(
+            f"{prefix}scanned {res['files_scanned']} note(s) from {res['vault']}: "
+            f"imported {res['imported']}, superseded {res['superseded']}, "
+            f"retired {res['retired']}, skipped {res['skipped']}, "
+            f"secrets_blocked {res['secrets_blocked']}, errors {len(res['errors'])}",
+            flush=True,
+        )
+
+    settings = load_settings()
+    emb = _E(model_name="unused", enabled=False) if args.dry_run else EmbeddingService.create()
+    store = _open_cli_store(
+        settings, emb, allow_create=True, migrate=bool(getattr(args, "init_schema", False))
+    )
+    try:
+        try:
+            if args.watch is not None:
+                watch_vault(
+                    store,
+                    args.path,
+                    interval_s=float(args.watch),
+                    project=args.project,
+                    team=args.team,
+                    source_bot=args.source_bot,
+                    include=tuple(args.include or ()),
+                    exclude=tuple(args.exclude or ()),
+                    approve_owner=bool(args.approve_owner),
+                    prune_deleted=not bool(args.no_prune),
+                    on_cycle=_emit,
+                )
+                return 0
+            res = sync_vault(
+                store,
+                args.path,
+                project=args.project,
+                team=args.team,
+                source_bot=args.source_bot,
+                include=tuple(args.include or ()),
+                exclude=tuple(args.exclude or ()),
+                approve_owner=bool(args.approve_owner),
+                prune_deleted=not bool(args.no_prune),
+                dry_run=bool(args.dry_run),
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    _emit(res)
+    if res["errors"] or res["secrets_blocked"]:
+        return 1
+    return 0
+
+
 # Commands that open the database. Each one is refused before it loads anything when the
 # database file is missing in a used folder (dbguard); MemoryStore checks again when it opens.
 # restore may create the file on purpose and is not listed; migrate checks the guard itself
@@ -948,7 +1026,7 @@ def cmd_sync_repo(args: argparse.Namespace) -> int:
 DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
     "ingest-inbox", "export", "purge", "upkeep", "rejected", "backup",
-    "audit-log", "legal-hold", "purge-subject", "sync-repo",
+    "audit-log", "legal-hold", "purge-subject", "sync-repo", "sync-vault",
 }
 
 # Commands that must not be stopped by the schema gate.
@@ -1385,6 +1463,33 @@ def main() -> None:
     )
     srep.add_argument("--json", action="store_true", help="Print JSON output")
     srep.set_defaults(func=cmd_sync_repo)
+
+    svault = sub.add_parser(
+        "sync-vault",
+        help="Sync Markdown or Obsidian vault notes into Recallkeeper",
+    )
+    svault.add_argument("path", help="Path to the vault directory")
+    svault.add_argument("--project", default=None, help="Target project scope slug")
+    svault.add_argument("--team", default=None, help="Target team scope slug")
+    svault.add_argument("--source-bot", default="system", help="Source bot id for writes (default system)")
+    svault.add_argument("--include", action="append", default=None, metavar="PAT",
+                        help="Include dir prefix or glob pattern (repeatable)")
+    svault.add_argument("--exclude", action="append", default=None, metavar="PAT",
+                        help="Exclude dir prefix or glob pattern (repeatable)")
+    svault.add_argument(
+        "--approve-owner", "--approve-decisions", dest="approve_owner", action="store_true",
+        help="Store rule, decision, and preference notes with owner_words provenance",
+    )
+    svault.add_argument("--no-prune", action="store_true", help="Do not retire deleted vault notes")
+    svault.add_argument(
+        "--init-schema", action="store_true",
+        help="Initialize database schema before syncing (useful on fresh Postgres databases)",
+    )
+    svault.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
+    svault.add_argument("--watch", type=float, default=None, metavar="SECONDS",
+                        help="Poll vault directory every SECONDS (>= 0.5) and sync on changes")
+    svault.add_argument("--json", action="store_true", help="Print JSON output")
+    svault.set_defaults(func=cmd_sync_vault)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")
