@@ -5,6 +5,73 @@ sees differently.
 
 ## Unreleased
 
+## 1.1.0
+
+### Local Markdown and Obsidian vault sync (`sync-vault`) and `/console/connect` client onboarding
+
+**What and why.**
+Added two opt-in workflows on `feat/v1.1.0-vault-sync-console-connect` while keeping the
+6-tool `core` MCP contract (`8995` bytes), `server_instructions` (`450` words), mandatory
+dependencies (`0` new), SQLite schema `v11`, and strict zero-JS console CSP unchanged.
+
+- **Incremental Markdown and Obsidian vault sync (`154602f`, `vault_sync.py`, `cli.py`):**
+  - Reuses `repo_sync.py` safety primitives for sorted POSIX discovery without following
+    directory symlinks, skipping hidden dot-dirs (`.obsidian`, `.trash`, `.git`,
+    `.smart-env`, `.vscode`), `node_modules`, and `__pycache__`, rejecting symlinked dirs
+    and `.md` files, enforcing `MAX_VAULT_FILES = 5000`, and applying repeatable
+    dir-prefix/glob `--include` and `--exclude` filters.
+  - Parses YAML frontmatter (scalars, inline lists, and indented multi-line lists), strips
+    Obsidian `%%...%%` comment blocks outside code fences, extracts inline `#hashtags`
+    (lowercased, capped at 32 tags x 64 chars, prefixed with `vault-sync`), validates
+    `kind`, `date`/`event_date`, and `sensitivity`, stores notes `<= 4000` characters
+    atomically under `vault:<rel>`, and splits larger notes on `## ` headings. Opt-out
+    (`sync: false`, `recallkeeper: off`) and `archived`/retired notes retire existing rows
+    while respecting `legal_hold`.
+  - Screens raw unstripped lines and fields with `secrets_guard.check_no_secrets` on normal
+    and `--dry-run` runs without echoing secrets or pruning prior valid rows (including
+    filenames containing `#`, via `_rel_from_vault_ref()`). Gates `owner_words` provenance
+    on `--approve-owner` (alias `--approve-decisions`) for `rule`, `decision`, and
+    `preference` notes.
+  - Performs incremental SHA-256 sync (including `note` + `requested_kind` parity) and
+    scoped deleted-file pruning on both SQLite and PostgreSQL, with `--no-prune`,
+    `--init-schema`, `--json`, and stdlib polling `--watch SECONDS` (`>= 0.5`).
+
+- **One-click MCP client configs and privileged scoped token minting (`afcbb51`, `setup_wizard.py`, `web_console.py`):**
+  - Kept all 8 existing `CLIENTS` untouched and added `claude-code`, `gemini-cli`, and
+    `vscode` (HTTP and stdio JSON shapes) plus keyword-only `public_url` normalization
+    (avoiding `/mcp/mcp`) to `_mcp_url()`, `_http_config()`, and `client_config()`.
+  - Added `/console/connect` (nav link and `/console` card, host `421`, auth `303`,
+    session access summary, zero-JS client/transport picker, placeholder-only
+    `<YOUR_BEARER_TOKEN>` snippets on `GET`, CLI one-liners for `claude-code` and
+    `gemini-cli`, and XSS-escaped query-param notices) while keeping `_CSP` exact and
+    zero `<script>` tags.
+  - Added `POST /console/connect/issue` (host, `413`, CSRF, and `_can_issue_tokens()`
+    checks requiring `tokens_dir` plus unscoped writable `admin`/`fleet` callers with
+    `owner_words`, `toolsets is None`, and no `tools_denied`). Validates `bots` as a
+    subset of `policy.allowed_bots`, calls `token_admin.issue_token()`, triggers token
+    reload, records a secret-free `token_issue` audit event on SQLite and Postgres, and
+    returns `200` `Cache-Control: no-store` displaying the new token once (or `400` with
+    no audit event on error).
+
+**Files.** `src/recallkeeper_mcp/vault_sync.py`, `src/recallkeeper_mcp/cli.py`,
+`src/recallkeeper_mcp/setup_wizard.py`, `src/recallkeeper_mcp/web_console.py`,
+`src/recallkeeper_mcp/__init__.py`, `README.md`, `docs/enterprise.md`, `CHANGELOG.md`,
+`pyproject.toml`, `uv.lock`, `deploy/helm/recallkeeper/Chart.yaml`, `docker-compose.yml`,
+`tests/test_v110_vault_sync.py`, and `tests/test_v110_console_connect.py`.
+
+**Tests and risks.** Added `tests/test_v110_vault_sync.py` and
+`tests/test_v110_console_connect.py` covering SQLite and Postgres parity, frontmatter,
+`%%...%%` stripping, `#hashtags`, chunking, `#`-filename DLP non-pruning, scoped
+pruning, `watch_vault`, CLI exit codes, all 11 clients x 2 transports, `public_url`
+normalization, strict CSP, XSS escaping, privilege boundaries, and one-shot token
+minting. Verified with `ruff`, 3-OS `mypy`, `uv build`, full `pytest`,
+`eval_bubbles.py`, and `eval_bubbles_llm.py --provider dry-run --tier all`. No schema
+migration and no breaking changes to the `core` MCP contract.
+
+**Bot-visible behavior.** Default 6-tool `core` MCP schemas and `server_instructions` are
+unchanged. Both `sync-vault` and `/console/connect` (under `RECALLKEEPER_CONSOLE=1`) are
+opt-in.
+
 ## 1.0.1
 
 ### Full-repo `v1.0.0` security, Postgres parity, concurrency, and ops bug audit (64 fixes)
