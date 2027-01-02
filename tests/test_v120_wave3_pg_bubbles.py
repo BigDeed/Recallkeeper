@@ -124,7 +124,7 @@ class _PgBubbleCursor:
                     if {t.lower() for t in _row_tags(r) if t.lower().startswith("branch:")}
                     == want_bset
                 ]
-            elif "WHERE LOWER(t) LIKE 'branch:%'" in norm:
+            elif "WHERE LEFT(LOWER(t), 7) = 'branch:'" in norm:
                 rows = [
                     r
                     for r in rows
@@ -315,7 +315,7 @@ class _PgBubbleCursor:
                     if not any(t.lower().startswith("branch:") for t in _row_tags(r))
                     or want_btag in {t.lower() for t in _row_tags(r)}
                 ]
-            elif "WHERE LOWER(t) LIKE 'branch:%'" in norm:
+            elif "WHERE LEFT(LOWER(t), 7) = 'branch:'" in norm:
                 rows = [r for r in rows if not any(t.lower().startswith("branch:") for t in _row_tags(r))]
             if "AND (EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) = %s)" in norm:
                 prio_set = {t.lower() for t in BUBBLE_PRIORITY_TAGS}
@@ -682,8 +682,18 @@ def test_pg_exact_dup_scoped_by_branch_tags() -> None:
         base_bub = pg.bubble(project="alpha", topic="", viewer="robin", client_id="fleet")
         assert any("deploying oauth" in i["text"] for i in base_bub["details"])
         assert any(
-            "WHERE m.content_hash = %s" in q and "LOWER(t) LIKE 'branch:%'" in q
+            "WHERE m.content_hash = %s" in q and "LEFT(LOWER(t), 7) = 'branch:'" in q
             for q in state.queries
         )
+        from recallkeeper_mcp.postgres_backend import _pg_exact_branch_sql
+        from recallkeeper_mcp.postgres_ops import _pg_branch_sql
+
+        for sql_text, _sql_params in (
+            _pg_exact_branch_sql([]),
+            _pg_exact_branch_sql(["branch:feat/a", "branch:feat/b"]),
+            _pg_branch_sql(None),
+            _pg_branch_sql("feat/a"),
+        ):
+            assert re.findall(r"%(?![sbt%])", sql_text) == []
     finally:
         pg.close()

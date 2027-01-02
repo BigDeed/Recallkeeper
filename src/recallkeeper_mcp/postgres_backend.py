@@ -371,7 +371,7 @@ def _pg_exact_branch_sql(tags: Sequence[str]) -> tuple[str, list[Any]]:
         return (
             " AND NOT EXISTS ("
             "SELECT 1 FROM jsonb_array_elements_text(m.tags) t "
-            "WHERE LOWER(t) LIKE 'branch:%')",
+            "WHERE LEFT(LOWER(t), 7) = 'branch:')",
             [],
         )
     marks = ",".join("%s" for _ in btags)
@@ -379,7 +379,7 @@ def _pg_exact_branch_sql(tags: Sequence[str]) -> tuple[str, list[Any]]:
         " AND COALESCE(("
         "SELECT ARRAY_AGG(DISTINCT LOWER(t) ORDER BY LOWER(t)) "
         "FROM jsonb_array_elements_text(m.tags) t "
-        "WHERE LOWER(t) LIKE 'branch:%'"
+        "WHERE LEFT(LOWER(t), 7) = 'branch:'"
         f"), ARRAY[]::text[]) = ARRAY[{marks}]::text[]",
         btags,
     )

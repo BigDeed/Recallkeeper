@@ -139,12 +139,12 @@ def _pg_branch_sql(branch: str | None) -> tuple[str, list[Any]]:
         return (
             " AND NOT EXISTS ("
             "SELECT 1 FROM jsonb_array_elements_text(m.tags) t "
-            "WHERE LOWER(t) LIKE 'branch:%')",
+            "WHERE LEFT(LOWER(t), 7) = 'branch:')",
             [],
         )
     return (
         " AND ("
-        "NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) LIKE 'branch:%')"
+        "NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LEFT(LOWER(t), 7) = 'branch:')"
         " OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) = %s)"
         ")",
         [f"branch:{branch.lower()}"],
