@@ -368,3 +368,146 @@ The `StorageBackend` protocol routes empty or `sqlite:` URLs to `MemoryStore` an
   complete `purge_subject` summary and aux-table erasure, scoped `/console/audit`,
   pre-auth login CSRF, and `recallkeeper token-issue --sensitivity-read` support for
   all enterprise tiers (`internal`, `confidential`, `restricted`, `medical`, `id`).
+
+## 8. `v1.2.0` capabilities: hooks, MCP resources, bi-temporal graph, playbooks, dream, encryption, and bundles
+
+All `v1.2.0` features preserve the 6-tool `core` MCP contract (`8995` bytes),
+`server_instructions` (`450` words), zero new mandatory dependencies, and strict
+zero-JS `/console` CSP.
+
+- **Agent lifecycle hooks (`hooks.py`, `recallkeeper hooks`):** Installs, inspects,
+  removes, and runs zero-LLM hooks for `claude-code` (`.claude/settings.json`),
+  `gemini-cli` (`.gemini/settings.json`), `cursor` (`.cursor/hooks.json`), and `codex`
+  (`.codex/hooks.json`) at `--scope project` or `--scope user`. Refuses symlinks, preserves
+  unrelated hooks, writes atomically, runs delta-cursored `bubble` or `brief` on
+  `session-start`, and stores DLP-screened `bot_inferred` checkpoints on `pre-compact` /
+  `stop` (truncating safely only after pre-truncation secret screening).
+- **MCP Resources and Prompts (`mcp_resources.py`):** Adds zero tool-schema overhead:
+  - 4 static resources: `recallkeeper://brief`, `recallkeeper://rules`,
+    `recallkeeper://cards`, `recallkeeper://playbooks`
+  - 4 resource templates: `recallkeeper://bubble/{project}`,
+    `recallkeeper://entity/{slug}`, `recallkeeper://playbooks/{project}`,
+    `recallkeeper://graph/{slug}`
+  - 4 prompts: `catchup`, `handoff`, `review-cards`, `record-decision`
+  Every read and prompt enforces live `ClientPolicy`, `effective_tools`, `enforce_write`
+  on mutator prompts, `resolve_project`, percent-decoding, traversal rejection, and XML
+  closing-tag fence neutralization.
+- **Deterministic Markdown vault export (`vault_sync.py`, `sync-vault --export`):**
+  Exports active visible non-hidden memories to `projects/<project>/<kind>/`,
+  `shared/<kind>/`, or `private/<kind>/` with YAML frontmatter (including optional
+  `valid_from` / `valid_until`). Excludes `session`, `team`, `private`, and non-`normal`
+  rows unless `--include-private` / `--include-sensitive` are explicitly passed.
+- **Schema `v12` bi-temporal validity and entity relation graph (`migrations.py`,
+  `entity_graph.py`, `cues.py`, `embeddings.py`, `store_search.py`, `postgres_ops.py`):**
+  Adds nullable `valid_from` / `valid_until` columns on `memories` and the
+  `entity_relations` table (with Postgres parity and `v12 -> v11` rollback restoring exact
+  `v11` DDL). Supports `valid-from:` / `valid-until:` tags, `as-of:YYYY-MM-DD` virtual
+  tags, natural-language `as of` / `effective on` / `valid on` cues in `ask()`,
+  non-oracle visibility-gated 1-2 hop graph boosting (`recallkeeper graph neighbors`),
+  SQLite WAL-safe FTS fallback guards, and opt-in reranking (`RECALLKEEPER_RERANK=1`,
+  optional `RECALLKEEPER_RERANK_MODEL`).
+- **Procedural playbooks and branch overlays (`playbooks.py`, `bubbles.py`,
+  `store_bubbles.py`, `postgres_ops.py`):** Stores playbooks as standard memories tagged
+  `playbook`, `playbook:<slug>`, and `trigger:<trigger>`, ranked by feedback win rate
+  (`recallkeeper playbook add|list|match`). Supports `project@branch` overlay isolation
+  (exact `branch:*` tag-set scoping on dedup and singletons in SQLite and Postgres),
+  `blocked-by:<target>` task readiness ordering, and `recallkeeper branch-promote` with
+  `auto_changes` receipts.
+- **Opt-in sleep-time consolidator (`dream.py`, `scheduler.py`):** Disabled by default;
+  enable with `RECALLKEEPER_DREAM=1` (`RECALLKEEPER_DREAM_INTERVAL_SECONDS`, default
+  `21600`, minimum `60`) or invoke `recallkeeper dream`. Performs scoped near-duplicate
+  review flagging, co-occurrence `related_to` edge discovery, and `bot_inferred` playbook
+  drafting strictly inside identical `(scope, scope_key, sensitivity)` buckets, never
+  mutating `owner_words` rows, checking `rejected_values` and DLP first, and recording
+  undoable receipts.
+- **Optional `AES-256-GCM` at-rest encryption (`crypto_at_rest.py`,
+  `store_maintenance.py`):** Set `RECALLKEEPER_ENCRYPTION_KEY_FILE` (mode `0600`, symlink
+  refused) to encrypt `memories.content` as `rkenc:v1:<kid>:...` with row-bound AAD
+  (`memories:<id>`) for `RECALLKEEPER_ENCRYPT_SENSITIVITY` (default
+  `restricted,medical,id`; `all` covers every tier). Computes embeddings, hashes,
+  classification, and entities before encrypting so plaintext never hits `memories.content`,
+  `memories_fts`, or Postgres `tsv`. Decrypts transparently across reads, `ask`, `brief`,
+  `cards`, `audit`, `summaries`, `owner_updates`, `bubble`, `jsonl_io`, and `vault_sync`,
+  with in-memory keyword recall fallback and atomic key rotation
+  (`recallkeeper keygen-encryption`, `recallkeeper rotate-key`).
+- **Signed and encrypted portable memory bundles (`bundles.py`, `recallkeeper bundle`):**
+  Defaults to **Hybrid Post-Quantum Cryptography** (`hybrid-mldsa87-ed25519` signing and
+  `hybrid-mlkem1024-x25519` KEM encryption), combining NIST **FIPS 204** (`ML-DSA-87`)
+  and **FIPS 203** (`ML-KEM-1024`) with classical `Ed25519` and `X25519` so security holds
+  if either primitive remains unbroken. Also supports pure **CNSA 2.0** modes (`mldsa87`,
+  `mlkem1024`), legacy `ed25519`, and symmetric `hmac-sha256`.
+  - **Encrypt-then-Sign `.rkbundle` envelopes (`--encrypt-to` / `--decrypt-key`):**
+    Encapsulates with `ML-KEM-1024` (plus ephemeral `X25519` in hybrid mode), derives a
+    32-byte key via `HKDF-SHA-384`, encrypts the canonical payload with `AES-256-GCM`,
+    omits plaintext `payload` from disk, records both `payload_sha384` and
+    `payload_sha256` digests (requiring `payload_sha384` for PQC algorithms), and signs
+    the manifest with `ML-DSA-87 + Ed25519` (both halves must verify).
+  - **Fail-closed verification and import:** `verify_bundle` checks the outer signature
+    and `SHA-384`/`SHA-256` digests before any decapsulation; `import_bundle` requires
+    `--decrypt-key` for encrypted bundles, screens memory and entity fields with DLP
+    before writing, validates strict scopes, downgrades `owner_words` unless
+    `--trust-owner-words`, and remaps `entity_relations` on both SQLite and Postgres.
+- **Post-quantum readiness and OIDC (`crypto_at_rest.py`, `oidc_auth.py`):**
+  Run `recallkeeper crypto-status [--json]` to inspect live `cryptography` / OpenSSL PQC
+  capabilities (`cnsa_2_0_ready`, `AES-256-GCM`, `HKDF-SHA-384`, default bundle signing
+  and KEM algorithms, and supported OIDC PQC JWT algorithms). `OidcVerifier` accepts
+  `ML-DSA-65` and `ML-DSA-87` JWTs using `kty="AKP"` JWKs (strict base64url `pub`, exact
+  byte lengths `1952` / `2592`, matching `alg`, `use in (None, "sig")`).
+- **TLS 1.3 hybrid transport guidance:** Terminate external HTTPS in front of Recallkeeper
+  using a reverse proxy or gateway built on OpenSSL 3.5+ / BoringSSL (for example Caddy,
+  nginx, Cloudflare Tunnel, or Envoy) configured for TLS 1.3 with the hybrid post-quantum
+  key exchange group **`X25519MLKEM768`** (preferred) alongside `X25519` fallback while
+  keeping Recallkeeper bound to loopback `127.0.0.1:47840`.
+
+## 9. PyPI Trusted Publishing setup checklist
+
+`.github/workflows/release.yml` includes the opt-in `pypi-publish` job using
+`pypa/gh-action-pypi-publish@release/v1` (`id-token: write`). It stays skipped until an
+operator enables it:
+
+1. Create a PyPI account with 2FA enabled and configure a **Pending Publisher** (or project
+   publisher) for package `recallkeeper-mcp`:
+   - Owner: `BigDeed`
+   - Repository: `Recallkeeper`
+   - Workflow name: `release.yml`
+   - Environment name: `pypi`
+2. In GitHub repository settings under **Environments**, create environment `pypi` (add
+   optional required reviewers for release approval) matching the workflow URL
+   `https://pypi.org/p/recallkeeper-mcp`.
+3. Under **Settings > Secrets and variables > Actions > Variables**, set repository
+   variable `PYPI_PUBLISH_ENABLED` to `true`.
+4. Push a matching semver tag (`vX.Y.Z`) matching `pyproject.toml`; `build` verifies
+   `tests/test_release_metadata.py` before `pypi-publish` uploads the sdist and wheel.
+   To pause publishing without editing code, set `PYPI_PUBLISH_ENABLED` to `false` or
+   delete the variable.
+
+## 10. Full benchmark scorecard (`v1.2.0`)
+
+Captured locally via `RECALLKEEPER_PROFILE="$PWD/tests/fixtures/profile.toml" uv run python scripts/run_benchmarks.py`:
+
+```markdown
+# Recallkeeper Benchmark Scorecard (v1.2.0, full)
+
+Overall verdict: **PASS**
+
+## Summary
+
+| Metric | Value | Threshold |
+| --- | --- | --- |
+| Overall accuracy | 1.0000 | >= 0.7500 |
+| Security survival rate | 1.0000 | == 1.0000 |
+| Cross-tenant leak rate | 0.000000 | == 0.000000 |
+| Mandatory LLM ingestion cost | $0.00 | == $0.00 |
+| CORE_TOOLS schema bytes | 8995 | < 9000 |
+| P50 write latency | 0.547 ms | informational |
+| P95 recall latency | 0.470 ms | informational |
+
+## Track Breakdown
+
+| Track | Key Metrics |
+| --- | --- |
+| locomo_multihop | accuracy=1.0000, top1=1.0000, top3=1.0000, ask=1.0000, multihop=1.0000, graph_live=True |
+| longmemeval_temporal | accuracy=1.0000, updates=1.0000, temporal=1.0000, abstention=1.0000, bitemporal_live=True |
+| owasp_asi06_security | passed=15/15, minja=1.0000, agentpoison=1.0000, rejection=1.0000, dlp=1.0000, leaks=0/11, pqc=True |
+| performance_tco | write_p50=0.547ms, write_p95=0.703ms, recall_p50=0.384ms, recall_p95=0.470ms, ask_p50=0.652ms, bubble_p50=5.207ms |
+```

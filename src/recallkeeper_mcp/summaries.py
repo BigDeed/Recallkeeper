@@ -57,6 +57,7 @@ from datetime import date, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from recallkeeper_mcp.about import snippet
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.scopes import WriteScope, shared_only_sql
 from recallkeeper_mcp.site_profile import OWNER_ENTITY
 
@@ -333,6 +334,8 @@ def _candidates(store: MemoryStore) -> list[dict[str, Any]]:
     out = []
     for r in rows:
         d = dict(r)
+        if isinstance(d.get("content"), str) and is_encrypted(d["content"]):
+            d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
         d["kind"] = "note" if r["note"] else r["kind"]
         d["entities"] = ents.get(r["id"], [])
         d["tags"] = json.loads(r["tags"]) if r["tags"] else []
@@ -365,6 +368,8 @@ def _project_candidates(store: MemoryStore) -> dict[str, list[dict[str, Any]]]:
         if low_tags & _PROTECTED_PROJECT_TAGS or any(t.startswith("applies-to-") for t in low_tags):
             continue
         d = dict(r)
+        if isinstance(d.get("content"), str) and is_encrypted(d["content"]):
+            d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
         d["kind"] = "note" if r["note"] else r["kind"]
         d["entities"] = ents.get(r["id"], [])
         d["tags"] = tags

@@ -491,6 +491,52 @@ def _m11_down(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE memories DROP COLUMN {column}")
 
 
+# ---------------------------------------------------------------- 12: bitemporal entity graph
+
+M12_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("valid_from", "TEXT"),
+    ("valid_until", "TEXT"),
+)
+M12_TABLES = ("entity_relations",)
+M12_INDEXES = (
+    ("idx_memories_validity", "memories(valid_from, valid_until) WHERE forgotten_at IS NULL"),
+    ("idx_er_source", "entity_relations(source_entity)"),
+    ("idx_er_target", "entity_relations(target_entity)"),
+    ("idx_er_memory", "entity_relations(memory_id)"),
+)
+
+
+def _m12_up(conn: sqlite3.Connection) -> None:
+    for column, ddl in M12_COLUMNS:
+        add_column(conn, "memories", column, ddl)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS entity_relations ("
+        "id TEXT PRIMARY KEY, "
+        "source_entity TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, "
+        "relation TEXT NOT NULL, "
+        "target_entity TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, "
+        "memory_id TEXT REFERENCES memories(id) ON DELETE CASCADE, "
+        "valid_from TEXT, "
+        "valid_until TEXT, "
+        "weight REAL NOT NULL DEFAULT 1.0, "
+        "created_at TEXT NOT NULL, "
+        "UNIQUE(source_entity, relation, target_entity, memory_id))"
+    )
+    for name, target in M12_INDEXES:
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
+
+
+def _m12_down(conn: sqlite3.Connection) -> None:
+    for name, _target in M12_INDEXES:
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+    for table in M12_TABLES:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+    for column, _ddl in reversed(M12_COLUMNS):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)")}
+        if column in cols:
+            conn.execute(f"ALTER TABLE memories DROP COLUMN {column}")
+
+
 def _stamp_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -508,6 +554,7 @@ MIGRATIONS: list[tuple[int, str, Callable[[sqlite3.Connection], None], Callable[
     (9, "owner_words", _m9_up, _m9_down),
     (10, "scopes", _m10_up, _m10_down),
     (11, "enterprise_governance", _m11_up, _m11_down),
+    (12, "bitemporal_entity_graph", _m12_up, _m12_down),
 ]
 
 

@@ -13,6 +13,14 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from recallkeeper_mcp.bots import valid_ids
+from recallkeeper_mcp.crypto_at_rest import (
+    Keyring,
+    decrypt_content,
+    encrypt_content,
+    is_encrypted,
+    load_keyring,
+    should_encrypt_sensitivity,
+)
 from recallkeeper_mcp.entities import (
     add_entity as _add_entity,
     entities_of,
@@ -560,7 +568,15 @@ class StoreMaintenanceMixin(_StoreMixinHost):
             if limit is not None:
                 sql += " LIMIT ?"
                 args = (int(limit),)
-            todo = [(r[0], r[1]) for r in self._conn.execute(sql, args).fetchall()]
+            todo = [
+                (
+                    r[0],
+                    decrypt_content(str(r[1]), memory_id=str(r[0]))
+                    if isinstance(r[1], str) and is_encrypted(r[1])
+                    else r[1],
+                )
+                for r in self._conn.execute(sql, args).fetchall()
+            ]
         out["candidates"] = len(todo)
 
         def stopped() -> bool:
@@ -821,3 +837,184 @@ class StoreMaintenanceMixin(_StoreMixinHost):
                     except OSError:
                         pass
                 raise
+
+    FEEDBACK_NOTE_CHARS = 300
+
+    @_locked
+    def feedback(
+        self,
+        rating: str,
+        about: str,
+        confidence: str | None = None,
+        memory_id: str | None = None,
+        note: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        *,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Record whether an answer worked (R3-b item 5). rating is right, wrong or unclear;
+        about is ask, recall, brief or other; confidence is the level the answer had. The memory
+        id is kept only when the caller may see that memory (otherwise it is left out, with no
+        error, so the call never tells whether a hidden id exists). The note is at most
+        FEEDBACK_NOTE_CHARS characters and passes the secrets guard. Nothing about other
+        callers' feedback is returned."""
+        from recallkeeper_mcp.ask import CONFIDENCE_LEVELS, UNAVAILABLE
+
+        rating = (rating or "").strip().lower()
+        about = (about or "").strip().lower()
+        if rating not in ("right", "wrong", "unclear"):
+            raise ValueError("rating must be right, wrong or unclear")
+        if about not in ("ask", "recall", "brief", "other"):
+            raise ValueError("about must be ask, recall, brief or other")
+        if confidence is not None and confidence.strip():
+            confidence = confidence.strip().lower()
+            if confidence not in (*CONFIDENCE_LEVELS, UNAVAILABLE):
+                raise ValueError(
+                    "confidence must be one of: " + ", ".join((*CONFIDENCE_LEVELS, UNAVAILABLE))
+                )
+        else:
+            confidence = None
+        text = (note or "").strip() or None
+        if text is not None:
+            if len(text) > self.FEEDBACK_NOTE_CHARS:
+                raise ValueError(f"note must be at most {self.FEEDBACK_NOTE_CHARS} characters")
+            check_no_secrets(text)
+        kept_id = None
+        if memory_id:
+            row = self._conn.execute(
+                "SELECT id, sensitivity, source_bot FROM memories WHERE id = ?", (str(memory_id),)
+            ).fetchone()
+            if row is not None and self._can_view(row, viewer, client_id):
+                kept_id = row["id"]
+        with self._write_transaction(touches_memories=False):
+            self._conn.execute(
+                "INSERT INTO feedback (created_at, rating, about, confidence, memory_id, note, written_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (now or utc_now_iso(), rating, about, confidence, kept_id, text, client_id),
+            )
+        return {"ok": True}
+
+    @_read_locked
+    def receipts(
+        self,
+        limit: int = 20,
+        kind: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        """Receipts of automatic changes the viewer may see (see receipts.py)."""
+        from recallkeeper_mcp.receipts import list_receipts
+
+        return list_receipts(self, limit=limit, kind=kind, viewer=viewer, client_id=client_id)
+
+    @_locked
+    def undo(
+        self,
+        receipt_id: str,
+        client_id: str = "fleet",
+        *,
+        viewer: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        """Reverse one automatic change, named by its key (ref.receipt_id), in one write
+        transaction (owner-level tokens only, and only a receipt the viewer may list)."""
+        from recallkeeper_mcp.receipts import undo
+
+        with self._write_transaction():
+            return undo(self, receipt_id, by=client_id, client_id=client_id, viewer=viewer, now=now)
+
+    @_read_locked
+    def review_cards(self, **kwargs: Any) -> dict[str, Any]:
+        from recallkeeper_mcp.cards import review_cards
+
+        return review_cards(self, **kwargs)
+
+    def answer_card(
+        self, card_id: str, choice: str, answered_by: str, new_text: str | None = None,
+        note: str = "", provenance: str | None = "owner_words", client_id: str = "fleet",
+    ) -> dict[str, Any]:
+        """Apply one answer to a review card in one write transaction (see cards.answer_card)."""
+        from recallkeeper_mcp.cards import answer_card
+
+        check_no_secrets(note)
+        vector = None
+        if new_text is not None and new_text.strip():
+            check_no_secrets(new_text)
+            if choice.strip().lower() == "replace":
+                vector = self._embed_foreground(new_text.strip())
+        with self._hold_write_lock():
+            with self._write_transaction():
+                return answer_card(
+                    self, card_id, choice, answered_by, new_text=new_text, note=note,
+                    provenance=provenance, client_id=client_id, vector=vector,
+                )
+
+
+def _stored_kid(ciphertext: str) -> str:
+    parts = ciphertext.split(":", 3)
+    return parts[2] if len(parts) == 4 else ""
+
+
+def rotate_encryption_key(
+    store: Any,
+    *,
+    old_keyring: Keyring | None = None,
+    new_keyring: Keyring,
+) -> dict[str, int]:
+    """Re-encrypt all encrypted rows and newly eligible rows to `new_keyring.active_kid`."""
+    if getattr(store, "db_path", None) is None:
+        return store.rotate_encryption_key(old_keyring=old_keyring, new_keyring=new_keyring)
+    dec_ring = old_keyring if old_keyring is not None else load_keyring()
+    rotated = 0
+    encrypted_new = 0
+    skipped_unencrypted = 0
+    total_checked = 0
+    with store._hold_write_lock():
+        with store._write_transaction():
+            rows = store._conn.execute(
+                "SELECT id, content, sensitivity FROM memories"
+            ).fetchall()
+            for row in rows:
+                total_checked += 1
+                mid = str(row["id"])
+                raw = str(row["content"] or "")
+                sens = str(row["sensitivity"] or "normal")
+                if is_encrypted(raw):
+                    kid = _stored_kid(raw)
+                    if kid == new_keyring.active_kid:
+                        continue
+                    use_ring: Keyring | None
+                    if dec_ring is not None and kid in dec_ring.keys:
+                        use_ring = dec_ring
+                    elif kid in new_keyring.keys:
+                        use_ring = new_keyring
+                    else:
+                        use_ring = dec_ring if dec_ring is not None else new_keyring
+                    plaintext = decrypt_content(raw, memory_id=mid, keyring=use_ring)
+                    new_ct = encrypt_content(plaintext, memory_id=mid, keyring=new_keyring)
+                    store._conn.execute(
+                        "UPDATE memories SET content = ? WHERE id = ?",
+                        (new_ct, mid),
+                    )
+                    rotated += 1
+                elif should_encrypt_sensitivity(sens, keyring=new_keyring):
+                    new_ct = encrypt_content(raw, memory_id=mid, keyring=new_keyring)
+                    store._conn.execute(
+                        "UPDATE memories SET content = ? WHERE id = ?",
+                        (new_ct, mid),
+                    )
+                    encrypted_new += 1
+                else:
+                    skipped_unencrypted += 1
+        if (rotated > 0 or encrypted_new > 0) and store.db_path != ":memory:":
+            if not store._conn.in_transaction:
+                store._conn.execute("VACUUM")
+    if (rotated > 0 or encrypted_new > 0) and hasattr(store, "checkpoint"):
+        store.checkpoint("TRUNCATE")
+    return {
+        "rotated": rotated,
+        "encrypted_new": encrypted_new,
+        "skipped_unencrypted": skipped_unencrypted,
+        "total_checked": total_checked,
+    }

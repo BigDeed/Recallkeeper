@@ -19,8 +19,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from recallkeeper_mcp.bots import require_bot
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.dates import parse_created_at, parse_iso_date
 from recallkeeper_mcp.entities import ENTITY_TYPES, resolve_entity
+from recallkeeper_mcp.entity_graph import (
+    _insert_sqlite_relation,
+    normalize_relation,
+    validate_validity,
+)
 from recallkeeper_mcp.kinds import MEMORY_KINDS
 from recallkeeper_mcp.provenance import PROVENANCES, normalize_provenance
 from recallkeeper_mcp.scopes import (
@@ -140,6 +146,8 @@ def export_lines(store: MemoryStore) -> list[str]:
         rec: dict[str, Any] = {"export_version": EXPORT_VERSION}
         for col in cols:
             rec[col] = row[col]
+        if isinstance(rec.get("content"), str) and is_encrypted(rec["content"]):
+            rec["content"] = decrypt_content(rec["content"], memory_id=str(rec["id"]))
         rec["tags"] = json.loads(row["tags"]) if row["tags"] else []
         rec["note"] = int(row["note"] or 0)
         if "legal_hold" in cols:
@@ -147,12 +155,47 @@ def export_lines(store: MemoryStore) -> list[str]:
         rec["entities"] = links.get(row["id"], [])
         records.append(rec)
     ordered = _order_for_supersede(records)
+    rel_lines: list[str] = []
+    has_er = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entity_relations'"
+        ).fetchone()
+        is not None
+    )
+    if has_er:
+        for rr in conn.execute(
+            "SELECT id, source_entity, relation, target_entity, memory_id, "
+            "valid_from, valid_until, weight, created_at "
+            "FROM entity_relations ORDER BY created_at, id"
+        ):
+            rel_lines.append(
+                _dumps_line(
+                    {
+                        "export_version": EXPORT_VERSION,
+                        "record_type": "entity_relation",
+                        "id": rr["id"],
+                        "source_entity": rr["source_entity"],
+                        "relation": rr["relation"],
+                        "target_entity": rr["target_entity"],
+                        "memory_id": rr["memory_id"],
+                        "valid_from": rr["valid_from"],
+                        "valid_until": rr["valid_until"],
+                        "weight": float(rr["weight"]),
+                        "created_at": rr["created_at"],
+                    }
+                )
+            )
     if orphans:
         if ordered:
             ordered[0]["orphan_entities"] = orphans
         else:
-            return [_dumps_line({"export_version": EXPORT_VERSION, "record_type": "entity", "entities": orphans})]
-    return [_dumps_line(r) for r in ordered]
+            return [
+                _dumps_line(
+                    {"export_version": EXPORT_VERSION, "record_type": "entity", "entities": orphans}
+                ),
+                *rel_lines,
+            ]
+    return [*(_dumps_line(r) for r in ordered), *rel_lines]
 
 
 # ------------------------------------------------------------------ parsing and validation
@@ -187,7 +230,51 @@ def _validate_entity_list(ents: Any, field_name: str, line: int) -> None:
             raise ImportFormatError(line, f"entity {ent['id']!r} has an invalid entity_source")
 
 
+_REL_KEYS = {
+    "export_version",
+    "record_type",
+    "id",
+    "source_entity",
+    "relation",
+    "target_entity",
+    "memory_id",
+    "valid_from",
+    "valid_until",
+    "weight",
+    "created_at",
+}
+
+
+def _validate_relation_v2(rec: dict[str, Any], line: int) -> None:
+    import math
+
+    for key in rec:
+        if key not in _REL_KEYS:
+            raise ImportFormatError(line, f"unknown entity_relation key {key!r}")
+    for key in ("source_entity", "relation", "target_entity"):
+        if not isinstance(rec.get(key), str) or not str(rec[key]).strip():
+            raise ImportFormatError(line, f"entity_relation {key} is required")
+    if rec["source_entity"] == rec["target_entity"]:
+        raise ImportFormatError(line, "entity_relation source_entity and target_entity must differ")
+    try:
+        normalize_relation(rec["relation"])
+        validate_validity(rec.get("valid_from"), rec.get("valid_until"))
+        if rec.get("created_at"):
+            parse_created_at(rec["created_at"])
+    except ValueError as exc:
+        raise ImportFormatError(line, str(exc)) from exc
+    if rec.get("memory_id") is not None and not isinstance(rec.get("memory_id"), str):
+        raise ImportFormatError(line, "entity_relation memory_id must be a string or null")
+    if "weight" in rec and rec["weight"] is not None:
+        w = rec["weight"]
+        if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(float(w)) or float(w) <= 0:
+            raise ImportFormatError(line, "entity_relation weight must be a positive finite number")
+
+
 def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
+    if rec.get("record_type") == "entity_relation":
+        _validate_relation_v2(rec, line)
+        return
     for key in rec:
         if key not in columns and key not in _META_KEYS:
             raise ImportFormatError(line, f"unknown key {key!r}")
@@ -231,6 +318,10 @@ def _validate_v2(rec: dict[str, Any], columns: set[str], line: int) -> None:
         expected_hash = content_hash(rec["content"])
         if rec["content_hash"] != expected_hash:
             raise ImportFormatError(line, "content_hash does not match content")
+    try:
+        validate_validity(rec.get("valid_from"), rec.get("valid_until"))
+    except ValueError as exc:
+        raise ImportFormatError(line, str(exc)) from exc
     if "scope" in rec and rec["scope"] is None:
         raise ImportFormatError(line, "scope must be a string")
     scope_val = rec.get("scope", "shared")
@@ -337,7 +428,7 @@ def parse_and_validate(
             _validate_v2(obj, columns, n)
         else:
             raise ImportFormatError(n, f"unsupported export_version {version!r}")
-        if obj.get("record_type") == "entity":
+        if obj.get("record_type") in ("entity", "entity_relation"):
             continue
         rid = obj.get("id")
         if isinstance(rid, str) and rid:
@@ -348,7 +439,8 @@ def parse_and_validate(
     succ = {
         o["id"]: o.get("superseded_by")
         for _, o in parsed
-        if o.get("export_version") == EXPORT_VERSION and o.get("record_type") != "entity"
+        if o.get("export_version") == EXPORT_VERSION
+        and o.get("record_type") not in ("entity", "entity_relation")
     }
     for start, nxt in succ.items():
         seen = {start}
@@ -550,8 +642,16 @@ def import_lines(store: MemoryStore, lines: Any) -> ImportResult:
     v2_entities = [
         o for _, o in parsed if o.get("export_version") == EXPORT_VERSION and o.get("record_type") == "entity"
     ]
+    v2_relations = [
+        o
+        for _, o in parsed
+        if o.get("export_version") == EXPORT_VERSION and o.get("record_type") == "entity_relation"
+    ]
     v2 = [
-        o for _, o in parsed if o.get("export_version") == EXPORT_VERSION and o.get("record_type") != "entity"
+        o
+        for _, o in parsed
+        if o.get("export_version") == EXPORT_VERSION
+        and o.get("record_type") not in ("entity", "entity_relation")
     ]
     legacy = [o for _, o in parsed if o.get("export_version") is None]
     vectors = _precompute_v2_vectors(store, v2)
@@ -560,6 +660,29 @@ def import_lines(store: MemoryStore, lines: Any) -> ImportResult:
             _import_v2_in_tx(store, erec, result)
         for rec in _order_for_supersede(v2):
             _import_v2_in_tx(store, rec, result, vector=vectors.get(rec["id"]))
+        for rrec in v2_relations:
+            conn = store._conn
+            src_e = str(rrec["source_entity"])
+            tgt_e = str(rrec["target_entity"])
+            mid = rrec.get("memory_id")
+            if (
+                conn.execute("SELECT 1 FROM entities WHERE id = ?", (src_e,)).fetchone() is None
+                or conn.execute("SELECT 1 FROM entities WHERE id = ?", (tgt_e,)).fetchone() is None
+            ):
+                continue
+            if mid is not None and conn.execute("SELECT 1 FROM memories WHERE id = ?", (str(mid),)).fetchone() is None:
+                continue
+            _insert_sqlite_relation(
+                conn,
+                src_e,
+                str(rrec["relation"]),
+                tgt_e,
+                memory_id=str(mid) if mid is not None else None,
+                valid_from=rrec.get("valid_from"),
+                valid_until=rrec.get("valid_until"),
+                weight=float(rrec.get("weight") if rrec.get("weight") is not None else 1.0),
+                created_at=rrec.get("created_at"),
+            )
         id_map: dict[str, str] = {}
         created: set[str] = set()
         for rec in legacy:

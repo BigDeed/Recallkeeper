@@ -405,6 +405,9 @@ class _PgW2Cursor:
         if norm.startswith("SELECT id, subject_key FROM rejected_values"):
             self._rows = []
             return
+        if norm.startswith("DELETE FROM entity_relations"):
+            self._rows = []
+            return
         if "m.embedding <=> %s::vector" in norm:
             self._rows = []
             return

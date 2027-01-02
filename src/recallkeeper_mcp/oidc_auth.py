@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import socket
 import threading
@@ -15,12 +17,15 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import httpx
 import jwt
-from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, mldsa, rsa
+from jwt.algorithms import Algorithm
 from mcp.server.auth.provider import AccessToken
 
 from recallkeeper_mcp.client_policy import ClientPolicy, _parse_policy_body
@@ -31,7 +36,137 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_ALGS: tuple[str, ...] = ("RS256", "ES256", "EdDSA")
+ALLOWED_ALGS: tuple[str, ...] = ("RS256", "ES256", "EdDSA", "ML-DSA-65", "ML-DSA-87")
+_B64URL_UNPADDED_RE = re.compile(r"^[A-Za-z0-9\-_]+$")
+_MLDSA_SPECS: dict[str, tuple[type[Any], type[Any], int]] = {
+    "ML-DSA-65": (mldsa.MLDSA65PrivateKey, mldsa.MLDSA65PublicKey, 1952),
+    "ML-DSA-87": (mldsa.MLDSA87PrivateKey, mldsa.MLDSA87PublicKey, 2592),
+}
+
+
+def _strict_b64url_decode(raw: Any) -> bytes:
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or not raw.isascii()
+        or not _B64URL_UNPADDED_RE.fullmatch(raw)
+        or len(raw) % 4 == 1
+    ):
+        raise ValueError("Invalid unpadded base64url value")
+    padded = raw + ("=" * ((4 - (len(raw) % 4)) % 4))
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("Invalid unpadded base64url value") from exc
+    if base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != raw:
+        raise ValueError("Non-canonical base64url value")
+    return decoded
+
+
+class _MLDSAAlgorithm(Algorithm):
+    """PyJWT Algorithm adapter for FIPS 204 ML-DSA-65 and ML-DSA-87."""
+
+    def __init__(self, alg_name: str) -> None:
+        self._alg_name = alg_name
+        self._priv_cls, self._pub_cls, self._pub_len = _MLDSA_SPECS[alg_name]
+        self._crypto_key_types = (self._priv_cls, self._pub_cls)
+
+    def prepare_key(self, key: Any) -> Any:
+        if isinstance(key, (self._priv_cls, self._pub_cls)):
+            return key
+        if isinstance(key, str):
+            raw = key.encode("utf-8")
+        elif isinstance(key, bytes):
+            raw = key
+        else:
+            raise jwt.InvalidKeyError(f"Unsupported key type for {self._alg_name}")
+        if raw.lstrip().startswith(b"-----BEGIN "):
+            try:
+                loaded: Any = serialization.load_pem_public_key(raw)
+            except Exception:
+                try:
+                    loaded = serialization.load_pem_private_key(raw, password=None)
+                except Exception as exc:
+                    raise jwt.InvalidKeyError(f"Invalid PEM key for {self._alg_name}") from exc
+            if isinstance(loaded, (self._priv_cls, self._pub_cls)):
+                return loaded
+        raise jwt.InvalidKeyError(f"Key does not match {self._alg_name}")
+
+    def sign(self, msg: bytes, key: Any) -> bytes:
+        if not isinstance(key, self._priv_cls):
+            raise jwt.InvalidKeyError(f"Signing requires {self._priv_cls.__name__}")
+        return bytes(key.sign(msg))
+
+    def verify(self, msg: bytes, key: Any, sig: bytes) -> bool:
+        if not isinstance(key, self._pub_cls):
+            return False
+        try:
+            key.verify(sig, msg)
+            return True
+        except (InvalidSignature, ValueError):
+            return False
+
+    @overload
+    @staticmethod
+    def to_jwk(key_obj: Any, as_dict: Literal[True]) -> dict[str, Any]: ...
+
+    @overload
+    @staticmethod
+    def to_jwk(key_obj: Any, as_dict: Literal[False] = False) -> str: ...
+
+    @staticmethod
+    def to_jwk(key_obj: Any, as_dict: bool = False) -> dict[str, Any] | str:
+        alg_name: str | None = None
+        pub_obj: Any = key_obj
+        for candidate, (priv_cls, pub_cls, _pub_len) in _MLDSA_SPECS.items():
+            if isinstance(key_obj, priv_cls):
+                alg_name = candidate
+                pub_obj = key_obj.public_key()
+                break
+            if isinstance(key_obj, pub_cls):
+                alg_name = candidate
+                break
+        if alg_name is None:
+            raise jwt.InvalidKeyError("Unsupported key object for ML-DSA JWK export")
+        jwk = {
+            "kty": "AKP",
+            "alg": alg_name,
+            "use": "sig",
+            "pub": base64.urlsafe_b64encode(pub_obj.public_bytes_raw())
+            .decode("ascii")
+            .rstrip("="),
+        }
+        return jwk if as_dict else json.dumps(jwk)
+
+    @staticmethod
+    def from_jwk(jwk: str | dict[str, Any]) -> Any:
+        data = json.loads(jwk) if isinstance(jwk, str) else jwk
+        if not isinstance(data, dict) or data.get("kty") != "AKP":
+            raise jwt.InvalidKeyError("ML-DSA JWK must have kty='AKP'")
+        if data.get("use") not in (None, "sig"):
+            raise jwt.InvalidKeyError("ML-DSA JWK use must be 'sig'")
+        alg = data.get("alg")
+        if not isinstance(alg, str) or alg not in _MLDSA_SPECS:
+            raise jwt.InvalidKeyError("ML-DSA JWK alg must be ML-DSA-65 or ML-DSA-87")
+        _priv_cls, pub_cls, pub_len = _MLDSA_SPECS[alg]
+        try:
+            raw_pub = _strict_b64url_decode(data.get("pub"))
+        except ValueError as exc:
+            raise jwt.InvalidKeyError("ML-DSA JWK pub is not valid base64url") from exc
+        if len(raw_pub) != pub_len:
+            raise jwt.InvalidKeyError(f"{alg} JWK pub must be {pub_len} bytes")
+        return pub_cls.from_public_bytes(raw_pub)
+
+
+def _register_pqc_jwt_algorithms() -> None:
+    for alg_name in _MLDSA_SPECS:
+        try:
+            jwt.get_algorithm_by_name(alg_name)
+        except NotImplementedError:
+            jwt.register_algorithm(alg_name, _MLDSAAlgorithm(alg_name))
+
+
+_register_pqc_jwt_algorithms()
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_JWT_BYTES = 16384
 _MAX_JWKS_BYTES = 262_144
@@ -174,6 +309,9 @@ def _key_matches_alg(public_key: Any, jwk: dict[str, Any], alg: str) -> bool:
             and jwk.get("crv") in ("Ed25519", "Ed448")
             and isinstance(public_key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey))
         )
+    if alg in _MLDSA_SPECS:
+        _priv_cls, pub_cls, _pub_len = _MLDSA_SPECS[alg]
+        return kty == "AKP" and jwk.get("alg") == alg and isinstance(public_key, pub_cls)
     return False
 
 
@@ -181,6 +319,14 @@ def _jwk_to_public_key(jwk: dict[str, Any], alg: str) -> Any | None:
     if not isinstance(jwk, dict):
         return None
     jwk_alg = jwk.get("alg")
+    if alg in _MLDSA_SPECS:
+        if jwk.get("kty") != "AKP" or jwk.get("use") not in (None, "sig") or jwk_alg != alg:
+            return None
+        try:
+            key = _MLDSAAlgorithm.from_jwk(jwk)
+        except Exception:
+            return None
+        return key if _key_matches_alg(key, jwk, alg) else None
     if jwk_alg is not None and jwk_alg != alg:
         return None
     try:

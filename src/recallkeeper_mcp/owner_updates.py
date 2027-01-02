@@ -41,6 +41,8 @@ import logging
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
+
 if TYPE_CHECKING:
     from recallkeeper_mcp.store import MemoryStore
 
@@ -166,15 +168,19 @@ def apply_owner_updates(
     stamp = now or utc_now_iso()
     with store._write_transaction():
         conn = store._conn
-        rows = {
-            r["id"]: r
-            for r in conn.execute(
-                "SELECT * FROM memories WHERE id IN ({})".format(
-                    ",".join("?" * len({i for p in scan.owner_update_pairs for i in p}))
-                ),
-                sorted({i for p in scan.owner_update_pairs for i in p}),
-            )
-        }
+        rows: dict[str, Any] = {}
+        for r in conn.execute(
+            "SELECT * FROM memories WHERE id IN ({})".format(
+                ",".join("?" * len({i for p in scan.owner_update_pairs for i in p}))
+            ),
+            sorted({i for p in scan.owner_update_pairs for i in p}),
+        ):
+            if isinstance(r["content"], str) and is_encrypted(r["content"]):
+                d = dict(r)
+                d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
+                rows[str(d["id"])] = d
+            else:
+                rows[str(r["id"])] = r
         # Oldest replacement first: a rule changed twice becomes a chain old -> middle -> new.
         pairs = sorted(
             scan.owner_update_pairs,

@@ -241,6 +241,9 @@ class _FullPgCursor:
             ]
             self._rows = []
             return
+        if norm.startswith("DELETE FROM entity_relations"):
+            self._rows = []
+            return
         if norm.startswith("SELECT entity_id FROM memory_entities WHERE memory_id = %s"):
             mid = str(params[0])
             self._rows = [
@@ -482,7 +485,10 @@ class _FullPgCursor:
             elif "AND m.scope = 'shared'" in norm:
                 rows = [r for r in rows if str(r.get("scope") or "shared") == "shared"]
             if "me.entity_id = %s" in norm:
-                linked = {m for m, e, _s in self._s.memory_entities if e == str(params[0])}
+                marker = "me.entity_id = %s"
+                idx = norm.count("%s", 0, norm.index(marker))
+                eid_param = str(params[idx])
+                linked = {m for m, e, _s in self._s.memory_entities if e == eid_param}
                 rows = [r for r in rows if r["id"] in linked]
             if "LOWER(COALESCE(m.subject, '')) = LOWER(%s)" in norm:
                 needle = str(params[0]).lower()

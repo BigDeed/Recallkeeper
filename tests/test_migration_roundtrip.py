@@ -76,7 +76,7 @@ def test_roundtrip_7_to_3_and_back_is_lossless(
 
     reopened = MemoryStore(db, disabled_embeddings)
     try:
-        assert applied_versions(reopened._conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        assert applied_versions(reopened._conn) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         assert _snapshot(reopened._conn) == before
         assert [d["id"] for d in reopened.decisions(only_owner_words=True)] == owner_before
         assert ids["bot_rule"] not in [d["id"] for d in reopened.decisions()]
@@ -119,6 +119,7 @@ def test_rollback_writes_private_pre_rollback_backup(
     db = tmp_data / "rt3.db"
     store = MemoryStore(db, disabled_embeddings)
     _seed(store)
+    rollback_migration(store._conn, 12, db)
     rollback_migration(store._conn, 11, db)
     rollback_migration(store._conn, 10, db)
     rollback_migration(store._conn, 9, db)
@@ -126,7 +127,7 @@ def test_rollback_writes_private_pre_rollback_backup(
     rollback_migration(store._conn, 7, db)
     backups = sorted((db.parent / "backups").glob("pre-rollback-*-v*.db"))
     names = [b.name for b in backups]
-    assert len(backups) == 5
+    assert len(backups) == 6
     assert any(n.endswith("-v8.db") for n in names) and any(n.endswith("-v7.db") for n in names)
     for b in backups:
         if os.name != "nt":

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import stat
 import threading
@@ -541,3 +542,179 @@ def pack_vector(vec: np.ndarray) -> bytes:
 
 def unpack_vector(data: bytes) -> np.ndarray:
     return np.frombuffer(data, dtype=np.float32)
+
+
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_RERANK_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
+_RERANK_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for",
+        "from", "how", "in", "is", "it", "of", "on", "or", "the", "to", "was", "were",
+        "what", "when", "where", "which", "who", "why", "with",
+    }
+)
+_RERANK_LOCK = threading.Lock()
+_RERANK_MODEL_CACHE: dict[str, object | None] = {}
+
+
+def rerank_enabled() -> bool:
+    """True when RECALLKEEPER_RERANK is explicitly enabled."""
+    return (env("RERANK") or "").strip().lower() in _TRUTHY_ENV
+
+
+def _rerank_tokens(text: str) -> list[str]:
+    return [t.lower() for t in _RERANK_WORD_RE.findall(text or "")]
+
+
+def _rerank_query_tokens(query: str) -> list[str]:
+    raw = _rerank_tokens(query)
+    filtered = [t for t in raw if t not in _RERANK_STOPWORDS]
+    return filtered or raw
+
+
+def _is_identifier_token(token: str, raw_query: str) -> bool:
+    if any(ch.isdigit() or ch in "_-." for ch in token):
+        return True
+    return bool(len(token) >= 2 and re.search(rf"\b{re.escape(token.upper())}\b", raw_query))
+
+
+def _late_interaction_score(query: str, q_tokens: list[str], item: dict[str, Any]) -> float:
+    if not q_tokens:
+        return 0.0
+    content = str(item.get("content") or "")
+    subject = str(item.get("subject") or "")
+    raw_tags = item.get("tags") or []
+    tags_text = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, (list, tuple)) else str(raw_tags)
+    raw_entities = item.get("entities") or []
+    ents_text = " ".join(str(e) for e in raw_entities) if isinstance(raw_entities, (list, tuple)) else str(raw_entities)
+    doc_tokens = _rerank_tokens(f"{content} {subject} {tags_text}")
+    doc_set = set(doc_tokens)
+    meta_tokens = set(_rerank_tokens(f"{subject} {tags_text} {ents_text}"))
+    raw_hay = f"{content} {subject} {tags_text} {ents_text}".lower()
+
+    unique_q = list(dict.fromkeys(q_tokens))
+    cov_sum = 0.0
+    for tok in unique_q:
+        if tok in doc_set or tok in meta_tokens:
+            cov_sum += 1.0
+        elif len(tok) >= 4 and any(dt.startswith(tok) or tok.startswith(dt) for dt in doc_set if len(dt) >= 4):
+            cov_sum += 0.5
+    coverage = cov_sum / len(unique_q)
+
+    if len(q_tokens) >= 2:
+        positions: dict[str, list[int]] = {}
+        for idx, dt in enumerate(doc_tokens):
+            positions.setdefault(dt, []).append(idx)
+        bigram_sum = 0.0
+        pair_count = len(q_tokens) - 1
+        for a, b in zip(q_tokens, q_tokens[1:]):
+            pos_a = positions.get(a)
+            pos_b = positions.get(b)
+            if not pos_a or not pos_b:
+                continue
+            if any(pb == pa + 1 for pa in pos_a for pb in pos_b):
+                bigram_sum += 1.0
+            elif any(1 <= pb - pa <= 4 for pa in pos_a for pb in pos_b):
+                bigram_sum += 0.5
+        proximity = bigram_sum / pair_count
+    else:
+        tok = q_tokens[0]
+        proximity = 1.0 if tok in meta_tokens else (0.75 if tok in doc_set else 0.0)
+
+    id_tokens = [tok for tok in unique_q if _is_identifier_token(tok, query)]
+    if id_tokens:
+        id_hits = sum(1.0 for tok in id_tokens if tok in raw_hay or tok in meta_tokens)
+        exact_score = id_hits / len(id_tokens)
+    else:
+        exact_hits = sum(1.0 for tok in unique_q if tok in meta_tokens)
+        exact_score = exact_hits / len(unique_q)
+
+    return 0.55 * coverage + 0.25 * proximity + 0.20 * exact_score
+
+
+def _normalize_scores(values: list[float]) -> list[float]:
+    if not values:
+        return []
+    lo = min(values)
+    hi = max(values)
+    span = hi - lo
+    if not math.isfinite(span) or span <= 1e-12:
+        return [1.0 for _ in values]
+    return [(v - lo) / span for v in values]
+
+
+def _base_item_scores(items: list[dict[str, Any]]) -> list[float]:
+    raw: list[float] = []
+    for idx, item in enumerate(items):
+        score = item.get("score")
+        cos = item.get("cosine")
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(float(score)):
+            raw.append(float(score))
+        elif isinstance(cos, (int, float)) and not isinstance(cos, bool) and math.isfinite(float(cos)):
+            raw.append(max(0.0, float(cos)))
+        else:
+            raw.append(1.0 / (1.0 + idx))
+    if not raw:
+        return []
+    lo = min(raw)
+    hi = max(raw)
+    if lo >= 0.0 and hi > 0.0:
+        return [v / hi for v in raw]
+    return _normalize_scores(raw)
+
+
+def _load_cross_encoder(model_name: str) -> object | None:
+    with _RERANK_LOCK:
+        if model_name in _RERANK_MODEL_CACHE:
+            return _RERANK_MODEL_CACHE[model_name]
+        try:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+            model: object | None = TextCrossEncoder(model_name=model_name)
+        except Exception as exc:  # noqa: BLE001 - degrade cleanly to deterministic reranker
+            logger.warning("Cross-encoder reranker %r unavailable (%s); using deterministic fallback", model_name, type(exc).__name__)
+            model = None
+        _RERANK_MODEL_CACHE[model_name] = model
+        return model
+
+
+def _cross_encoder_scores(model_name: str, query: str, items: list[dict[str, Any]]) -> list[float] | None:
+    model = _load_cross_encoder(model_name)
+    if model is None:
+        return None
+    docs = [str(item.get("content") or "") for item in items]
+    try:
+        raw = [float(s) for s in model.rerank(query, docs)]  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001 - degrade cleanly to deterministic reranker
+        logger.warning("Cross-encoder rerank failed (%s); using deterministic fallback", type(exc).__name__)
+        return None
+    if len(raw) != len(items) or not all(math.isfinite(s) for s in raw):
+        return None
+    return _normalize_scores(raw)
+
+
+def rerank_candidates(
+    query: str,
+    items: list[dict[str, Any]],
+    *,
+    top_k: int | None = None,
+    enabled: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Optionally rerank recall candidates deterministically or via optional ONNX cross-encoder."""
+    is_on = rerank_enabled() if enabled is None else bool(enabled)
+    if not is_on or len(items) <= 1 or not (query or "").strip():
+        return items[:top_k] if top_k is not None else list(items)
+    base_norm = _base_item_scores(items)
+    rerank_model = (env("RERANK_MODEL") or "").strip()
+    secondary: list[float] | None = None
+    if rerank_model:
+        secondary = _cross_encoder_scores(rerank_model, query, items)
+    if secondary is None:
+        q_tokens = _rerank_query_tokens(query)
+        secondary = [_late_interaction_score(query, q_tokens, item) for item in items]
+    order = sorted(
+        range(len(items)),
+        key=lambda i: (-(0.72 * base_norm[i] + 0.28 * secondary[i]), i),
+    )
+    ranked = [items[i] for i in order]
+    return ranked[:top_k] if top_k is not None else ranked

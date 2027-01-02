@@ -42,6 +42,27 @@ TICK_SECONDS = 60.0
 DEFAULT_BACKUP_HOUR = 3
 DEFAULT_UPKEEP_HOUR = 2
 DEFAULT_AUDIT_WEEKDAY = 0  # Monday, matching the systemd timer
+DEFAULT_DREAM_INTERVAL_SECONDS = 21600
+MIN_DREAM_INTERVAL_SECONDS = 60
+
+
+def _dream_enabled() -> bool:
+    from recallkeeper_mcp.config import env
+
+    return (env("DREAM") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _dream_interval_seconds() -> int:
+    from recallkeeper_mcp.config import env
+
+    raw = (env("DREAM_INTERVAL_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_DREAM_INTERVAL_SECONDS
+    try:
+        parsed = int(float(raw))
+    except ValueError:
+        return DEFAULT_DREAM_INTERVAL_SECONDS
+    return max(MIN_DREAM_INTERVAL_SECONDS, parsed)
 
 
 @dataclass
@@ -53,9 +74,15 @@ class Job:
     hour: int
     weekday: int | None = None  # None = daily; 0 = Monday
     last_run: date | None = None
+    interval_seconds: float | None = None
+    last_run_at: datetime | None = None
 
     def due(self, now: datetime) -> bool:
-        """Whether this job should run now: past its hour, on its day, not run today."""
+        """Whether this job should run now: interval elapsed, or past its daily hour."""
+        if self.interval_seconds is not None:
+            if self.last_run_at is None:
+                return True
+            return (now - self.last_run_at).total_seconds() >= self.interval_seconds
         if self.weekday is not None and now.weekday() != self.weekday:
             return False
         if self.last_run == now.date():
@@ -86,8 +113,25 @@ class Scheduler:
                 Job("backup", self._run_backup, self.backup_hour),
                 Job("audit", self._run_audit, self.upkeep_hour, weekday=self.audit_weekday),
             ]
+            if _dream_enabled():
+                self.jobs.append(
+                    Job(
+                        "dream",
+                        self._run_dream,
+                        hour=0,
+                        interval_seconds=float(_dream_interval_seconds()),
+                    )
+                )
 
     # ---- jobs ------------------------------------------------------------------------
+
+    def _run_dream(self) -> Any:
+        from recallkeeper_mcp.dream import run_dream
+
+        if getattr(self.store, "db_path", None) is None:
+            return run_dream(self.store)
+        with self.store._hold_write_lock():
+            return run_dream(self.store)
 
     def _run_upkeep(self) -> Any:
         from recallkeeper_mcp.upkeep import run_upkeep
@@ -210,10 +254,12 @@ class Scheduler:
             try:
                 job.run()
                 job.last_run = now.date()
+                job.last_run_at = now
                 out[job.name] = "ok"
                 log.info("background job %s finished", job.name)
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest
                 job.last_run = now.date()  # do not hammer a broken job all day
+                job.last_run_at = now
                 out[job.name] = f"failed: {type(exc).__name__}"
                 log.exception("background job %s failed", job.name)
         return out

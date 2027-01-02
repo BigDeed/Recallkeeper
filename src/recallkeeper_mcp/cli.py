@@ -945,7 +945,47 @@ def cmd_sync_vault(args: argparse.Namespace) -> int:
     import math
 
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
-    from recallkeeper_mcp.vault_sync import sync_vault, watch_vault
+    from recallkeeper_mcp.vault_sync import export_vault, sync_vault, watch_vault
+
+    if getattr(args, "export", False):
+        if args.team:
+            print("recallkeeper: --export does not support --team.", file=sys.stderr)
+            return 2
+        if args.watch is not None:
+            print("recallkeeper: --export cannot be combined with --watch.", file=sys.stderr)
+            return 2
+        settings = load_settings()
+        emb = _E(model_name="unused", enabled=False)
+        store = _open_cli_store(
+            settings, emb, allow_create=False, migrate=bool(getattr(args, "init_schema", False))
+        )
+        try:
+            try:
+                res = export_vault(
+                    store,
+                    args.path,
+                    project=args.project,
+                    source_bot=args.source_bot,
+                    include_private=bool(args.include_private),
+                    include_sensitive=bool(args.include_sensitive),
+                    dry_run=bool(args.dry_run),
+                )
+            except ValueError as exc:
+                print(f"recallkeeper: {exc}", file=sys.stderr)
+                return 2
+        finally:
+            store.close()
+        if args.json:
+            print(json.dumps(res), flush=True)
+        else:
+            prefix = "Dry run: " if res.get("dry_run") else ""
+            print(
+                f"{prefix}exported {res['memories_exported']} memory(ies) to {args.path}: "
+                f"written {res['files_written']}, unchanged {res['files_unchanged']}, "
+                f"skipped_sensitive {res['skipped_sensitive']}, skipped_scope {res['skipped_scope']}",
+                flush=True,
+            )
+        return 0
 
     if args.project and args.team:
         print("recallkeeper: pass either --project or --team, not both.", file=sys.stderr)
@@ -1027,12 +1067,522 @@ DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
     "ingest-inbox", "export", "purge", "upkeep", "rejected", "backup",
     "audit-log", "legal-hold", "purge-subject", "sync-repo", "sync-vault",
+    "playbook", "branch-promote", "dream", "graph", "rotate-key",
 }
+
+
+def cmd_playbook(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.playbooks import create_playbook, list_playbooks, match_playbooks
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            if args.playbook_cmd == "add":
+                prov = "owner_words" if args.owner_words else "bot_inferred"
+                res = create_playbook(
+                    store,
+                    slug=args.slug,
+                    title=args.title,
+                    trigger=args.trigger,
+                    steps=args.step,
+                    verification=args.verification or "",
+                    project=args.project,
+                    source_bot=args.bot,
+                    provenance=prov,
+                    client_id="fleet",
+                )
+                if args.json:
+                    print(json.dumps(res))
+                else:
+                    print(f"Created playbook '{args.slug}' (id {res.get('id', '')})")
+                return 0
+            if args.playbook_cmd == "list":
+                items = list_playbooks(
+                    store, project=args.project, viewer=None, client_id="fleet"
+                )
+                if args.json:
+                    print(json.dumps(items))
+                else:
+                    for item in items:
+                        print(f"{item.get('slug', '')}: {item.get('title', '')}")
+                return 0
+            items = match_playbooks(
+                store,
+                args.query,
+                project=args.project,
+                viewer=None,
+                client_id="fleet",
+                limit=args.limit,
+            )
+            if args.json:
+                print(json.dumps(items))
+            else:
+                for item in items:
+                    print(f"{item.get('slug', '')}: {item.get('title', '')}")
+            return 0
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+
+
+def cmd_branch_promote(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.store_bubbles import promote_branch
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            res = promote_branch(
+                store,
+                project=args.project,
+                branch=args.branch,
+                source_bot=args.bot,
+                client_id="fleet",
+                dry_run=bool(args.dry_run),
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        prefix = "Dry run: " if args.dry_run else ""
+        print(
+            f"{prefix}branch-promote {args.project}@{args.branch}: "
+            f"{json.dumps(res)}"
+        )
+    return 0
+
+
+def cmd_dream(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.dream import run_dream
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    if args.max_proposals < 1:
+        print("recallkeeper: --max-proposals must be >= 1.", file=sys.stderr)
+        return 2
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            res = run_dream(
+                store,
+                project=args.project,
+                client_id="fleet",
+                dry_run=bool(args.dry_run),
+                max_proposals=args.max_proposals,
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        prefix = "Dry run: " if res.get("dry_run") else ""
+        print(
+            f"{prefix}dream: duplicates_flagged {res.get('duplicates_flagged', 0)}, "
+            f"relations_proposed {res.get('relations_proposed', 0)}, "
+            f"playbook_drafts {res.get('playbook_drafts', 0)}"
+        )
+    return 0
+
+
+def cmd_graph(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            rows = store.entity_neighbors(
+                args.entity,
+                hops=args.hops,
+                as_of=args.as_of,
+                viewer=None,
+                client_id="fleet",
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(rows))
+    else:
+        for row in rows:
+            rel = row.get("relation", "")
+            hop = row.get("hop", row.get("depth", ""))
+            eid = row.get("entity", row.get("entity_id", row.get("id", "")))
+            print(f"[hop {hop}] {eid} ({rel})")
+    return 0
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.benchmarks import format_markdown_scorecard, run_all_benchmarks
+
+    report = run_all_benchmarks(quick=bool(args.quick))
+    text = (
+        json.dumps(report, indent=2)
+        if args.json
+        else format_markdown_scorecard(report)
+    )
+    if args.output:
+        out_path = Path(args.output)
+        if out_path.is_symlink():
+            print(f"recallkeeper: refusing symlinked output path: {out_path}", file=sys.stderr)
+            return 2
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0 if report.get("summary", {}).get("passed") else 1
+
+
+def cmd_keygen_encryption(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.crypto_at_rest import EncryptionKeyError, generate_key_file
+
+    key_path = Path(args.key_file)
+    try:
+        kr = generate_key_file(key_path, kid=args.kid)
+    except (EncryptionKeyError, ValueError, OSError) as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    out = {"key_file": str(key_path), "active_kid": kr.active_kid}
+    if args.json:
+        print(json.dumps(out))
+    else:
+        print(f"Generated encryption keyring {key_path} (active_kid={kr.active_kid})")
+    return 0
+
+
+def cmd_rotate_key(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.crypto_at_rest import (
+        EncryptionKeyError,
+        add_rotation_key,
+        load_keyring,
+    )
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.store_maintenance import rotate_encryption_key
+
+    new_path = Path(args.new_key_file)
+    try:
+        old_kr = (
+            load_keyring(Path(args.old_key_file))
+            if args.old_key_file
+            else load_keyring()
+        )
+        if args.add_key:
+            old_from_add, new_kr = add_rotation_key(new_path)
+            if old_kr is None:
+                old_kr = old_from_add
+        else:
+            new_kr = load_keyring(new_path)
+        if new_kr is None:
+            print(f"recallkeeper: keyring file not found or empty: {new_path}", file=sys.stderr)
+            return 2
+    except (EncryptionKeyError, ValueError, OSError) as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            res = rotate_encryption_key(store, old_keyring=old_kr, new_keyring=new_kr)
+        except (EncryptionKeyError, ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    payload = {**res, "active_kid": new_kr.active_kid}
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(
+            f"Rotated encryption keys (active_kid={new_kr.active_kid}): "
+            f"rotated {res.get('rotated', 0)}, encrypted_new {res.get('encrypted_new', 0)}, "
+            f"skipped_unencrypted {res.get('skipped_unencrypted', 0)}, "
+            f"total_checked {res.get('total_checked', 0)}"
+        )
+    return 0
+
+
+def cmd_crypto_status(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.crypto_at_rest import pqc_status
+
+    status = pqc_status()
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        print(
+            f"CNSA 2.0 ready: {status['cnsa_2_0_ready']}\n"
+            f"Symmetric at rest: {status['symmetric_at_rest']}\n"
+            f"KDF hash: {status['kdf_hash']}\n"
+            f"Default bundle signing: {status['default_bundle_signing']}\n"
+            f"Default bundle KEM: {status['default_bundle_kem']}\n"
+            f"OpenSSL: {status['openssl_version']}"
+        )
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.bundles import (
+        BundleVerificationError,
+        export_bundle,
+        generate_bundle_kem_keypair,
+        generate_bundle_keypair,
+        generate_hmac_key,
+        import_bundle,
+        verify_bundle,
+    )
+    from recallkeeper_mcp.crypto_at_rest import EncryptionKeyError
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.secrets_guard import SecretFound
+
+    subcmd = args.bundle_cmd
+    if subcmd == "keygen":
+        has_priv = bool(args.private)
+        has_pub = bool(args.public)
+        has_kem_priv = bool(args.kem_private)
+        has_kem_pub = bool(args.kem_public)
+        has_hmac = bool(args.hmac)
+        if has_priv != has_pub:
+            print("recallkeeper: pass both --private and --public for signing keys.", file=sys.stderr)
+            return 2
+        if has_kem_priv != has_kem_pub:
+            print(
+                "recallkeeper: pass both --kem-private and --kem-public for KEM keys.",
+                file=sys.stderr,
+            )
+            return 2
+        if not has_priv and not has_kem_priv and not has_hmac:
+            print(
+                "recallkeeper: pass --private/--public, --kem-private/--kem-public, and/or --hmac.",
+                file=sys.stderr,
+            )
+            return 2
+        out: dict[str, str] = {}
+        try:
+            if has_priv and has_pub:
+                generate_bundle_keypair(
+                    Path(args.private),
+                    Path(args.public),
+                    algorithm=args.algorithm,
+                )
+                out["private_key"] = str(args.private)
+                out["public_key"] = str(args.public)
+                out["algorithm"] = str(args.algorithm)
+            if has_kem_priv and has_kem_pub:
+                generate_bundle_kem_keypair(
+                    Path(args.kem_private),
+                    Path(args.kem_public),
+                    algorithm=args.kem_algorithm,
+                )
+                out["kem_private_key"] = str(args.kem_private)
+                out["kem_public_key"] = str(args.kem_public)
+                out["kem_algorithm"] = str(args.kem_algorithm)
+            if has_hmac:
+                generate_hmac_key(Path(args.hmac))
+                out["hmac_key"] = str(args.hmac)
+        except (ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(f"Generated bundle keys: {json.dumps(out)}")
+        return 0
+
+    if subcmd == "verify":
+        try:
+            res = verify_bundle(
+                Path(args.bundle),
+                verify_key_path=Path(args.verify_key),
+                decrypt_key_path=Path(args.decrypt_key) if args.decrypt_key else None,
+            )
+        except BundleVerificationError as exc:
+            print(f"recallkeeper: bundle verification failed: {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res))
+        else:
+            print(f"Verified bundle {args.bundle}")
+        return 0
+
+    # bundle export / import require a valid database.
+    settings = load_settings()
+    if _is_sqlite_settings(settings):
+        from recallkeeper_mcp.dbguard import check_database
+
+        guard_path = _sqlite_guard_path(settings)
+        if guard_path is not None:
+            check_database(guard_path)
+        gate_code = _schema_gate(settings)
+        if gate_code is not None:
+            return gate_code
+
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            if subcmd == "export":
+                res = export_bundle(
+                    store,
+                    Path(args.out),
+                    signing_key_path=Path(args.signing_key),
+                    project=args.project,
+                    client_id="fleet",
+                    include_superseded=bool(args.include_superseded),
+                    encrypt_to_public_key_path=(
+                        Path(args.encrypt_to) if args.encrypt_to else None
+                    ),
+                )
+            else:
+                res = import_bundle(
+                    store,
+                    Path(args.bundle),
+                    verify_key_path=Path(args.verify_key),
+                    decrypt_key_path=Path(args.decrypt_key) if args.decrypt_key else None,
+                    trust_owner_words=bool(args.trust_owner_words),
+                    client_id="fleet",
+                )
+        except (BundleVerificationError, SecretFound) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 1
+        except (EncryptionKeyError, ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        print(f"bundle {subcmd}: {json.dumps(res)}")
+    return 0
+
+def cmd_hooks(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.hooks import hooks_status, install_hooks, run_hook, uninstall_hooks
+
+    subcmd = args.hooks_cmd
+    try:
+        if subcmd == "install":
+            target = Path.home() if args.scope == "user" else Path(args.dir or ".")
+            res = install_hooks(
+                args.agent,
+                target_dir=target,
+                project=args.project,
+                data_dir=args.data_dir,
+                bot=args.bot,
+            )
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(f"Installed {res['agent']} hooks in {res['config_path']}")
+            return 0
+        if subcmd == "uninstall":
+            target = Path.home() if args.scope == "user" else Path(args.dir or ".")
+            res = uninstall_hooks(args.agent, target_dir=target)
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(f"Removed {res['removed']} Recallkeeper hook(s) from {res['config_path']}")
+            return 0
+        if subcmd == "status":
+            target = Path.home() if args.scope == "user" else Path(args.dir or ".")
+            res = hooks_status(target_dir=target)
+            if args.json:
+                print(json.dumps(res))
+            else:
+                for agent_key, info in res["agents"].items():
+                    state = "installed" if info["installed"] else info.get("error", "not installed")
+                    print(f"{agent_key}: {state} ({info['config_path']})")
+            return 0
+    except ValueError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+
+    # hooks run <event>
+    if getattr(args, "data_dir", None):
+        import os
+
+        os.environ["RECALLKEEPER_DATA_DIR"] = str(args.data_dir)
+    settings = load_settings()
+    if _is_sqlite_settings(settings):
+        from recallkeeper_mcp.dbguard import check_database
+
+        guard_path = _sqlite_guard_path(settings)
+        if guard_path is not None:
+            check_database(guard_path)
+        gate_code = _schema_gate(settings)
+        if gate_code is not None:
+            return gate_code
+
+    stdin_text = ""
+    if args.event in ("pre-compact", "stop"):
+        if not sys.stdin.isatty():
+            stdin_text = sys.stdin.read(65536 + 1024)
+
+    cursor_dir = (
+        Path(args.cursor_dir)
+        if args.cursor_dir is not None
+        else settings.data_dir / "hook-cursors"
+    )
+    emb = _E(model_name="unused", enabled=False)
+    store = _open_cli_store(settings, emb, allow_create=False, migrate=False)
+    try:
+        try:
+            res = run_hook(
+                args.event,
+                store=store,
+                stdin_text=stdin_text,
+                project=args.project,
+                bot=args.bot,
+                cursor_dir=cursor_dir,
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(res))
+    elif args.event == "session-start":
+        if res.get("context"):
+            print(res["context"])
+    elif res.get("status") == "secret_blocked":
+        print("recallkeeper: hook payload blocked by secret scanner.", file=sys.stderr)
+    return 0
+
 
 # Commands that must not be stopped by the schema gate.
 GATE_EXEMPT = {
     "serve", "migrate", "restore", "backup", "token-init", "token-show", "token-issue",
-    "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile",
+    "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile", "hooks",
+    "benchmark", "keygen-encryption", "bundle", "crypto-status",
 }
 
 
@@ -1488,8 +2038,235 @@ def main() -> None:
     svault.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
     svault.add_argument("--watch", type=float, default=None, metavar="SECONDS",
                         help="Poll vault directory every SECONDS (>= 0.5) and sync on changes")
+    svault.add_argument(
+        "--export", action="store_true",
+        help="Export active visible memories to Markdown files with YAML frontmatter",
+    )
+    svault.add_argument(
+        "--include-private", action="store_true",
+        help="Include private-scope memories when used with --export",
+    )
+    svault.add_argument(
+        "--include-sensitive", action="store_true",
+        help="Include non-normal sensitivity memories when used with --export (requires privileged --source-bot)",
+    )
     svault.add_argument("--json", action="store_true", help="Print JSON output")
     svault.set_defaults(func=cmd_sync_vault)
+
+    hooks_p = sub.add_parser(
+        "hooks",
+        help="Install, inspect, remove, or run coding-agent lifecycle hooks",
+    )
+    hooks_sub = hooks_p.add_subparsers(dest="hooks_cmd", required=True)
+    hook_agents = ("claude-code", "gemini-cli", "cursor", "codex")
+
+    h_inst = hooks_sub.add_parser("install", help="Install Recallkeeper hooks for an agent harness")
+    h_inst.add_argument("agent", choices=hook_agents)
+    h_inst.add_argument("--scope", choices=("project", "user"), default="project")
+    h_inst.add_argument("--dir", default=None, help="Target repo directory for --scope project")
+    h_inst.add_argument("--project", default=None, help="Project scope slug for hook commands")
+    h_inst.add_argument("--data-dir", default=None, help="Recallkeeper data directory")
+    h_inst.add_argument("--bot", default="coding-agent", help="Bot id for hook commands")
+    h_inst.add_argument("--json", action="store_true", help="Print JSON output")
+    h_inst.set_defaults(func=cmd_hooks)
+
+    h_uninst = hooks_sub.add_parser("uninstall", help="Remove Recallkeeper hooks for an agent harness")
+    h_uninst.add_argument("agent", choices=hook_agents)
+    h_uninst.add_argument("--scope", choices=("project", "user"), default="project")
+    h_uninst.add_argument("--dir", default=None, help="Target repo directory for --scope project")
+    h_uninst.add_argument("--json", action="store_true", help="Print JSON output")
+    h_uninst.set_defaults(func=cmd_hooks)
+
+    h_stat = hooks_sub.add_parser("status", help="Show installed Recallkeeper hook status")
+    h_stat.add_argument("--scope", choices=("project", "user"), default="project")
+    h_stat.add_argument("--dir", default=None, help="Target repo directory for --scope project")
+    h_stat.add_argument("--json", action="store_true", help="Print JSON output")
+    h_stat.set_defaults(func=cmd_hooks)
+
+    h_run = hooks_sub.add_parser("run", help="Run one Recallkeeper lifecycle hook event")
+    h_run.add_argument("event", choices=("session-start", "pre-compact", "stop"))
+    h_run.add_argument("--project", default=None, help="Project scope slug")
+    h_run.add_argument("--data-dir", default=None, help="Recallkeeper data directory")
+    h_run.add_argument("--bot", default="coding-agent", help="Bot id for hook read/write")
+    h_run.add_argument("--cursor-dir", default=None, help="Directory for session-start bubble cursors")
+    h_run.add_argument("--json", action="store_true", help="Print JSON output")
+    h_run.set_defaults(func=cmd_hooks)
+
+    pb_p = sub.add_parser(
+        "playbook",
+        help="Add, list, or match reusable playbooks",
+    )
+    pb_sub = pb_p.add_subparsers(dest="playbook_cmd", required=True)
+
+    pb_add = pb_sub.add_parser("add", help="Create a playbook memory")
+    pb_add.add_argument("--slug", required=True, help="Playbook slug")
+    pb_add.add_argument("--title", required=True, help="Playbook title")
+    pb_add.add_argument("--trigger", required=True, help="Trigger phrase")
+    pb_add.add_argument("--step", action="append", required=True, help="Step text (repeatable)")
+    pb_add.add_argument("--verification", default="", help="Verification check")
+    pb_add.add_argument("--project", default=None, help="Optional project scope slug")
+    pb_add.add_argument("--bot", default="system", help="Source bot id (default system)")
+    pb_add.add_argument(
+        "--owner-words", action="store_true",
+        help="Record with owner_words provenance instead of bot_inferred",
+    )
+    pb_add.add_argument("--json", action="store_true", help="Print JSON output")
+    pb_add.set_defaults(func=cmd_playbook)
+
+    pb_list = pb_sub.add_parser("list", help="List visible playbooks")
+    pb_list.add_argument("--project", default=None, help="Optional project scope slug")
+    pb_list.add_argument("--json", action="store_true", help="Print JSON output")
+    pb_list.set_defaults(func=cmd_playbook)
+
+    pb_match = pb_sub.add_parser("match", help="Rank playbooks matching a query")
+    pb_match.add_argument("query", help="Search query")
+    pb_match.add_argument("--project", default=None, help="Optional project scope slug")
+    pb_match.add_argument("--limit", type=int, default=5, help="Maximum matches (default 5)")
+    pb_match.add_argument("--json", action="store_true", help="Print JSON output")
+    pb_match.set_defaults(func=cmd_playbook)
+
+    bp_p = sub.add_parser(
+        "branch-promote",
+        help="Promote branch-tagged project memories into the base project bubble",
+    )
+    bp_p.add_argument("--project", required=True, help="Base project scope slug")
+    bp_p.add_argument("--branch", required=True, help="Branch name to promote")
+    bp_p.add_argument("--bot", default="system", help="Source bot id (default system)")
+    bp_p.add_argument("--dry-run", action="store_true", help="Preview promotion without writing")
+    bp_p.add_argument("--json", action="store_true", help="Print JSON output")
+    bp_p.set_defaults(func=cmd_branch_promote)
+
+    dr_p = sub.add_parser(
+        "dream",
+        help="Run deterministic sleep-time consolidation proposals",
+    )
+    dr_p.add_argument("--project", default=None, help="Optional project scope slug")
+    dr_p.add_argument("--max-proposals", type=int, default=20, help="Maximum proposals per run")
+    dr_p.add_argument("--dry-run", action="store_true", help="Preview proposals without writing")
+    dr_p.add_argument("--json", action="store_true", help="Print JSON output")
+    dr_p.set_defaults(func=cmd_dream)
+
+    gr_p = sub.add_parser(
+        "graph",
+        help="Inspect the entity relation graph",
+    )
+    gr_sub = gr_p.add_subparsers(dest="graph_cmd", required=True)
+    gr_nb = gr_sub.add_parser("neighbors", help="Traverse related entity neighbors")
+    gr_nb.add_argument("entity", help="Entity id or name")
+    gr_nb.add_argument("--hops", type=int, default=2, help="Traversal depth (1-3, default 2)")
+    gr_nb.add_argument("--as-of", default=None, help="Filter edges valid on YYYY-MM-DD")
+    gr_nb.add_argument("--json", action="store_true", help="Print JSON output")
+    gr_nb.set_defaults(func=cmd_graph)
+
+    bm_p = sub.add_parser(
+        "benchmark",
+        help="Run deterministic Recallkeeper benchmark suite in isolated temp databases",
+    )
+    bm_p.add_argument("--quick", action="store_true", help="Run quick benchmark mode")
+    bm_p.add_argument("--json", action="store_true", help="Print JSON report")
+    bm_p.add_argument("--output", default=None, help="Optional file path to write report")
+    bm_p.set_defaults(func=cmd_benchmark)
+
+    kg_p = sub.add_parser(
+        "keygen-encryption",
+        help="Generate an AES-256-GCM keyring file for content encryption at rest",
+    )
+    kg_p.add_argument("--key-file", required=True, help="Output keyring file path")
+    kg_p.add_argument("--kid", default="k1", help="Initial active key id (default k1)")
+    kg_p.add_argument("--json", action="store_true", help="Print JSON output")
+    kg_p.set_defaults(func=cmd_keygen_encryption)
+
+    rk_p = sub.add_parser(
+        "rotate-key",
+        help="Re-encrypt stored memories with a new active encryption keyring",
+    )
+    rk_p.add_argument(
+        "--old-key-file", default=None,
+        help="Optional prior keyring file (defaults to RECALLKEEPER_ENCRYPTION_KEY_FILE)",
+    )
+    rk_p.add_argument("--new-key-file", required=True, help="New active keyring file path")
+    rk_p.add_argument(
+        "--add-key", action="store_true",
+        help="Append a fresh rotated key to --new-key-file before rotating",
+    )
+    rk_p.add_argument("--json", action="store_true", help="Print JSON output")
+    rk_p.set_defaults(func=cmd_rotate_key)
+
+    cs_p = sub.add_parser(
+        "crypto-status",
+        help="Show post-quantum cryptography and CNSA 2.0 readiness",
+    )
+    cs_p.add_argument("--json", action="store_true", help="Print JSON output")
+    cs_p.set_defaults(func=cmd_crypto_status)
+
+    bun_p = sub.add_parser(
+        "bundle",
+        help="Generate signing/KEM keys or export, verify, and import signed .rkbundle archives",
+    )
+    bun_sub = bun_p.add_subparsers(dest="bundle_cmd", required=True)
+
+    b_kg = bun_sub.add_parser(
+        "keygen",
+        help="Generate hybrid PQC/classical signing keypair, KEM keypair, and/or HMAC-SHA256 key",
+    )
+    b_kg.add_argument("--private", default=None, help="Signing private key output path")
+    b_kg.add_argument("--public", default=None, help="Signing public key output path")
+    b_kg.add_argument(
+        "--algorithm",
+        choices=("hybrid-mldsa87-ed25519", "mldsa87", "ed25519"),
+        default="hybrid-mldsa87-ed25519",
+        help="Signing algorithm (default hybrid-mldsa87-ed25519)",
+    )
+    b_kg.add_argument("--kem-private", default=None, help="KEM private key output path")
+    b_kg.add_argument("--kem-public", default=None, help="KEM public key output path")
+    b_kg.add_argument(
+        "--kem-algorithm",
+        choices=("hybrid-mlkem1024-x25519", "mlkem1024"),
+        default="hybrid-mlkem1024-x25519",
+        help="KEM encryption algorithm (default hybrid-mlkem1024-x25519)",
+    )
+    b_kg.add_argument("--hmac", default=None, help="Optional HMAC-SHA256 key output path")
+    b_kg.add_argument("--json", action="store_true", help="Print JSON output")
+    b_kg.set_defaults(func=cmd_bundle)
+
+    b_exp = bun_sub.add_parser("export", help="Export a signed .rkbundle archive")
+    b_exp.add_argument("--out", required=True, help="Output .rkbundle path")
+    b_exp.add_argument("--signing-key", required=True, help="Signing private key or HMAC key")
+    b_exp.add_argument(
+        "--encrypt-to", default=None,
+        help="Optional recipient KEM public key path to encrypt bundle payload",
+    )
+    b_exp.add_argument("--project", default=None, help="Optional project scope slug")
+    b_exp.add_argument(
+        "--include-superseded", action="store_true",
+        help="Include superseded memory versions",
+    )
+    b_exp.add_argument("--json", action="store_true", help="Print JSON output")
+    b_exp.set_defaults(func=cmd_bundle)
+
+    b_ver = bun_sub.add_parser("verify", help="Verify signature and hashes of a .rkbundle archive")
+    b_ver.add_argument("--bundle", required=True, help="Path to .rkbundle archive")
+    b_ver.add_argument("--verify-key", required=True, help="Signing public key or HMAC key")
+    b_ver.add_argument(
+        "--decrypt-key", default=None,
+        help="Optional recipient KEM private key path to decrypt and verify records",
+    )
+    b_ver.add_argument("--json", action="store_true", help="Print JSON output")
+    b_ver.set_defaults(func=cmd_bundle)
+
+    b_imp = bun_sub.add_parser("import", help="Verify and import a signed .rkbundle archive")
+    b_imp.add_argument("--bundle", required=True, help="Path to .rkbundle archive")
+    b_imp.add_argument("--verify-key", required=True, help="Signing public key or HMAC key")
+    b_imp.add_argument(
+        "--decrypt-key", default=None,
+        help="Recipient KEM private key path for encrypted bundles",
+    )
+    b_imp.add_argument(
+        "--trust-owner-words", action="store_true",
+        help="Preserve owner_words provenance (default downgrades to imported)",
+    )
+    b_imp.add_argument("--json", action="store_true", help="Print JSON output")
+    b_imp.set_defaults(func=cmd_bundle)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")

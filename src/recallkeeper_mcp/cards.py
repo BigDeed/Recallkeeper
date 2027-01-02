@@ -46,6 +46,7 @@ from recallkeeper_mcp.audit import (
 )
 from recallkeeper_mcp.bots import REGISTRY, require_bot
 from recallkeeper_mcp.config import owner_name, owner_name_start
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.dates import when_words
 from recallkeeper_mcp.entities import entities_of
 from recallkeeper_mcp.provenance import GOVERNED_KINDS, default_provenance
@@ -214,7 +215,12 @@ def _memory_rows(store: MemoryStore, ids: set[str]) -> dict[str, Any]:
         chunk = wanted[start : start + 500]
         marks = ",".join("?" * len(chunk))
         for row in store._conn.execute(f"SELECT * FROM memories WHERE id IN ({marks})", chunk):
-            found[row["id"]] = row
+            if isinstance(row["content"], str) and is_encrypted(row["content"]):
+                d = dict(row)
+                d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
+                found[str(d["id"])] = d
+            else:
+                found[row["id"]] = row
     return found
 
 

@@ -20,9 +20,12 @@ from recallkeeper_mcp.bubbles import (
     pack_bubble,
     parse_since,
     prune_stale_next_steps,
+    split_project_branch,
     unchanged_bubble,
 )
-from recallkeeper_mcp.scopes import ScopeError, call_scope, parse_project
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
+from recallkeeper_mcp.playbooks import parse_playbook, playbook_feedback_stats, playbook_lexical_score
+from recallkeeper_mcp.scopes import WriteScope, call_scope, row_get, parse_project
 from recallkeeper_mcp.store_fts import _escape_like
 from recallkeeper_mcp.store_locks import _StoreMixinHost, normalize_content
 from recallkeeper_mcp.visibility import _projects_of, _teams_of, scope_for
@@ -39,6 +42,135 @@ _BUBBLE_TAG_LIMIT = 24
 _BUBBLE_POOL = 48
 _BUBBLE_OVERLAP_PROJECTS_MAX = 8
 _APPLIES_TO_RE = re.compile(r"^applies-to-([a-z0-9][a-z0-9._-]*)$")
+
+
+def _plain_row(row: Any) -> Any:
+    raw = row["content"]
+    if isinstance(raw, str) and is_encrypted(raw):
+        d = dict(row)
+        d["content"] = decrypt_content(raw, memory_id=str(d["id"]))
+        return d
+    return row
+_SINGLETON_BRANCH_TAGS = ("goal", "current-state", "next-step")
+_PROMOTE_SINGLETON_TAGS = ("goal", "current-state")
+
+
+def _row_branch_tags(tags: list[str]) -> set[str]:
+    return {
+        t.strip().lower()[7:]
+        for t in tags
+        if t.strip().lower().startswith("branch:") and t.strip()[7:]
+    }
+
+
+def _branch_tag_sql(lowered_tags: set[str], alias: str = "m") -> tuple[str, tuple[Any, ...]]:
+    """Match rows with the exact same `branch:*` tag set (base rows have none)."""
+    branch_tags = sorted({t[7:] for t in lowered_tags if t.startswith("branch:") and t[7:]})
+    if not branch_tags:
+        return (
+            f" AND NOT EXISTS (SELECT 1 FROM json_each({alias}.tags) je"
+            " WHERE LOWER(CAST(je.value AS TEXT)) LIKE 'branch:%')",
+            (),
+        )
+    sql = (
+        "".join(
+            f" AND EXISTS (SELECT 1 FROM json_each({alias}.tags) je"
+            " WHERE LOWER(CAST(je.value AS TEXT)) = ?)"
+            for _ in branch_tags
+        )
+        + f" AND (SELECT COUNT(DISTINCT LOWER(CAST(je.value AS TEXT))) FROM json_each({alias}.tags) je"
+        " WHERE LOWER(CAST(je.value AS TEXT)) LIKE 'branch:%') = ?"
+    )
+    return sql, (*(f"branch:{b}" for b in branch_tags), len(branch_tags))
+
+
+def _branch_sql_clause(branch: str | None, alias: str = "m") -> tuple[str, list[Any]]:
+    if branch is None:
+        return (
+            f" AND NOT EXISTS (SELECT 1 FROM json_each({alias}.tags) je"
+            " WHERE LOWER(CAST(je.value AS TEXT)) LIKE 'branch:%')",
+            [],
+        )
+    return (
+        f" AND (NOT EXISTS (SELECT 1 FROM json_each({alias}.tags) je"
+        " WHERE LOWER(CAST(je.value AS TEXT)) LIKE 'branch:%')"
+        f" OR EXISTS (SELECT 1 FROM json_each({alias}.tags) je"
+        " WHERE LOWER(CAST(je.value AS TEXT)) = ?))",
+        [f"branch:{branch}"],
+    )
+
+
+def _apply_branch_singleton_overrides(
+    details: list[tuple[str, BubbleItem, str | None]], branch: str
+) -> list[tuple[str, BubbleItem, str | None]]:
+    overridden: set[str] = set()
+    for _mid, item, _subj in details:
+        if branch in _row_branch_tags(item["tags"]):
+            lower_tags = {t.strip().lower() for t in item["tags"]}
+            for stag in _SINGLETON_BRANCH_TAGS:
+                if stag in lower_tags:
+                    overridden.add(stag)
+    if not overridden:
+        return details
+    out: list[tuple[str, BubbleItem, str | None]] = []
+    for entry in details:
+        _mid, item, _subj = entry
+        if branch in _row_branch_tags(item["tags"]):
+            out.append(entry)
+            continue
+        lower_tags = {t.strip().lower() for t in item["tags"]}
+        if overridden & lower_tags:
+            continue
+        out.append(entry)
+    return out
+
+
+def _apply_blocked_by_readiness(
+    candidates: list[tuple[str, BubbleItem, str | None]],
+    details: list[tuple[str, BubbleItem, str | None]],
+) -> tuple[list[tuple[str, BubbleItem, str | None]], set[str]]:
+    has_blocked_tag = any(
+        t.strip().lower().startswith("blocked-by:")
+        for _mid, item, _subj in details
+        for t in item["tags"]
+    )
+    if not has_blocked_tag:
+        return details, set()
+    blocker_targets: set[str] = set()
+    step_owners: dict[str, set[str]] = {}
+    for mid, item, subject in candidates:
+        lower_tags = [t.strip().lower() for t in item["tags"]]
+        tag_set = set(lower_tags)
+        if "blocker" in tag_set:
+            blocker_targets.add(mid[:8].lower())
+            if subject and str(subject).strip():
+                blocker_targets.add(" ".join(str(subject).strip().lower().split()))
+            for t in lower_tags:
+                if t.startswith("blocker:") and t[8:]:
+                    blocker_targets.add(t[8:])
+                elif t.startswith("step:") and t[5:]:
+                    blocker_targets.add(t[5:])
+        if "next-step" in tag_set:
+            for t in lower_tags:
+                if t.startswith("step:") and t[5:]:
+                    step_owners.setdefault(t[5:], set()).add(mid)
+    blocked_ids: set[str] = set()
+    for mid, item, _subject in details:
+        lower_tags = [t.strip().lower() for t in item["tags"]]
+        if "next-step" not in lower_tags:
+            continue
+        for t in lower_tags:
+            if not t.startswith("blocked-by:") or not t[11:]:
+                continue
+            target = t[11:]
+            if target in blocker_targets or bool(step_owners.get(target, set()) - {mid}):
+                blocked_ids.add(mid)
+                break
+    if not blocked_ids:
+        return details, set()
+    unblocked = [entry for entry in details if entry[0] not in blocked_ids]
+    blocked = [entry for entry in details if entry[0] in blocked_ids]
+    return [*unblocked, *blocked], blocked_ids
 
 
 
@@ -84,9 +216,8 @@ class StoreBubblesMixin(_StoreMixinHost):
         not fit makes the status partial and the follow-up name a focused
         lookup.
         """
-        validated = parse_project(project)
-        if validated is None:
-            raise ScopeError("bubble needs a project.")
+        base_project, branch = split_project_branch(project)
+        full_project = base_project if branch is None else f"{base_project}@{branch}"
         topic = "" if topic is None else str(topic)
         size = clamp_budget(budget)
         if "brief" in denied or {"recall", "decisions"} <= set(denied):
@@ -107,10 +238,10 @@ class StoreBubblesMixin(_StoreMixinHost):
                 if snapshot:
                     self._conn.execute("BEGIN")
                 try:
-                    with call_scope(validated, None):
+                    with call_scope(base_project, None):
                         return self._bubble_locked(
-                            validated, topic.strip(), size, qvec, viewer, client_id, denied, since,
-                            vec_snap=vec_snap,
+                            base_project, topic.strip(), size, qvec, viewer, client_id, denied, since,
+                            vec_snap=vec_snap, branch=branch, cursor_project=full_project,
                         )
                 finally:
                     if snapshot:
@@ -133,7 +264,10 @@ class StoreBubblesMixin(_StoreMixinHost):
         since: str | None = None,
         *,
         vec_snap: VectorSnapshot | None = None,
+        branch: str | None = None,
+        cursor_project: str | None = None,
     ) -> BubbleV1:
+        full_project = cursor_project or project
         projects = _projects_of(client_id)
         if projects is not None and project not in projects:
             allowed = ", ".join(sorted(projects)) or "none"
@@ -174,16 +308,17 @@ class StoreBubblesMixin(_StoreMixinHost):
         # two calls above), normal sensitivity, current expiry, and only a
         # project row of this project, a permitted owning-team owner rule or
         # decision, or a shared owner rule or decision.
+        branch_sql, branch_params = _branch_sql_clause(branch, "m")
         eligible_sql = (
             " AND m.sensitivity = 'normal'"
             " AND ((m.scope = 'shared' AND m.provenance = 'owner_words'"
             " AND m.kind IN ('rule', 'decision') AND COALESCE(m.note, 0) = 0)"
             f"{team_clause}"
-            " OR (m.scope = 'project' AND m.scope_key = ?))"
+            f" OR (m.scope = 'project' AND m.scope_key = ?{branch_sql}))"
             " AND (m.expires_at IS NULL OR m.expires_at > ?)"
         )
         base_where = f"{active}{visible_sql}{eligible_sql}"
-        base_params: list[Any] = [*visible_params, *team_params, project, now]
+        base_params: list[Any] = [*visible_params, *team_params, project, *branch_params, now]
         incoming_where = ""
         incoming_params: list[Any] = []
         if foreign_permitted:
@@ -199,10 +334,11 @@ class StoreBubblesMixin(_StoreMixinHost):
                 marks = ",".join("?" for _ in (other_allowed or ()))
                 foreign_scope_sql = f" AND m.scope = 'project' AND m.scope_key IN ({marks})"
                 foreign_scope_params = list(other_allowed or ())
+            no_branch_sql, _no_branch_params = _branch_sql_clause(None, "m")
             incoming_where = (
                 f"{active}{sens_sql} AND m.sensitivity = 'normal'"
                 " AND (m.expires_at IS NULL OR m.expires_at > ?)"
-                f"{foreign_scope_sql}"
+                f"{foreign_scope_sql}{no_branch_sql}"
                 " AND EXISTS (SELECT 1 FROM json_each(m.tags) je"
                 " WHERE LOWER(CAST(je.value AS TEXT)) = ?)"
             )
@@ -273,12 +409,13 @@ class StoreBubblesMixin(_StoreMixinHost):
                 *shared_rows[:_BUBBLE_CORE_LIMIT],
             ):
                 mid = row["id"]
-                norm = normalize_content(row["content"])
+                prow = _plain_row(row)
+                norm = normalize_content(prow["content"])
                 if mid in seen_core_ids or norm in seen:
                     continue
                 seen_core_ids.add(mid)
                 seen.add(norm)
-                core.append((mid, item_from_row(row), row["subject"]))
+                core.append((mid, item_from_row(prow), row["subject"]))
 
         seen_ids = {mid for mid, _item, _s in core}
         seen_content = {normalize_content(item["text"]) for _mid, item, _s in core}
@@ -298,10 +435,11 @@ class StoreBubblesMixin(_StoreMixinHost):
                 # any ranking or statistic. Denied decisions are kept
                 # out of the predicate, so they cannot move the ranking.
                 detail_sql = (
-                    " AND m.scope = 'project' AND m.scope_key = ? AND m.sensitivity = 'normal'"
+                    f" AND m.scope = 'project' AND m.scope_key = ?{branch_sql}"
+                    " AND m.sensitivity = 'normal'"
                     " AND (m.expires_at IS NULL OR m.expires_at > ?)"
                 )
-                detail_params: list[Any] = [project, now]
+                detail_params: list[Any] = [project, *branch_params, now]
                 if "decisions" in denied:
                     detail_sql += (
                         " AND NOT (m.provenance = 'owner_words'"
@@ -347,9 +485,11 @@ class StoreBubblesMixin(_StoreMixinHost):
                 for target in sorted(linked_targets)[:_BUBBLE_OVERLAP_PROJECTS_MAX]:
                     with call_scope(target, None):
                         target_vis_sql, target_vis_params = self._visible_clause(viewer, client_id)
+                    no_branch_sql, _no_branch_params = _branch_sql_clause(None, "m")
                     target_where = (
                         f"{active}{target_vis_sql} AND m.sensitivity = 'normal'"
                         " AND m.scope = 'project' AND m.scope_key = ?"
+                        f"{no_branch_sql}"
                         " AND (m.expires_at IS NULL OR m.expires_at > ?)"
                     )
                     if "decisions" in denied:
@@ -390,13 +530,55 @@ class StoreBubblesMixin(_StoreMixinHost):
                 seen_ids.add(mid)
                 seen_content.add(normalize_content(item["text"]))
                 details.append((mid, item, subject))
+            if branch is not None:
+                details = _apply_branch_singleton_overrides(details, branch)
             incomplete = incomplete or tag_full
+
+            if topic:
+                pb_core, pb_details, demoted_pb = self._bubble_matching_playbooks(
+                    project,
+                    topic,
+                    active,
+                    visible_sql,
+                    visible_params,
+                    branch_sql,
+                    branch_params,
+                    now,
+                    denied,
+                )
+                if demoted_pb:
+                    details = [d for d in details if d[0] not in demoted_pb]
+                    seen_ids -= demoted_pb
+                for entry in pb_core:
+                    mid, item, _subj = entry
+                    norm = normalize_content(item["text"])
+                    if mid in seen_ids or norm in seen_content:
+                        continue
+                    seen_ids.add(mid)
+                    seen_content.add(norm)
+                    core.insert(0, entry)
+                if pb_details:
+                    promoted_pb: list[tuple[str, BubbleItem, str | None]] = []
+                    for entry in pb_details:
+                        mid, item, _subj = entry
+                        norm = normalize_content(item["text"])
+                        if mid in seen_ids:
+                            details = [d for d in details if d[0] != mid]
+                            promoted_pb.append(entry)
+                        elif norm not in seen_content:
+                            seen_ids.add(mid)
+                            seen_content.add(norm)
+                            promoted_pb.append(entry)
+                    if promoted_pb:
+                        details = [*promoted_pb, *details]
 
         candidates = [*core, *details]
         conflict_candidates = candidates
         if sentinel is not None and sentinel[0] not in seen_ids:
             conflict_candidates = [*candidates, sentinel]
         unresolved, has_review_card = self._bubble_unresolved(conflict_candidates, denied)
+        details, blocked_ids = _apply_blocked_by_readiness(candidates, details)
+        unresolved = unresolved | blocked_ids
         details = prune_stale_next_steps(details, unresolved)
         packed = pack_bubble(
             [(mid, item) for mid, item, _s in core],
@@ -405,7 +587,7 @@ class StoreBubblesMixin(_StoreMixinHost):
             incomplete=incomplete,
             has_candidates=bool(candidates),
             unresolved_ids=unresolved,
-            project=project,
+            project=full_project,
             topic=topic,
             denied=denied,
             limited_by_denial=limited_by_denial,
@@ -416,6 +598,68 @@ class StoreBubblesMixin(_StoreMixinHost):
         if want is not None and packed["cursor"] and want == packed["cursor"]:
             return unchanged_bubble(packed)
         return packed
+
+    def _bubble_matching_playbooks(
+        self,
+        project: str,
+        topic: str,
+        active: str,
+        visible_sql: str,
+        visible_params: list[Any],
+        branch_sql: str,
+        branch_params: list[Any],
+        now: str,
+        denied: frozenset[str],
+    ) -> tuple[
+        list[tuple[str, BubbleItem, str | None]],
+        list[tuple[str, BubbleItem, str | None]],
+        set[str],
+    ]:
+        rows = self._conn.execute(
+            f"SELECT m.* FROM memories m WHERE {active}{visible_sql}"
+            " AND m.sensitivity = 'normal'"
+            " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+            " AND EXISTS (SELECT 1 FROM json_each(m.tags) je"
+            " WHERE LOWER(CAST(je.value AS TEXT)) = 'playbook')"
+            " AND ((m.scope = 'project' AND m.scope_key = ?)"
+            " OR (m.scope = 'shared' AND EXISTS (SELECT 1 FROM json_each(m.tags) je"
+            " WHERE LOWER(CAST(je.value AS TEXT)) = ?)))"
+            f"{branch_sql}",
+            (*visible_params, now, project, f"applies-to-{project}", *branch_params),
+        ).fetchall()
+        if not rows:
+            return [], [], set()
+        stats = playbook_feedback_stats(self, [str(r["id"]) for r in rows])
+        matched: list[tuple[float, Any, BubbleItem]] = []
+        demoted_ids: set[str] = set()
+        for row in rows:
+            mid = str(row["id"])
+            fb = stats.get(mid, {"right": 0, "wrong": 0, "win_rate": 0.5})
+            if int(fb["wrong"]) > int(fb["right"]) + 1:
+                demoted_ids.add(mid)
+                continue
+            prow = _plain_row(row)
+            pb = parse_playbook(prow)
+            lex = playbook_lexical_score(topic, pb)
+            if lex <= 0.0:
+                continue
+            matched.append((lex * float(fb["win_rate"]), prow, item_from_row(prow)))
+        matched.sort(key=lambda t: (-t[0], str(t[1]["id"])))
+        pb_core: list[tuple[str, BubbleItem, str | None]] = []
+        pb_details: list[tuple[str, BubbleItem, str | None]] = []
+        for _score, row, item in matched:
+            is_owner_gov = (
+                row["provenance"] == "owner_words"
+                and row["kind"] in ("rule", "decision")
+                and not row["note"]
+            )
+            entry = (str(row["id"]), item, row["subject"])
+            if is_owner_gov:
+                if "decisions" not in denied:
+                    pb_core.append(entry)
+            else:
+                pb_details.append(entry)
+        return pb_core, pb_details, demoted_ids
 
     def _bubble_tagged(
         self, where: str, params: list[Any], *, require_priority_tag: bool = True
@@ -435,7 +679,7 @@ class StoreBubblesMixin(_StoreMixinHost):
             f" ORDER BY {order}, m.created_at DESC, m.rowid ASC LIMIT ?",
             query_params,
         ).fetchall()
-        return [(r["id"], item_from_row(r), r["subject"]) for r in rows[:_BUBBLE_TAG_LIMIT]], len(rows) > _BUBBLE_TAG_LIMIT
+        return [(r["id"], item_from_row(_plain_row(r)), r["subject"]) for r in rows[:_BUBBLE_TAG_LIMIT]], len(rows) > _BUBBLE_TAG_LIMIT
 
     def _bubble_unresolved(
         self, candidates: list[tuple[str, BubbleItem, str | None]], denied: frozenset[str]
@@ -488,3 +732,244 @@ class StoreBubblesMixin(_StoreMixinHost):
                     if differing_types(item_a["text"], item_b["text"]):
                         unresolved.update((mid_a, mid_b))
         return unresolved, has_review_card
+
+
+def promote_branch(
+    store: Any,
+    *,
+    project: str,
+    branch: str,
+    source_bot: str,
+    client_id: str = "fleet",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Promote active visible `branch:<branch>` rows in `project` into base project scope."""
+    if getattr(store, "db_path", None) is None and callable(getattr(store, "promote_branch", None)):
+        return dict(
+            store.promote_branch(
+                project=project,
+                branch=branch,
+                source_bot=source_bot,
+                client_id=client_id,
+                dry_run=dry_run,
+            )
+        )
+
+    from recallkeeper_mcp.bots import require_bot
+    from recallkeeper_mcp.receipts import new_key, utc_now
+
+    base_project, parsed_branch = split_project_branch(f"{project}@{branch}")
+    assert parsed_branch is not None
+    bot = require_bot(source_bot)
+    projects = _projects_of(client_id)
+    if projects is not None and base_project not in projects:
+        allowed = ", ".join(sorted(projects)) or "none"
+        raise ValueError(
+            f"Token client {client_id!r} may not use project {base_project!r}; "
+            f"allowed projects: {allowed}."
+        )
+    branch_tag = f"branch:{parsed_branch}"
+
+    def _collect() -> tuple[list[Any], list[tuple[Any, list[str], set[str]]], list[Any], list[str]]:
+        now_iso = utc_now()
+        with call_scope(base_project, None):
+            visible_sql, visible_params = store._visible_clause(bot, client_id)
+        rows = store._conn.execute(
+            "SELECT m.* FROM memories m"
+            " WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+            " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+            f" AND m.scope = 'project' AND m.scope_key = ?{visible_sql}"
+            " AND EXISTS (SELECT 1 FROM json_each(m.tags) je"
+            " WHERE LOWER(CAST(je.value AS TEXT)) = ?)"
+            " ORDER BY m.created_at ASC, m.rowid ASC",
+            (now_iso, base_project, *visible_params, branch_tag),
+        ).fetchall()
+        plan: list[tuple[Any, list[str], set[str]]] = []
+        skipped_held: list[str] = []
+        singletons: set[str] = set()
+        for row in rows:
+            if row["legal_hold"]:
+                skipped_held.append(str(row["id"]))
+                continue
+            try:
+                raw_tags = json.loads(row["tags"] or "[]")
+            except ValueError:
+                raw_tags = []
+            new_tags = [str(t) for t in raw_tags if str(t).strip().lower() != branch_tag]
+            hit_singletons = {
+                str(t).strip().lower() for t in new_tags if str(t).strip().lower() in _PROMOTE_SINGLETON_TAGS
+            }
+            singletons |= hit_singletons
+            plan.append((row, new_tags, hit_singletons))
+
+        base_rows: list[Any] = []
+        if singletons:
+            marks = ",".join("?" * len(singletons))
+            with call_scope(base_project, None):
+                bvis_sql, bvis_params = store._visible_clause(bot, client_id)
+            candidates = store._conn.execute(
+                "SELECT m.* FROM memories m"
+                " WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+                " AND (m.expires_at IS NULL OR m.expires_at > ?)"
+                f" AND m.scope = 'project' AND m.scope_key = ?{bvis_sql}"
+                " AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) je"
+                " WHERE LOWER(CAST(je.value AS TEXT)) LIKE 'branch:%')"
+                " AND EXISTS (SELECT 1 FROM json_each(m.tags) je"
+                f" WHERE LOWER(CAST(je.value AS TEXT)) IN ({marks}))"
+                " ORDER BY m.created_at ASC, m.rowid ASC",
+                (now_iso, base_project, *bvis_params, *sorted(singletons)),
+            ).fetchall()
+            for crow in candidates:
+                if crow["legal_hold"]:
+                    skipped_held.append(str(crow["id"]))
+                else:
+                    base_rows.append(crow)
+        return rows, plan, base_rows, skipped_held
+
+    with store._read_scope():
+        _rows, plan, base_rows, skipped_held = _collect()
+
+    if dry_run:
+        return {
+            "project": base_project,
+            "branch": parsed_branch,
+            "dry_run": True,
+            "promoted": len(plan),
+            "superseded_base": len(base_rows),
+            "skipped_legal_hold": skipped_held,
+            "items": [
+                {"old_id": str(row["id"]), "new_id": None, "tags": new_tags}
+                for row, new_tags, _s in plan
+            ],
+            "receipt_key": None,
+        }
+
+    if not plan:
+        return {
+            "project": base_project,
+            "branch": parsed_branch,
+            "dry_run": False,
+            "promoted": 0,
+            "superseded_base": 0,
+            "skipped_legal_hold": skipped_held,
+            "items": [],
+            "receipt_key": None,
+        }
+
+    vectors = {
+        str(row["id"]): store._embed_foreground(str(_plain_row(row)["content"]))
+        for row, _nt, _s in plan
+    }
+    promoted_items: list[dict[str, Any]] = []
+    superseded_base_ids: list[str] = []
+    with store._hold_write_lock():
+        with store._write_transaction():
+            _rows, plan, base_rows, skipped_held = _collect()
+            if not plan:
+                return {
+                    "project": base_project,
+                    "branch": parsed_branch,
+                    "dry_run": False,
+                    "promoted": 0,
+                    "superseded_base": 0,
+                    "skipped_legal_hold": skipped_held,
+                    "items": [],
+                    "receipt_key": None,
+                }
+            new_by_singleton: dict[str, str] = {}
+            memory_ids: list[str] = []
+            for row, new_tags, hit_singletons in plan:
+                old_id = str(row["id"])
+                use_kind = "note" if row["note"] else str(row["kind"])
+                vec = vectors.get(old_id)
+                # Hide old_id only within this atomic transaction so identical
+                # text promotes to a new base row instead of self-deduping back
+                # onto the branch row; line 1097 still calls _mark_superseded.
+                store._conn.execute(
+                    "UPDATE memories SET hidden_by = ? WHERE id = ? AND hidden_by IS NULL",
+                    (old_id, old_id),
+                )
+                try:
+                    out = store._remember_detailed_in_tx(
+                        str(_plain_row(row)["content"]),
+                        use_kind,
+                        bot,
+                        tags=new_tags,
+                        subject=row["subject"],
+                        provenance=row["provenance"],
+                        source_ref=row["source_ref"],
+                        sensitivity=row["sensitivity"],
+                        supersedes_id=old_id,
+                        client_id=client_id,
+                        skip_secret_check=True,
+                        inherit_entities_from=old_id,
+                        vector=vec,
+                        write_scope=WriteScope("project", base_project, row["expires_at"]),
+                        principal=row["principal"],
+                        valid_from=row_get(row, "valid_from"),
+                        valid_until=row_get(row, "valid_until"),
+                    )
+                finally:
+                    store._conn.execute(
+                        "UPDATE memories SET hidden_by = NULL WHERE id = ? AND hidden_by = ?",
+                        (old_id, old_id),
+                    )
+                new_id = str(out["id"])
+                for stag in hit_singletons:
+                    new_by_singleton[stag] = new_id
+                promoted_items.append({"old_id": old_id, "new_id": new_id, "tags": new_tags})
+                memory_ids.extend([old_id, new_id])
+
+            for crow in base_rows:
+                base_id = str(crow["id"])
+                try:
+                    ctags = {str(t).strip().lower() for t in json.loads(crow["tags"] or "[]")}
+                except ValueError:
+                    ctags = set()
+                successor = next(
+                    (new_by_singleton[s] for s in _PROMOTE_SINGLETON_TAGS if s in ctags and s in new_by_singleton),
+                    None,
+                )
+                if successor is None or successor == base_id:
+                    continue
+                cur = store._conn.execute(
+                    "UPDATE memories SET superseded_by = ? "
+                    "WHERE id = ? AND forgotten_at IS NULL AND superseded_by IS NULL AND legal_hold = 0",
+                    (successor, base_id),
+                )
+                if cur.rowcount == 1:
+                    superseded_base_ids.append(base_id)
+                    memory_ids.append(base_id)
+
+            ids_json = json.dumps(sorted(set(memory_ids)))
+            ref_obj = {
+                "project": base_project,
+                "branch": parsed_branch,
+                "promoted": promoted_items,
+                "superseded_base": superseded_base_ids,
+            }
+            ref_json = json.dumps(ref_obj, sort_keys=True)
+            receipt_key = new_key(f"receipt\x00branch_promoted\x00{ids_json}\x00{ref_json}")
+            store._conn.execute(
+                "INSERT INTO auto_changes (key, created_at, kind, description, memory_ids, ref, actor) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    receipt_key,
+                    utc_now(),
+                    "branch_promoted",
+                    f"Promoted {len(promoted_items)} note(s) from branch '{parsed_branch}' into project '{base_project}'.",
+                    ids_json,
+                    ref_json,
+                    bot,
+                ),
+            )
+    return {
+        "project": base_project,
+        "branch": parsed_branch,
+        "dry_run": False,
+        "promoted": len(promoted_items),
+        "superseded_base": len(superseded_base_ids),
+        "skipped_legal_hold": skipped_held,
+        "items": promoted_items,
+        "receipt_key": receipt_key,
+    }

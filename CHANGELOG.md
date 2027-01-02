@@ -5,6 +5,111 @@ sees differently.
 
 ## Unreleased
 
+## 1.2.0 - 2027-01-02
+
+### Lifecycle hooks, MCP resources/prompts, bi-temporal entity graph, playbooks, dream consolidation, at-rest encryption, and signed bundles
+
+**What and why.**
+Delivered four local feature waves on `feat/v1.2.0-market-leader` with zero breaking
+changes: the 6-tool `core` MCP contract remains `8995` bytes (`< 9,000`),
+`server_instructions` remains `450` words, mandatory dependencies stay unchanged (`0`
+new), and the console `_CSP` remains strict zero-JS.
+
+- **Wave 1 (`105ded8`): agent lifecycle hooks, MCP resources/prompts, and vault export.**
+  - Added `recallkeeper hooks install|uninstall|status|run` (`hooks.py`, `cli.py`) for
+    `claude-code`, `gemini-cli`, `cursor`, and `codex` with symlink refusal, atomic
+    writes, preserved user hooks, delta-cursored `session-start`, and pre-truncation DLP
+    screening on `pre-compact` / `stop` (`bot_inferred` checkpoints only).
+  - Added policy-gated MCP Resources and Prompts (`mcp_resources.py`, `+3/-0` hook in
+    `server.py`): `recallkeeper://brief`, `recallkeeper://rules`, `recallkeeper://cards`,
+    `recallkeeper://bubble/{project}`, `recallkeeper://entity/{slug}`, and prompts
+    `catchup`, `handoff`, `review-cards`, and `record-decision`, enforcing `enforce_write`
+    on mutator prompts, honest `review-cards` scope headers, and closing-tag fence
+    neutralization.
+  - Added deterministic `sync-vault --export` (`vault_sync.py`) excluding `hidden_by`,
+    `session`, `team`, `private`, and non-`normal` rows unless explicitly requested.
+
+- **Wave 2 (`1b4ee09`): bi-temporal validity, entity relation graph, reranker, and benchmark suite.**
+  - Added additive SQLite migration `v12` (`bitemporal_entity_graph` in `migrations.py`)
+    with `valid_from` / `valid_until` on `memories` and the `entity_relations` table,
+    matching Postgres DDL and `v12 -> v11` rollback restoring exact `v11` DDL.
+  - Added `entity_graph.py` (`extract_validity_from_tags`, `is_valid_at`,
+    `is_currently_expired_validity`, `StoreGraphMixin`), `AsOfCue` / `as_of_cue()` in
+    `cues.py`, opt-in offline/cross-encoder `rerank_candidates()` in `embeddings.py`,
+    bi-temporal `as_of` filtering and 1-2 hop visibility-gated graph boosting across
+    SQLite (`store_search.py`) and Postgres (`postgres_backend.py`, `postgres_ops.py`),
+    `ask(today=...)` clock threading and `related` temporal filtering, JSONL `v2`
+    relation round-tripping with ID remapping, and WAL autocommit safety guards in
+    `store_fts.py` (`_bm25_idf`, `_phrase_tf`, `_fts_sizes`).
+  - Added the reproducible 4-track benchmark harness (`benchmarks.py`,
+    `scripts/run_benchmarks.py`) covering `locomo_multihop`, `longmemeval_temporal`,
+    `owasp_asi06_security`, and `performance_tco`, and updated 7 legacy `v11`/PG-cursor
+    tests for schema `v12` and `entity_relations`.
+
+- **Wave 3 (`c2632ab`): procedural playbooks, branch overlays, and opt-in sleep-time dream consolidator.**
+  - Added `playbooks.py` (standard memories tagged `playbook`, `playbook:<slug>`,
+    `trigger:<trigger>`, ranked by feedback win rate across SQLite and Postgres),
+    `project@branch` overlay isolation (`bubbles.py`, `store_bubbles.py`, `store.py`,
+    `postgres_backend.py`, `postgres_ops.py`, scoping both exact-dup `content_hash` and
+    singleton tags by exact `branch:*` tag set), `blocked-by:<target>` task readiness
+    ordering, and `promote_branch` with undoable receipts.
+  - Added opt-in `dream.py` (wired behind default-off `RECALLKEEPER_DREAM=1` in
+    `scheduler.py`) for scoped near-duplicate flagging, co-occurrence `related_to`
+    discovery, and DLP/tombstone-checked `bot_inferred` playbook drafts (never mutating
+    `owner_words` rows).
+  - Added `recallkeeper://playbooks`, `recallkeeper://playbooks/{project}`, and
+    `recallkeeper://graph/{slug}` in `mcp_resources.py`; added CLI `playbook`,
+    `branch-promote`, `dream`, `graph neighbors`, and `benchmark` commands; cleaned up
+    `benchmarks.py` wording and policy restoration.
+
+- **Wave 4 (`e3cda09`): optional `AES-256-GCM` at-rest encryption and signed memory bundles.**
+  - Added `crypto_at_rest.py` (`Keyring`, `load_keyring`, `generate_key_file`,
+    `add_rotation_key`, `encrypt_content`, `decrypt_content` with `rkenc:v1:<kid>:...`
+    format, strict base64url envelope checks, row-bound AAD, symlink and `0o600`
+    enforcement) and `bundles.py` (`Ed25519` and `HMAC-SHA256` `.rkbundle` export,
+    verify, and import with pre-write DLP across memories and entities, strict scope
+    validation, `owner_words` downgrade, and entity-relation remapping).
+  - Integrated transparent encrypt-on-write and decrypt-on-read across SQLite and
+    Postgres (`store.py` reduced to `1879` lines, `store_maintenance.py`,
+    `store_search.py`, `store_bubbles.py`, `jsonl_io.py`, `vault_sync.py`, `cards.py`,
+    `ask.py`, `audit.py`, `summaries.py`, `owner_updates.py`, `postgres_backend.py`,
+    `postgres_ops.py`) with in-memory keyword fallback and `rotate_encryption_key()`,
+    plus CLI `keygen-encryption`, `rotate-key`, and `bundle keygen|export|verify|import`.
+
+- **Wave 5 (`90d8dd1`): NIST FIPS 203/204 hybrid post-quantum cryptography and CNSA 2.0 standard.**
+  - Added `pqc_status()` in `crypto_at_rest.py` and CLI `recallkeeper crypto-status [--json]`
+    reporting live `AES-256-GCM`, `HKDF-SHA-384`, `ML-DSA-87`, `ML-KEM-1024`, and OpenSSL
+    readiness with zero new dependencies.
+  - Made `hybrid-mldsa87-ed25519` signing and `hybrid-mlkem1024-x25519` KEM encryption the
+    default in `bundles.py` (alongside pure CNSA 2.0 `mldsa87` / `mlkem1024`, legacy
+    `ed25519`, and `hmac-sha256`), using Encrypt-then-Sign `.rkbundle` envelopes,
+    `HKDF-SHA-384`, dual `payload_sha384` / `payload_sha256` manifest digests (requiring
+    `payload_sha384` for PQC algorithms), and `--algorithm` / `--kem-private` /
+    `--kem-public` / `--kem-algorithm` / `--encrypt-to` / `--decrypt-key` CLI flags.
+  - Extended `oidc_auth.py` with `ML-DSA-65` and `ML-DSA-87` JWT verification using
+    `kty="AKP"` JWKs (strict base64url `pub`, exact lengths `1952` / `2592`).
+  - Added PQC red-team checks to `benchmarks.py` (`15/15`, `pqc=True`) and added live
+    `pgvector` v1.2.0 coverage in `tests/test_v100_postgres_live.py` (with `entity_relations`
+    truncation, `call_scope` wrapping, and `backs_up` relation import verification).
+
+**Files.** New modules (`hooks.py`, `mcp_resources.py`, `benchmarks.py`,
+`entity_graph.py`, `playbooks.py`, `dream.py`, `crypto_at_rest.py`, `bundles.py`),
+`scripts/run_benchmarks.py`, updated core/storage/search/bubble/CLI/maintenance/OIDC
+modules, packaging pins (`pyproject.toml`, `src/recallkeeper_mcp/__init__.py`, `uv.lock`,
+`deploy/helm/recallkeeper/Chart.yaml`, `docker-compose.yml`), docs (`README.md`,
+`docs/enterprise.md`, `CHANGELOG.md`), updated legacy tests, and `tests/test_v120_*.py`.
+
+**Tests and risks.** Added comprehensive `tests/test_v120_wave{1,2,3,4}_*.py` and
+`tests/test_v120_wave5_pqc.py` suites and verified with `ruff`, 3-OS `mypy`, `uv build`,
+full `pytest`, `eval_bubbles.py`, `eval_bubbles_llm.py --provider dry-run --tier all`, and
+`scripts/run_benchmarks.py`. Migration `v12` is additive and rolls back cleanly to exact
+`v11` DDL. All new optional features (`RERANK`, `DREAM`, `ENCRYPTION_KEY_FILE`) remain
+off until enabled.
+
+**Bot-visible behavior.** Default 6-tool `core` MCP schemas (`8995` bytes) and
+`server_instructions` (`450` words) are unchanged. MCP Resources (4 static, 4 templates)
+and Prompts (4) are newly available behind existing caller policy and toolset checks.
+
 ## 1.1.0
 
 ### Local Markdown and Obsidian vault sync (`sync-vault`) and `/console/connect` client onboarding

@@ -265,12 +265,14 @@ def test_migration_10_round_trip(tmp_data: Path, disabled_embeddings: EmbeddingS
     try:
         conn = store._conn
         shared = store.remember("The ladder is in the garage", "fact", "pike")
+        rollback_migration(conn, 12)
         rollback_migration(conn, 11)
         rollback_migration(conn, 10)
         v9_schema = sorted(r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"))
         migrations.apply_migrations(conn, db)
-        assert applied_versions(conn)[-1] == 11
+        assert applied_versions(conn)[-1] == 12
         mine = _remember(store, "Pike keeps a spare ladder key", "pike", PRIVATE)
+        rollback_migration(conn, 12)
         rollback_migration(conn, 11)
         rollback_migration(conn, 10)
         assert applied_versions(conn)[-1] == 9
@@ -415,6 +417,7 @@ def test_a_v9_file_opens_with_every_row_shared(tmp_data: Path, disabled_embeddin
     db = tmp_data / "v9.db"
     store = MemoryStore(db, disabled_embeddings)
     ids = [store.remember(f"Fact number {n} about the shed", "fact", "pike") for n in range(3)]
+    rollback_migration(store._conn, 12)
     rollback_migration(store._conn, 11)
     rollback_migration(store._conn, 10)
     store.close()
@@ -423,7 +426,7 @@ def test_a_v9_file_opens_with_every_row_shared(tmp_data: Path, disabled_embeddin
     conn.close()
     reopened = MemoryStore(db, disabled_embeddings)
     try:
-        assert applied_versions(reopened._conn)[-1] == 11
+        assert applied_versions(reopened._conn)[-1] == 12
         assert set(_ids(reopened.recall("shed", viewer="otto"))) == set(ids)
     finally:
         reopened.close()
