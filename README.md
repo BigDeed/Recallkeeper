@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 1.0.0.
+Version 1.1.0.
 
 ## Quick start (any OS, about a minute)
 
@@ -66,9 +66,12 @@ Choose the client and, if you want the other transport, say so:
 
 ```bash
 uv run recallkeeper init --client generic      # default: the mcpServers block most clients read
-uv run recallkeeper init --client claude       # Claude Desktop or Claude Code
+uv run recallkeeper init --client claude       # Claude Desktop
+uv run recallkeeper init --client claude-code  # .mcp.json or ~/.claude.json shape
 uv run recallkeeper init --client codex        # ~/.codex/config.toml shape
 uv run recallkeeper init --client cursor       # .cursor/mcp.json shape
+uv run recallkeeper init --client gemini-cli   # ~/.gemini/settings.json httpUrl/stdio shape
+uv run recallkeeper init --client vscode       # .vscode/mcp.json servers shape
 uv run recallkeeper init --client antigravity  # ~/.gemini/antigravity/mcp_config.json shape
 uv run recallkeeper init --client windsurf     # ~/.codeium/windsurf/mcp_config.json shape
 uv run recallkeeper init --client zed          # Zed settings.json context_servers shape
@@ -590,6 +593,8 @@ recallkeeper purge <uuid>                 # hard delete (admin)
 recallkeeper audit                        # contradiction and stale audit (flags only)
 recallkeeper ingest notes.md --source-bot assistant [--dry-run] [--all-bullets]
 recallkeeper ingest-inbox [--dir DIR] [--dry-run] [--no-upkeep]
+recallkeeper sync-vault PATH [--project NAME | --team SLUG] [--include PAT]... [--exclude PAT]... [--approve-owner] [--no-prune] [--watch SECONDS] [--dry-run] [--json]
+                                          # incremental Markdown / Obsidian vault sync
 recallkeeper upkeep [--preview]           # the nightly upkeep now (or dry-run preview without writing)
 recallkeeper rejected list                # values the owner called wrong (ids and keys only)
 recallkeeper rejected remove <id>         # lift one, with a receipt
@@ -650,11 +655,18 @@ Tested client surfaces:
 
 | Client | How it connects | Config from `init --client` |
 |--------|-----------------|------------------------------|
-| Claude Desktop / Claude Code | stdio: `mcpServers` entry with `command` and `args` | `claude` |
+| Claude Desktop | stdio: `mcpServers` entry with `command` and `args` | `claude` |
+| Claude Code | stdio or HTTP: `.mcp.json` / `~/.claude.json` `mcpServers` entry | `claude-code` |
 | Codex | stdio: `[mcp_servers.recallkeeper]` with `command` and `args` | `codex` |
 | Cursor | stdio: `.cursor/mcp.json` with `command` and `args` | `cursor` |
+| Gemini CLI | stdio or HTTP: `~/.gemini/settings.json` (`httpUrl` over HTTP) | `gemini-cli` |
+| VS Code | stdio or HTTP: `.vscode/mcp.json` (`servers` entry) | `vscode` |
 | Anything else MCP | stdio: the same `mcpServers` block | `generic` |
 | Grok Bot, or any remote agent | streamable HTTP at `/mcp` with a Bearer header | `grok-bot` |
+
+When the governance console is enabled (`RECALLKEEPER_CONSOLE=1`), `/console/connect` also renders
+one-click copyable HTTP and stdio client config snippets (with placeholder tokens on `GET`) and,
+for authorized unrestricted admin callers, can mint a scoped token once over `POST`.
 
 Add `--transport http` to get the URL and header form for any of them, or `--transport stdio`
 for the command form.
@@ -943,11 +955,14 @@ additive SQLite schema `v11`):
   `access_audit_log` (`recallkeeper audit-log`), strict `legal-hold` enforcement, retention
   policies, and complete `purge-subject` erasure.
 - Wired OIDC SSO and CI workload JWT authentication, built-in `/console` governance UI
-  (`RECALLKEEPER_CONSOLE=1`, scoped audit view and pre-auth CSRF), SSRF-hardened Slack/Teams
-  review-card webhooks, `recallkeeper sync-repo` (also packaged as the reusable
-  `BigDeed/Recallkeeper@v1` composite GitHub Action in `action.yml`), and full 26-tool
-  Postgres + `pgvector` support (`RECALLKEEPER_DATABASE_URL`) with connection pooling,
-  shared OAuth and rate-limit stores, and a live `pgvector/pgvector:pg16` CI job.
+  (`RECALLKEEPER_CONSOLE=1`, scoped audit view, pre-auth CSRF, and `/console/connect`
+  one-click client config snippets with privileged scoped token minting), SSRF-hardened
+  Slack/Teams review-card webhooks, `recallkeeper sync-vault` (incremental local Markdown
+  and Obsidian vault sync with `--watch` on SQLite and Postgres), `recallkeeper sync-repo`
+  (also packaged as the reusable `BigDeed/Recallkeeper@v1` composite GitHub Action in
+  `action.yml`), and full 26-tool Postgres + `pgvector` support (`RECALLKEEPER_DATABASE_URL`)
+  with connection pooling, shared OAuth and rate-limit stores, and a live
+  `pgvector/pgvector:pg16` CI job.
 
 See [docs/enterprise.md](docs/enterprise.md) for configuration details, migration v11
 rollback notes, Helm multi-replica setup, and CLI examples.

@@ -225,6 +225,17 @@ default; returns `404` when off):
 - `/console/receipts` (visible receipts with owner-level undo)
 - `/console/audit` (audit chain status and recent events for `fleet` or `admin`/`approver`
   callers with `stats` access)
+- `/console/connect` (zero-JS client onboarding page with current session access summary,
+  client/transport picker for all 11 supported clients including `claude-code`, `cursor`,
+  `gemini-cli`, and `vscode`, normalized `PUBLIC_URL` / `oauth_issuer` URL handling,
+  placeholder-only `<YOUR_BEARER_TOKEN>` snippets on `GET`, and CLI one-liners for
+  `claude-code` and `gemini-cli`)
+- `POST /console/connect/issue` (privileged one-shot scoped token minting, gated on
+  `tokens_dir` plus unscoped writable `admin`/`fleet` callers with `owner_words`,
+  `toolsets is None`, and no `tools_denied`; enforces CSRF, validates `bots` as a subset of
+  the caller's `allowed_bots`, triggers token reload, records a secret-free `token_issue`
+  audit event on SQLite and Postgres, and displays the newly minted token once with
+  `Cache-Control: no-store`)
 
 Console card answers and receipt undos record entries in `access_audit_log`.
 
@@ -235,6 +246,37 @@ and userinfo are rejected) to notify Slack, Microsoft Teams, or a generic JSON r
 after scheduled audits when pending review cards exist. Payloads contain only counts,
 known severity totals, a timestamp, and an optional `/console/cards` link (never memory
 text, entity names, or secrets).
+
+### Markdown and Obsidian vault sync (`recallkeeper sync-vault`)
+
+Sync a local Markdown or Obsidian vault into SQLite or PostgreSQL using incremental
+SHA-256 content checks, YAML frontmatter parsing, and secret screening:
+
+```bash
+recallkeeper sync-vault /path/to/vault --project notes --include Projects --exclude Archive
+recallkeeper sync-vault /path/to/vault --team platform --approve-owner --watch 2.0
+```
+
+- **Discovery and safety:** Walks sorted POSIX relative paths without following directory
+  symlinks, skips hidden dot-directories (`.obsidian`, `.trash`, `.git`, `.smart-env`,
+  `.vscode`), `node_modules`, and `__pycache__`, rejects non-ignored symlinked directories
+  or `.md` files, and caps vaults at 5,000 files. Supports repeatable `--include` and
+  `--exclude` dir-prefix or glob patterns.
+- **Obsidian parsing and chunking:** Parses scalar, inline-list, and indented YAML
+  frontmatter (`title`, `kind`, `status`, `date`/`event_date`, `sensitivity`, `subject`,
+  `tags`, `aliases`, `sync`/`recallkeeper`), strips `%%...%%` comment blocks outside code
+  fences, extracts inline `#hashtags` (always prefixed with `vault-sync`), validates `kind`,
+  dates, and sensitivity tiers, stores notes `<= 4000` characters atomically under
+  `vault:<path>`, and splits larger notes on `## ` headings. Opt-out (`sync: false`,
+  `recallkeeper: off`) and `archived`/retired notes retire existing rows while respecting
+  `legal_hold`.
+- **DLP, provenance, and scoped pruning:** Screens raw unstripped lines and fields with
+  `secrets_guard.check_no_secrets` on both normal and `--dry-run` runs without echoing
+  secrets or pruning prior valid rows for blocked files (including filenames containing
+  `#`). Grants `owner_words` provenance only with `--approve-owner` (alias
+  `--approve-decisions`) on `rule`, `decision`, and `preference` notes. Supports
+  `--no-prune`, `--init-schema` (useful on fresh Postgres databases), `--json`, and
+  polling `--watch SECONDS` (`>= 0.5`, cannot be combined with `--dry-run`).
 
 ### Repository ADR and rulebook sync (`recallkeeper sync-repo` and GitHub Action)
 

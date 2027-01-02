@@ -25,7 +25,19 @@ from recallkeeper_mcp.auth import generate_token
 from recallkeeper_mcp.config import Settings, env, load_settings
 
 TRANSPORTS = ("stdio", "http")
-CLIENTS = ("generic", "claude", "codex", "cursor", "antigravity", "windsurf", "zed", "grok-bot")
+CLIENTS = (
+    "generic",
+    "claude",
+    "claude-code",
+    "codex",
+    "cursor",
+    "antigravity",
+    "windsurf",
+    "zed",
+    "grok-bot",
+    "gemini-cli",
+    "vscode",
+)
 DEFAULT_CLIENT = "generic"
 
 
@@ -49,6 +61,11 @@ CLIENT_SPECS: dict[str, ClientSpec] = {
         "claude", "Claude (Desktop or Code)",
         "Add this to claude_desktop_config.json (Desktop) or .mcp.json (Code).",
         bot=("claude", "Claude", ()),
+    ),
+    "claude-code": ClientSpec(
+        "claude-code", "Claude Code",
+        "Add this to .mcp.json in a project, or ~/.claude.json.",
+        bot=("claude-code", "Claude Code", ()),
     ),
     "codex": ClientSpec(
         "codex", "Codex",
@@ -81,11 +98,26 @@ CLIENT_SPECS: dict[str, ClientSpec] = {
         transport="http",
         bot=("grok", "Grok", ("grok-bot",)),
     ),
+    "gemini-cli": ClientSpec(
+        "gemini-cli", "Gemini CLI",
+        "Add this to ~/.gemini/settings.json (or .gemini/settings.json in a project).",
+        bot=("gemini", "Gemini CLI", ("gemini-cli",)),
+    ),
+    "vscode": ClientSpec(
+        "vscode", "VS Code",
+        "Add this to .vscode/mcp.json in a workspace (or User MCP settings).",
+        bot=("vscode", "VS Code", ()),
+    ),
 }
 
 
-def _mcp_url(settings: Settings) -> str:
-    """The URL a client on this machine should use."""
+def _mcp_url(settings: Settings, *, public_url: str | None = None) -> str:
+    """The URL a client should use (normalized `public_url` when supplied)."""
+    if public_url and public_url.strip():
+        base = public_url.strip().rstrip("/")
+        if not base.endswith("/mcp"):
+            base = f"{base}/mcp"
+        return base
     host = settings.host
     if host in ("0.0.0.0", "::"):
         host = "127.0.0.1"
@@ -121,11 +153,18 @@ def _toml_inline_table(values: dict[str, str]) -> str:
     return "{ " + ", ".join(f"{_toml_str(k)} = {_toml_str(v)}" for k, v in values.items()) + " }"
 
 
-def client_config(client: str, settings: Settings, token: str, transport: str | None = None) -> str:
+def client_config(
+    client: str,
+    settings: Settings,
+    token: str,
+    transport: str | None = None,
+    *,
+    public_url: str | None = None,
+) -> str:
     """A ready-to-paste configuration block for one client."""
     transport = transport or CLIENT_SPECS[client].transport
     if transport == "http":
-        return _http_config(client, settings, token)
+        return _http_config(client, settings, token, public_url=public_url)
     command, args = _local_command(settings)
     extra_env = _stdio_env(settings)
     if client == "codex":
@@ -140,6 +179,11 @@ def client_config(client: str, settings: Settings, token: str, transport: str | 
         if extra_env:
             text += f"env = {_toml_inline_table(extra_env)}\n"
         return text
+    if client == "vscode":
+        vscode_entry: dict[str, object] = {"type": "stdio", "command": command, "args": args}
+        if extra_env:
+            vscode_entry["env"] = extra_env
+        return json.dumps({"servers": {"recallkeeper": vscode_entry}}, indent=2)
     entry: dict[str, object] = {"command": command, "args": args}
     if extra_env:
         entry["env"] = extra_env
@@ -147,9 +191,30 @@ def client_config(client: str, settings: Settings, token: str, transport: str | 
     return json.dumps({top_key: {"recallkeeper": entry}}, indent=2)
 
 
-def _http_config(client: str, settings: Settings, token: str) -> str:
-    url = _mcp_url(settings)
+def _http_config(
+    client: str,
+    settings: Settings,
+    token: str,
+    *,
+    public_url: str | None = None,
+) -> str:
+    url = _mcp_url(settings, public_url=public_url)
     auth = {"Authorization": f"Bearer {token}"}
+    if client == "claude-code":
+        return json.dumps(
+            {"mcpServers": {"recallkeeper": {"type": "http", "url": url, "headers": auth}}},
+            indent=2,
+        )
+    if client == "gemini-cli":
+        return json.dumps(
+            {"mcpServers": {"recallkeeper": {"httpUrl": url, "headers": auth}}},
+            indent=2,
+        )
+    if client == "vscode":
+        return json.dumps(
+            {"servers": {"recallkeeper": {"type": "http", "url": url, "headers": auth}}},
+            indent=2,
+        )
     if client in ("claude", "cursor", "antigravity", "windsurf"):
         return json.dumps({"mcpServers": {"recallkeeper": {"url": url, "headers": auth}}}, indent=2)
     if client == "zed":
