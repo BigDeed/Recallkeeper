@@ -1313,6 +1313,9 @@ def _register_tools(
         return opts
 
     mcp._mcp_server.create_initialization_options = filtered_init_opts
+    from recallkeeper_mcp.mcp_resources import register_mcp_resources_and_prompts
+
+    register_mcp_resources_and_prompts(mcp, settings, db_read=_db_read, store=store)
     return mcp
 
 

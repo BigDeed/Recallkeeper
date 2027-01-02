@@ -945,7 +945,47 @@ def cmd_sync_vault(args: argparse.Namespace) -> int:
     import math
 
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
-    from recallkeeper_mcp.vault_sync import sync_vault, watch_vault
+    from recallkeeper_mcp.vault_sync import export_vault, sync_vault, watch_vault
+
+    if getattr(args, "export", False):
+        if args.team:
+            print("recallkeeper: --export does not support --team.", file=sys.stderr)
+            return 2
+        if args.watch is not None:
+            print("recallkeeper: --export cannot be combined with --watch.", file=sys.stderr)
+            return 2
+        settings = load_settings()
+        emb = _E(model_name="unused", enabled=False)
+        store = _open_cli_store(
+            settings, emb, allow_create=False, migrate=bool(getattr(args, "init_schema", False))
+        )
+        try:
+            try:
+                res = export_vault(
+                    store,
+                    args.path,
+                    project=args.project,
+                    source_bot=args.source_bot,
+                    include_private=bool(args.include_private),
+                    include_sensitive=bool(args.include_sensitive),
+                    dry_run=bool(args.dry_run),
+                )
+            except ValueError as exc:
+                print(f"recallkeeper: {exc}", file=sys.stderr)
+                return 2
+        finally:
+            store.close()
+        if args.json:
+            print(json.dumps(res), flush=True)
+        else:
+            prefix = "Dry run: " if res.get("dry_run") else ""
+            print(
+                f"{prefix}exported {res['memories_exported']} memory(ies) to {args.path}: "
+                f"written {res['files_written']}, unchanged {res['files_unchanged']}, "
+                f"skipped_sensitive {res['skipped_sensitive']}, skipped_scope {res['skipped_scope']}",
+                flush=True,
+            )
+        return 0
 
     if args.project and args.team:
         print("recallkeeper: pass either --project or --team, not both.", file=sys.stderr)
@@ -1029,10 +1069,106 @@ DB_COMMANDS = {
     "audit-log", "legal-hold", "purge-subject", "sync-repo", "sync-vault",
 }
 
+def cmd_hooks(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.hooks import hooks_status, install_hooks, run_hook, uninstall_hooks
+
+    subcmd = args.hooks_cmd
+    try:
+        if subcmd == "install":
+            target = Path.home() if args.scope == "user" else Path(args.dir or ".")
+            res = install_hooks(
+                args.agent,
+                target_dir=target,
+                project=args.project,
+                data_dir=args.data_dir,
+                bot=args.bot,
+            )
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(f"Installed {res['agent']} hooks in {res['config_path']}")
+            return 0
+        if subcmd == "uninstall":
+            target = Path.home() if args.scope == "user" else Path(args.dir or ".")
+            res = uninstall_hooks(args.agent, target_dir=target)
+            if args.json:
+                print(json.dumps(res))
+            else:
+                print(f"Removed {res['removed']} Recallkeeper hook(s) from {res['config_path']}")
+            return 0
+        if subcmd == "status":
+            target = Path.home() if args.scope == "user" else Path(args.dir or ".")
+            res = hooks_status(target_dir=target)
+            if args.json:
+                print(json.dumps(res))
+            else:
+                for agent_key, info in res["agents"].items():
+                    state = "installed" if info["installed"] else info.get("error", "not installed")
+                    print(f"{agent_key}: {state} ({info['config_path']})")
+            return 0
+    except ValueError as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+
+    # hooks run <event>
+    if getattr(args, "data_dir", None):
+        import os
+
+        os.environ["RECALLKEEPER_DATA_DIR"] = str(args.data_dir)
+    settings = load_settings()
+    if _is_sqlite_settings(settings):
+        from recallkeeper_mcp.dbguard import check_database
+
+        guard_path = _sqlite_guard_path(settings)
+        if guard_path is not None:
+            check_database(guard_path)
+        gate_code = _schema_gate(settings)
+        if gate_code is not None:
+            return gate_code
+
+    stdin_text = ""
+    if args.event in ("pre-compact", "stop"):
+        if not sys.stdin.isatty():
+            stdin_text = sys.stdin.read(65536 + 1024)
+
+    cursor_dir = (
+        Path(args.cursor_dir)
+        if args.cursor_dir is not None
+        else settings.data_dir / "hook-cursors"
+    )
+    emb = _E(model_name="unused", enabled=False)
+    store = _open_cli_store(settings, emb, allow_create=False, migrate=False)
+    try:
+        try:
+            res = run_hook(
+                args.event,
+                store=store,
+                stdin_text=stdin_text,
+                project=args.project,
+                bot=args.bot,
+                cursor_dir=cursor_dir,
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(res))
+    elif args.event == "session-start":
+        if res.get("context"):
+            print(res["context"])
+    elif res.get("status") == "secret_blocked":
+        print("recallkeeper: hook payload blocked by secret scanner.", file=sys.stderr)
+    return 0
+
+
 # Commands that must not be stopped by the schema gate.
 GATE_EXEMPT = {
     "serve", "migrate", "restore", "backup", "token-init", "token-show", "token-issue",
-    "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile",
+    "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile", "hooks",
 }
 
 
@@ -1488,8 +1624,59 @@ def main() -> None:
     svault.add_argument("--dry-run", action="store_true", help="Report planned changes without writing")
     svault.add_argument("--watch", type=float, default=None, metavar="SECONDS",
                         help="Poll vault directory every SECONDS (>= 0.5) and sync on changes")
+    svault.add_argument(
+        "--export", action="store_true",
+        help="Export active visible memories to Markdown files with YAML frontmatter",
+    )
+    svault.add_argument(
+        "--include-private", action="store_true",
+        help="Include private-scope memories when used with --export",
+    )
+    svault.add_argument(
+        "--include-sensitive", action="store_true",
+        help="Include non-normal sensitivity memories when used with --export (requires privileged --source-bot)",
+    )
     svault.add_argument("--json", action="store_true", help="Print JSON output")
     svault.set_defaults(func=cmd_sync_vault)
+
+    hooks_p = sub.add_parser(
+        "hooks",
+        help="Install, inspect, remove, or run coding-agent lifecycle hooks",
+    )
+    hooks_sub = hooks_p.add_subparsers(dest="hooks_cmd", required=True)
+    hook_agents = ("claude-code", "gemini-cli", "cursor", "codex")
+
+    h_inst = hooks_sub.add_parser("install", help="Install Recallkeeper hooks for an agent harness")
+    h_inst.add_argument("agent", choices=hook_agents)
+    h_inst.add_argument("--scope", choices=("project", "user"), default="project")
+    h_inst.add_argument("--dir", default=None, help="Target repo directory for --scope project")
+    h_inst.add_argument("--project", default=None, help="Project scope slug for hook commands")
+    h_inst.add_argument("--data-dir", default=None, help="Recallkeeper data directory")
+    h_inst.add_argument("--bot", default="coding-agent", help="Bot id for hook commands")
+    h_inst.add_argument("--json", action="store_true", help="Print JSON output")
+    h_inst.set_defaults(func=cmd_hooks)
+
+    h_uninst = hooks_sub.add_parser("uninstall", help="Remove Recallkeeper hooks for an agent harness")
+    h_uninst.add_argument("agent", choices=hook_agents)
+    h_uninst.add_argument("--scope", choices=("project", "user"), default="project")
+    h_uninst.add_argument("--dir", default=None, help="Target repo directory for --scope project")
+    h_uninst.add_argument("--json", action="store_true", help="Print JSON output")
+    h_uninst.set_defaults(func=cmd_hooks)
+
+    h_stat = hooks_sub.add_parser("status", help="Show installed Recallkeeper hook status")
+    h_stat.add_argument("--scope", choices=("project", "user"), default="project")
+    h_stat.add_argument("--dir", default=None, help="Target repo directory for --scope project")
+    h_stat.add_argument("--json", action="store_true", help="Print JSON output")
+    h_stat.set_defaults(func=cmd_hooks)
+
+    h_run = hooks_sub.add_parser("run", help="Run one Recallkeeper lifecycle hook event")
+    h_run.add_argument("event", choices=("session-start", "pre-compact", "stop"))
+    h_run.add_argument("--project", default=None, help="Project scope slug")
+    h_run.add_argument("--data-dir", default=None, help="Recallkeeper data directory")
+    h_run.add_argument("--bot", default="coding-agent", help="Bot id for hook read/write")
+    h_run.add_argument("--cursor-dir", default=None, help="Directory for session-start bubble cursors")
+    h_run.add_argument("--json", action="store_true", help="Print JSON output")
+    h_run.set_defaults(func=cmd_hooks)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")

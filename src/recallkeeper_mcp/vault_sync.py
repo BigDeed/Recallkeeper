@@ -12,11 +12,16 @@ stable ``vault:<rel_posix>`` (whole note <= 4000 chars) or
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
+import hashlib
+import json
 import math
+import os
 import re
+import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +45,10 @@ from recallkeeper_mcp.store import content_hash
 MAX_VAULT_FILES = 5000
 MAX_INLINE_TAGS = 32
 MAX_TAG_LEN = 64
+
+
+class VaultSyncError(ValueError):
+    """Raised when vault sync or export refuses an unsafe path or input."""
 
 _IGNORED_DIRS = frozenset({"node_modules", "__pycache__"})
 _ALLOWED_KINDS = frozenset({"fact", "decision", "preference", "rule", "event", "note"})
@@ -999,3 +1008,283 @@ def watch_vault(
     except KeyboardInterrupt:
         pass
     return sync_runs
+
+
+def _safe_export_segment(value: str, *, fallback: str) -> str:
+    cleaned = _slugify(value, fallback=fallback)
+    cleaned = cleaned.replace(".", "-").strip("-_")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:64]
+
+
+def _parse_stored_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    return []
+
+
+def _optional_row_str(row: Mapping[str, Any], name: str) -> str | None:
+    val = row.get(name) if name in row else getattr(row, name, None)
+    if val is None:
+        return None
+    text = str(val).strip()
+    return text or None
+
+
+def _yaml_quote(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _format_export_markdown(row: Mapping[str, Any], *, eff_kind: str, entities: Sequence[str]) -> str:
+    lines: list[str] = ["---"]
+    lines.append(f"recallkeeper_id: {_yaml_quote(str(row.get('id') or ''))}")
+    lines.append(f"kind: {_yaml_quote(eff_kind)}")
+    prov = str(row.get("provenance") or "imported")
+    lines.append(f"provenance: {_yaml_quote(prov)}")
+    row_scope = str(row.get("scope") or "shared")
+    lines.append(f"scope: {_yaml_quote(row_scope)}")
+    scope_key = _optional_row_str(row, "scope_key")
+    if row_scope == "project" and scope_key:
+        lines.append(f"project: {_yaml_quote(scope_key)}")
+    subject = _optional_row_str(row, "subject")
+    if subject:
+        lines.append(f"subject: {_yaml_quote(subject)}")
+    tags = _parse_stored_list(row.get("tags"))
+    if tags:
+        lines.append("tags:")
+        for tag in tags:
+            lines.append(f"  - {_yaml_quote(tag)}")
+    else:
+        lines.append("tags: []")
+    if entities:
+        lines.append("entities:")
+        for ent in entities:
+            lines.append(f"  - {_yaml_quote(str(ent))}")
+    else:
+        lines.append("entities: []")
+    created_at = _optional_row_str(row, "created_at")
+    if created_at:
+        lines.append(f"created_at: {_yaml_quote(created_at)}")
+    for opt_key in ("event_date", "valid_from", "valid_until"):
+        opt_val = _optional_row_str(row, opt_key)
+        if opt_val:
+            lines.append(f"{opt_key}: {_yaml_quote(opt_val)}")
+    lines.append("---")
+    lines.append("")
+    body = str(row.get("content") or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    lines.append(body)
+    return "\n".join(lines) + "\n"
+
+
+def _check_export_path_safe(base: Path, target: Path) -> None:
+    if base.is_symlink():
+        raise VaultSyncError(f"Refusing symlinked vault directory: {base}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError as exc:
+        raise VaultSyncError(f"Export path escapes vault directory: {target}") from exc
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise VaultSyncError(f"Refusing symlinked export path: {cur}")
+
+
+def _read_bytes_nofollow(path: Path) -> bytes | None:
+    if path.is_symlink():
+        raise VaultSyncError(f"Refusing symlinked export file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise VaultSyncError(f"Refusing symlinked export file: {path}") from exc
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        return fh.read()
+
+
+def _atomic_write_export(base: Path, target: Path, payload: bytes) -> None:
+    _check_export_path_safe(base, target)
+    cur = base
+    if not cur.exists():
+        cur.mkdir(parents=True, exist_ok=True)
+    for part in target.parent.relative_to(base).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise VaultSyncError(f"Refusing symlinked export directory: {cur}")
+        cur.mkdir(exist_ok=True)
+    resolved_base = base.resolve()
+    if not target.parent.resolve().is_relative_to(resolved_base):
+        raise VaultSyncError(f"Export path escapes vault directory: {target}")
+    if target.is_symlink():
+        raise VaultSyncError(f"Refusing symlinked export file: {target}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _check_export_path_safe(base, target)
+        os.replace(str(tmp_path), str(target))
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _load_active_memories_for_export(
+    store: Any,
+) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    mem_sql = (
+        "SELECT * FROM memories "
+        "WHERE forgotten_at IS NULL AND superseded_by IS NULL AND hidden_by IS NULL "
+        "ORDER BY created_at, id"
+    )
+    ent_sql = "SELECT memory_id, entity_id FROM memory_entities ORDER BY memory_id, entity_id"
+    entities_map: dict[str, list[str]] = {}
+    if _is_pg_store(store):
+        with _pg_read_ctx(store):
+            rows = [dict(r) for r in store._fetchall(mem_sql)]
+            try:
+                ent_rows = store._fetchall(ent_sql)
+            except Exception:
+                ent_rows = []
+            for er in ent_rows:
+                ed = dict(er)
+                mid = str(ed.get("memory_id") or "")
+                eid = str(ed.get("entity_id") or "")
+                if mid and eid:
+                    entities_map.setdefault(mid, []).append(eid)
+        return rows, entities_map
+    with store._read_scope():
+        rows = [dict(r) for r in store._conn.execute(mem_sql).fetchall()]
+        for er in store._conn.execute(ent_sql).fetchall():
+            mid = str(er["memory_id"] or "")
+            eid = str(er["entity_id"] or "")
+            if mid and eid:
+                entities_map.setdefault(mid, []).append(eid)
+    return rows, entities_map
+
+
+def export_vault(
+    store: Any,
+    vault_dir: str | Path,
+    *,
+    project: str | None = None,
+    source_bot: str | None = None,
+    client_id: str = "fleet",
+    include_private: bool = False,
+    include_sensitive: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Export active visible memories as deterministic Markdown files with YAML frontmatter."""
+    project_slug = parse_project(project) if project else None
+    root = Path(vault_dir)
+    if root.is_symlink():
+        raise VaultSyncError(f"Refusing symlinked vault directory: {root}")
+    if root.exists() and not root.is_dir():
+        raise VaultSyncError(f"Vault path is not a directory: {root}")
+
+    rows, entities_map = _load_active_memories_for_export(store)
+    can_view = getattr(store, "_can_view", None)
+
+    files_written = 0
+    files_unchanged = 0
+    memories_exported = 0
+    skipped_sensitive = 0
+    skipped_scope = 0
+
+    for row in rows:
+        if callable(can_view) and not can_view(row, source_bot, client_id):
+            continue
+
+        row_scope = str(row.get("scope") or "shared")
+        row_scope_key = _optional_row_str(row, "scope_key")
+        if project_slug is not None:
+            if row_scope != "project" or row_scope_key != project_slug:
+                skipped_scope += 1
+                continue
+        else:
+            if row_scope in ("shared", "project"):
+                pass
+            elif row_scope == "private" and include_private:
+                pass
+            else:
+                skipped_scope += 1
+                continue
+
+        sens = str(row.get("sensitivity") or "normal")
+        if sens != "normal" and not include_sensitive:
+            skipped_sensitive += 1
+            continue
+
+        eff_kind = "note" if row.get("note") else str(row.get("kind") or "fact")
+        safe_kind = _safe_export_segment(eff_kind, fallback="fact")
+        raw_id = str(row.get("id") or "")
+        short_id = _safe_export_segment(raw_id, fallback="row")[:8]
+        slug_basis = _optional_row_str(row, "subject") or str(row.get("content") or "")[:64]
+        slug = _safe_export_segment(slug_basis, fallback="memory")
+        filename = f"{slug}-{short_id}.md"
+
+        if row_scope == "project" and row_scope_key:
+            safe_proj = _safe_export_segment(row_scope_key, fallback="project")
+            rel = Path("projects") / safe_proj / safe_kind / filename
+        elif row_scope == "private":
+            rel = Path("private") / safe_kind / filename
+        else:
+            rel = Path("shared") / safe_kind / filename
+
+        target = root / rel
+        _check_export_path_safe(root, target)
+        if root.exists() and target.parent.exists():
+            if not target.parent.resolve().is_relative_to(root.resolve()):
+                raise VaultSyncError(f"Export path escapes vault directory: {target}")
+
+        entities = entities_map.get(raw_id, [])
+        md_text = _format_export_markdown(row, eff_kind=eff_kind, entities=entities)
+        payload = md_text.encode("utf-8")
+        new_digest = hashlib.sha256(payload).hexdigest()
+
+        existing_bytes = _read_bytes_nofollow(target)
+        memories_exported += 1
+        if (
+            existing_bytes is not None
+            and hashlib.sha256(existing_bytes).hexdigest() == new_digest
+        ):
+            files_unchanged += 1
+            continue
+        if not dry_run:
+            _atomic_write_export(root, target, payload)
+        files_written += 1
+
+    return {
+        "files_written": files_written,
+        "files_unchanged": files_unchanged,
+        "memories_exported": memories_exported,
+        "skipped_sensitive": skipped_sensitive,
+        "skipped_scope": skipped_scope,
+        "dry_run": dry_run,
+    }
