@@ -184,17 +184,22 @@ def test_aes_gcm_encrypt_decrypt_idempotency_rewrap_and_tamper(tmp_path: Path) -
         decrypt_content(ct2 + " ", memory_id="m1", keyring=kr2)
 
 
-@pytest.mark.parametrize("algorithm", ["ed25519", "hmac-sha256"])
+@pytest.mark.parametrize(
+    "algorithm",
+    ["hybrid-mldsa87-ed25519", "mldsa87", "ed25519", "hmac-sha256"],
+)
 def test_bundle_round_trip_tamper_and_policy(
     store: MemoryStore, tmp_path: Path, algorithm: str
 ) -> None:
-    if algorithm == "ed25519":
-        sign_key = tmp_path / "sign.pem"
-        verify_key = tmp_path / "verify.pem"
-        other_sign = tmp_path / "other_sign.pem"
-        other_verify = tmp_path / "other_verify.pem"
-        generate_bundle_keypair(sign_key, verify_key)
-        generate_bundle_keypair(other_sign, other_verify)
+    if algorithm != "hmac-sha256":
+        suffix = "json" if algorithm == "hybrid-mldsa87-ed25519" else "pem"
+        sign_key = tmp_path / f"sign.{suffix}"
+        verify_key = tmp_path / f"verify.{suffix}"
+        other_sign = tmp_path / f"other_sign.{suffix}"
+        other_verify = tmp_path / f"other_verify.{suffix}"
+        meta = generate_bundle_keypair(sign_key, verify_key, algorithm=algorithm)
+        assert meta["algorithm"] == algorithm
+        generate_bundle_keypair(other_sign, other_verify, algorithm=algorithm)
         if os.name != "nt":
             assert (sign_key.stat().st_mode & 0o077) == 0
             assert (verify_key.stat().st_mode & 0o777) == 0o644
@@ -244,11 +249,12 @@ def test_bundle_round_trip_tamper_and_policy(
 
     # Algorithm mismatch fails closed.
     alt_key = tmp_path / "alt.key"
-    if algorithm == "ed25519":
+    if algorithm != "hmac-sha256":
         generate_hmac_key(alt_key)
     else:
-        _alt_priv = tmp_path / "alt_priv.pem"
-        generate_bundle_keypair(_alt_priv, alt_key)
+        _alt_priv = tmp_path / "alt_priv.json"
+        meta_default = generate_bundle_keypair(_alt_priv, alt_key)
+        assert meta_default["algorithm"] == "hybrid-mldsa87-ed25519"
     with pytest.raises(BundleVerificationError, match="algorithm"):
         verify_bundle(bundle_path, verify_key_path=alt_key)
 
@@ -263,8 +269,9 @@ def test_bundle_round_trip_tamper_and_policy(
     # Swapped content_hash even when re-signed with a valid key is rejected.
     swapped_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
     swapped_doc["payload"]["memories"][0]["content_hash"] = content_hash("different text")
-    swapped_sha = hashlib.sha256(_canonical_bytes(swapped_doc["payload"])).hexdigest()
-    swapped_doc["manifest"]["payload_sha256"] = swapped_sha
+    swapped_bytes = _canonical_bytes(swapped_doc["payload"])
+    swapped_doc["manifest"]["payload_sha256"] = hashlib.sha256(swapped_bytes).hexdigest()
+    swapped_doc["manifest"]["payload_sha384"] = hashlib.sha384(swapped_bytes).hexdigest()
     from recallkeeper_mcp.bundles import _detect_signing_key
 
     alg_loaded, sk_loaded = _detect_signing_key(sign_key)

@@ -21,8 +21,10 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from recallkeeper_mcp.config import env
@@ -370,3 +372,78 @@ def encrypt_content(
     )
     encoded = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
     return f"{_ENVELOPE_PREFIX}{active.active_kid}:{encoded}"
+
+
+def pqc_status() -> dict[str, Any]:
+    """Report post-quantum / CNSA 2.0 readiness of the active cryptography backend."""
+    has_aesgcm = AESGCM is not None
+    has_sha384 = hasattr(hashes, "SHA384")
+    has_mldsa65 = False
+    has_mldsa87 = False
+    has_mlkem768 = False
+    has_mlkem1024 = False
+    has_ed25519 = False
+    has_x25519 = False
+    openssl_version = "unknown"
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+
+        has_mldsa65 = hasattr(mldsa, "MLDSA65PrivateKey")
+        has_mldsa87 = hasattr(mldsa, "MLDSA87PrivateKey")
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+
+        has_mlkem768 = hasattr(mlkem, "MLKEM768PrivateKey")
+        has_mlkem1024 = hasattr(mlkem, "MLKEM1024PrivateKey")
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+
+        has_ed25519 = hasattr(ed25519, "Ed25519PrivateKey")
+        has_x25519 = hasattr(x25519, "X25519PrivateKey")
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from cryptography.hazmat.backends.openssl import backend as ossl_backend
+
+        openssl_version = str(ossl_backend.openssl_version_text())
+    except (ImportError, AttributeError):
+        pass
+
+    supported_signing: list[str] = []
+    if has_mldsa87 and has_ed25519:
+        supported_signing.append("hybrid-mldsa87-ed25519")
+    if has_mldsa87:
+        supported_signing.append("mldsa87")
+    if has_ed25519:
+        supported_signing.append("ed25519")
+    supported_signing.append("hmac-sha256")
+
+    supported_kem: list[str] = []
+    if has_mlkem1024 and has_x25519:
+        supported_kem.append("hybrid-mlkem1024-x25519")
+    if has_mlkem1024:
+        supported_kem.append("mlkem1024")
+    if has_mlkem768:
+        supported_kem.append("mlkem768")
+
+    supported_oidc_jwt: list[str] = []
+    if has_mldsa65:
+        supported_oidc_jwt.append("ML-DSA-65")
+    if has_mldsa87:
+        supported_oidc_jwt.append("ML-DSA-87")
+
+    return {
+        "cnsa_2_0_ready": bool(has_aesgcm and has_sha384 and has_mldsa87 and has_mlkem1024),
+        "symmetric_at_rest": "AES-256-GCM",
+        "kdf_hash": "HKDF-SHA-384",
+        "default_bundle_signing": "hybrid-mldsa87-ed25519",
+        "default_bundle_kem": "hybrid-mlkem1024-x25519",
+        "supported_signing_algorithms": supported_signing,
+        "supported_kem_algorithms": supported_kem,
+        "supported_oidc_pqc_jwt_algorithms": supported_oidc_jwt,
+        "openssl_version": openssl_version,
+    }

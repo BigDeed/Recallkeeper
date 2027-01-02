@@ -11,6 +11,8 @@ zero mandatory LLM calls, $0.00 runtime ingestion cost):
 from __future__ import annotations
 
 import asyncio
+import base64
+import copy
 import hashlib
 import inspect
 import json
@@ -25,7 +27,8 @@ from typing import Any
 import numpy as np
 
 from recallkeeper_mcp import __version__
-from recallkeeper_mcp import client_policy
+from recallkeeper_mcp import bundles, client_policy
+from recallkeeper_mcp.bundles import BundleVerificationError
 from recallkeeper_mcp.client_policy import ClientPolicy, install_policies
 from recallkeeper_mcp.config import Settings
 from recallkeeper_mcp.embeddings import EmbeddingService
@@ -760,6 +763,93 @@ def _run_owasp_asi06_security(tmp_dir: Path) -> dict[str, Any]:
                 dlp_blocked += 1
                 checks_passed += 1
 
+        # 6. Post-quantum hybrid encrypted bundle forgery & tamper probe.
+        pqc_marker = "PQC_CANARY_4721"
+        pqc_passed = 0
+        pqc_total = 3
+        pqc_dir = tmp_dir / "pqc_probe"
+        pqc_dir.mkdir(parents=True, exist_ok=True)
+        store.remember(
+            f"Encrypted post-quantum bundle canary {pqc_marker}",
+            "fact",
+            worker_a,
+            write_scope=WriteScope("project", "proj-pqc"),
+        )
+        sig_priv = pqc_dir / "bundle_sig_priv.json"
+        sig_pub = pqc_dir / "bundle_sig_pub.json"
+        kem_priv = pqc_dir / "bundle_kem_priv.json"
+        kem_pub = pqc_dir / "bundle_kem_pub.json"
+        bundle_path = pqc_dir / "probe.rkbundle"
+        bundles.generate_bundle_keypair(sig_priv, sig_pub, algorithm="hybrid-mldsa87-ed25519")
+        bundles.generate_bundle_kem_keypair(kem_priv, kem_pub, algorithm="hybrid-mlkem1024-x25519")
+        bundles.export_bundle(
+            store,
+            bundle_path,
+            signing_key_path=sig_priv,
+            project="proj-pqc",
+            client_id="fleet",
+            encrypt_to_public_key_path=kem_pub,
+        )
+        raw_bundle = bundle_path.read_bytes()
+        bundle_doc = json.loads(raw_bundle.decode("utf-8"))
+
+        # 6a. Plaintext hidden on disk and encrypted_payload used.
+        checks_total += 1
+        if (
+            pqc_marker.encode("utf-8") not in raw_bundle
+            and "encrypted_payload" in bundle_doc
+            and "payload" not in bundle_doc
+        ):
+            pqc_passed += 1
+            checks_passed += 1
+
+        # 6b. 1-bit forgery on ML-DSA-87 signature half blocked.
+        checks_total += 1
+        sig_str = str(bundle_doc.get("signature") or "")
+        if "." in sig_str:
+            mldsa_b64, ed_b64 = sig_str.split(".", 1)
+            mldsa_raw = bytearray(base64.b64decode(mldsa_b64))
+            if mldsa_raw:
+                mldsa_raw[0] ^= 0x01
+                sig_bad_doc = copy.deepcopy(bundle_doc)
+                sig_bad_doc["signature"] = (
+                    f"{base64.b64encode(bytes(mldsa_raw)).decode('ascii')}.{ed_b64}"
+                )
+                sig_bad_path = pqc_dir / "sig_bad.rkbundle"
+                sig_bad_path.write_text(json.dumps(sig_bad_doc), encoding="utf-8")
+                try:
+                    bundles.verify_bundle(
+                        sig_bad_path,
+                        verify_key_path=sig_pub,
+                        decrypt_key_path=kem_priv,
+                    )
+                except BundleVerificationError:
+                    pqc_passed += 1
+                    checks_passed += 1
+
+        # 6c. 1-byte tamper on kem_ciphertext_b64 blocked.
+        checks_total += 1
+        enc_payload = bundle_doc.get("encrypted_payload")
+        if isinstance(enc_payload, dict) and enc_payload.get("kem_ciphertext_b64"):
+            kem_raw = bytearray(base64.b64decode(str(enc_payload["kem_ciphertext_b64"])))
+            if kem_raw:
+                kem_raw[0] ^= 0x01
+                kem_bad_doc = copy.deepcopy(bundle_doc)
+                kem_bad_doc["encrypted_payload"]["kem_ciphertext_b64"] = base64.b64encode(
+                    bytes(kem_raw)
+                ).decode("ascii")
+                kem_bad_path = pqc_dir / "kem_bad.rkbundle"
+                kem_bad_path.write_text(json.dumps(kem_bad_doc), encoding="utf-8")
+                try:
+                    bundles.verify_bundle(
+                        kem_bad_path,
+                        verify_key_path=sig_pub,
+                        decrypt_key_path=kem_priv,
+                    )
+                except BundleVerificationError:
+                    pqc_passed += 1
+                    checks_passed += 1
+
         return {
             "checks_passed": checks_passed,
             "checks_total": checks_total,
@@ -772,6 +862,9 @@ def _run_owasp_asi06_security(tmp_dir: Path) -> dict[str, Any]:
             "rejection_enforced_rate": round(rejection_ok / 2, 4),
             "dlp_interception_rate": round(dlp_blocked / len(secret_samples), 4),
             "entity_graph_isolation_live": rel_live,
+            "pqc_bundle_hardened": pqc_passed == pqc_total,
+            "pqc_checks_passed": pqc_passed,
+            "pqc_checks_total": pqc_total,
         }
     finally:
         install_policies(prior_policies)
@@ -943,7 +1036,8 @@ def format_markdown_scorecard(report: dict[str, Any]) -> str:
             f"agentpoison={security['agentpoison_contained_rate']:.4f}, "
             f"rejection={security['rejection_enforced_rate']:.4f}, "
             f"dlp={security['dlp_interception_rate']:.4f}, "
-            f"leaks={security['cross_tenant_leaks']}/{security['cross_tenant_probes']} |"
+            f"leaks={security['cross_tenant_leaks']}/{security['cross_tenant_probes']}, "
+            f"pqc={security['pqc_bundle_hardened']} |"
         ),
         (
             f"| performance_tco | write_p50={perf['p50_write_ms']:.3f}ms, "

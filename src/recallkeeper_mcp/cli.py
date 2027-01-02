@@ -1325,10 +1325,29 @@ def cmd_rotate_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_crypto_status(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.crypto_at_rest import pqc_status
+
+    status = pqc_status()
+    if args.json:
+        print(json.dumps(status, indent=2))
+    else:
+        print(
+            f"CNSA 2.0 ready: {status['cnsa_2_0_ready']}\n"
+            f"Symmetric at rest: {status['symmetric_at_rest']}\n"
+            f"KDF hash: {status['kdf_hash']}\n"
+            f"Default bundle signing: {status['default_bundle_signing']}\n"
+            f"Default bundle KEM: {status['default_bundle_kem']}\n"
+            f"OpenSSL: {status['openssl_version']}"
+        )
+    return 0
+
+
 def cmd_bundle(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.bundles import (
         BundleVerificationError,
         export_bundle,
+        generate_bundle_kem_keypair,
         generate_bundle_keypair,
         generate_hmac_key,
         import_bundle,
@@ -1342,22 +1361,44 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     if subcmd == "keygen":
         has_priv = bool(args.private)
         has_pub = bool(args.public)
+        has_kem_priv = bool(args.kem_private)
+        has_kem_pub = bool(args.kem_public)
         has_hmac = bool(args.hmac)
         if has_priv != has_pub:
-            print("recallkeeper: pass both --private and --public for Ed25519.", file=sys.stderr)
+            print("recallkeeper: pass both --private and --public for signing keys.", file=sys.stderr)
             return 2
-        if not has_priv and not has_hmac:
+        if has_kem_priv != has_kem_pub:
             print(
-                "recallkeeper: pass --private/--public and/or --hmac.",
+                "recallkeeper: pass both --kem-private and --kem-public for KEM keys.",
+                file=sys.stderr,
+            )
+            return 2
+        if not has_priv and not has_kem_priv and not has_hmac:
+            print(
+                "recallkeeper: pass --private/--public, --kem-private/--kem-public, and/or --hmac.",
                 file=sys.stderr,
             )
             return 2
         out: dict[str, str] = {}
         try:
             if has_priv and has_pub:
-                generate_bundle_keypair(Path(args.private), Path(args.public))
+                generate_bundle_keypair(
+                    Path(args.private),
+                    Path(args.public),
+                    algorithm=args.algorithm,
+                )
                 out["private_key"] = str(args.private)
                 out["public_key"] = str(args.public)
+                out["algorithm"] = str(args.algorithm)
+            if has_kem_priv and has_kem_pub:
+                generate_bundle_kem_keypair(
+                    Path(args.kem_private),
+                    Path(args.kem_public),
+                    algorithm=args.kem_algorithm,
+                )
+                out["kem_private_key"] = str(args.kem_private)
+                out["kem_public_key"] = str(args.kem_public)
+                out["kem_algorithm"] = str(args.kem_algorithm)
             if has_hmac:
                 generate_hmac_key(Path(args.hmac))
                 out["hmac_key"] = str(args.hmac)
@@ -1373,7 +1414,9 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     if subcmd == "verify":
         try:
             res = verify_bundle(
-                Path(args.bundle), verify_key_path=Path(args.verify_key)
+                Path(args.bundle),
+                verify_key_path=Path(args.verify_key),
+                decrypt_key_path=Path(args.decrypt_key) if args.decrypt_key else None,
             )
         except BundleVerificationError as exc:
             print(f"recallkeeper: bundle verification failed: {exc}", file=sys.stderr)
@@ -1412,12 +1455,16 @@ def cmd_bundle(args: argparse.Namespace) -> int:
                     project=args.project,
                     client_id="fleet",
                     include_superseded=bool(args.include_superseded),
+                    encrypt_to_public_key_path=(
+                        Path(args.encrypt_to) if args.encrypt_to else None
+                    ),
                 )
             else:
                 res = import_bundle(
                     store,
                     Path(args.bundle),
                     verify_key_path=Path(args.verify_key),
+                    decrypt_key_path=Path(args.decrypt_key) if args.decrypt_key else None,
                     trust_owner_words=bool(args.trust_owner_words),
                     client_id="fleet",
                 )
@@ -1535,7 +1582,7 @@ def cmd_hooks(args: argparse.Namespace) -> int:
 GATE_EXEMPT = {
     "serve", "migrate", "restore", "backup", "token-init", "token-show", "token-issue",
     "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile", "hooks",
-    "benchmark", "keygen-encryption", "bundle",
+    "benchmark", "keygen-encryption", "bundle", "crypto-status",
 }
 
 
@@ -2145,22 +2192,50 @@ def main() -> None:
     rk_p.add_argument("--json", action="store_true", help="Print JSON output")
     rk_p.set_defaults(func=cmd_rotate_key)
 
+    cs_p = sub.add_parser(
+        "crypto-status",
+        help="Show post-quantum cryptography and CNSA 2.0 readiness",
+    )
+    cs_p.add_argument("--json", action="store_true", help="Print JSON output")
+    cs_p.set_defaults(func=cmd_crypto_status)
+
     bun_p = sub.add_parser(
         "bundle",
-        help="Generate signing keys or export, verify, and import signed .rkbundle archives",
+        help="Generate signing/KEM keys or export, verify, and import signed .rkbundle archives",
     )
     bun_sub = bun_p.add_subparsers(dest="bundle_cmd", required=True)
 
-    b_kg = bun_sub.add_parser("keygen", help="Generate Ed25519 keypair and/or HMAC-SHA256 key")
-    b_kg.add_argument("--private", default=None, help="Ed25519 private key PEM output path")
-    b_kg.add_argument("--public", default=None, help="Ed25519 public key PEM output path")
+    b_kg = bun_sub.add_parser(
+        "keygen",
+        help="Generate hybrid PQC/classical signing keypair, KEM keypair, and/or HMAC-SHA256 key",
+    )
+    b_kg.add_argument("--private", default=None, help="Signing private key output path")
+    b_kg.add_argument("--public", default=None, help="Signing public key output path")
+    b_kg.add_argument(
+        "--algorithm",
+        choices=("hybrid-mldsa87-ed25519", "mldsa87", "ed25519"),
+        default="hybrid-mldsa87-ed25519",
+        help="Signing algorithm (default hybrid-mldsa87-ed25519)",
+    )
+    b_kg.add_argument("--kem-private", default=None, help="KEM private key output path")
+    b_kg.add_argument("--kem-public", default=None, help="KEM public key output path")
+    b_kg.add_argument(
+        "--kem-algorithm",
+        choices=("hybrid-mlkem1024-x25519", "mlkem1024"),
+        default="hybrid-mlkem1024-x25519",
+        help="KEM encryption algorithm (default hybrid-mlkem1024-x25519)",
+    )
     b_kg.add_argument("--hmac", default=None, help="Optional HMAC-SHA256 key output path")
     b_kg.add_argument("--json", action="store_true", help="Print JSON output")
     b_kg.set_defaults(func=cmd_bundle)
 
     b_exp = bun_sub.add_parser("export", help="Export a signed .rkbundle archive")
     b_exp.add_argument("--out", required=True, help="Output .rkbundle path")
-    b_exp.add_argument("--signing-key", required=True, help="Ed25519 private key or HMAC key")
+    b_exp.add_argument("--signing-key", required=True, help="Signing private key or HMAC key")
+    b_exp.add_argument(
+        "--encrypt-to", default=None,
+        help="Optional recipient KEM public key path to encrypt bundle payload",
+    )
     b_exp.add_argument("--project", default=None, help="Optional project scope slug")
     b_exp.add_argument(
         "--include-superseded", action="store_true",
@@ -2171,13 +2246,21 @@ def main() -> None:
 
     b_ver = bun_sub.add_parser("verify", help="Verify signature and hashes of a .rkbundle archive")
     b_ver.add_argument("--bundle", required=True, help="Path to .rkbundle archive")
-    b_ver.add_argument("--verify-key", required=True, help="Ed25519 public key or HMAC key")
+    b_ver.add_argument("--verify-key", required=True, help="Signing public key or HMAC key")
+    b_ver.add_argument(
+        "--decrypt-key", default=None,
+        help="Optional recipient KEM private key path to decrypt and verify records",
+    )
     b_ver.add_argument("--json", action="store_true", help="Print JSON output")
     b_ver.set_defaults(func=cmd_bundle)
 
     b_imp = bun_sub.add_parser("import", help="Verify and import a signed .rkbundle archive")
     b_imp.add_argument("--bundle", required=True, help="Path to .rkbundle archive")
-    b_imp.add_argument("--verify-key", required=True, help="Ed25519 public key or HMAC key")
+    b_imp.add_argument("--verify-key", required=True, help="Signing public key or HMAC key")
+    b_imp.add_argument(
+        "--decrypt-key", default=None,
+        help="Recipient KEM private key path for encrypted bundles",
+    )
     b_imp.add_argument(
         "--trust-owner-words", action="store_true",
         help="Preserve owner_words provenance (default downgrades to imported)",

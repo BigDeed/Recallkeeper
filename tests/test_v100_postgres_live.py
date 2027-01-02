@@ -25,7 +25,7 @@ if not PG_URL:
 
 psycopg = pytest.importorskip("psycopg")
 
-from recallkeeper_mcp import cli, compliance, repo_sync, server  # noqa: E402
+from recallkeeper_mcp import bundles, cli, compliance, crypto_at_rest, repo_sync, server  # noqa: E402
 from recallkeeper_mcp.auth import FileTokenVerifier, generate_token  # noqa: E402
 from recallkeeper_mcp.client_policy import ClientPolicy, get_policy, install_policies  # noqa: E402
 from recallkeeper_mcp.config import load_settings  # noqa: E402
@@ -34,7 +34,7 @@ from recallkeeper_mcp.policy_enforcement import policy_test_override  # noqa: E4
 from recallkeeper_mcp.postgres_backend import PostgresMemoryStore  # noqa: E402
 from recallkeeper_mcp.postgres_pool import PostgresConnectionPool  # noqa: E402
 from recallkeeper_mcp.rate_limit import PostgresRateLimitBackend  # noqa: E402
-from recallkeeper_mcp.scopes import WriteScope  # noqa: E402
+from recallkeeper_mcp.scopes import WriteScope, call_scope  # noqa: E402
 from recallkeeper_mcp.site_profile import write_private_atomic  # noqa: E402
 from recallkeeper_mcp.toolsets import ALL_TOOLS  # noqa: E402
 
@@ -68,6 +68,7 @@ class _HashEmbeddings:
 
 _TABLES = (
     "memory_entities",
+    "entity_relations",
     "pending_review",
     "audit_runs",
     "ingest_log",
@@ -497,3 +498,141 @@ def test_pg_rate_limit_shared_window() -> None:
         rl_a.close()
         rl_b.close()
         _truncate_all(PG_URL)
+
+
+def test_pg_v120_bitemporal_graph_encryption_and_pqc_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pg_store: PostgresMemoryStore
+) -> None:
+    # (a) entity_relations creation and bi-temporal 1-hop entity_neighbors on live PG.
+    pg_store.add_entity("pg-svc-a", etype="thing", description="Service A")
+    pg_store.add_entity("pg-svc-b", etype="thing", description="Service B")
+    rel_mem = pg_store.remember_detailed(
+        "Service pg-svc-a calls pg-svc-b for payment checks.",
+        "fact",
+        "robin",
+        entities=["pg-svc-a", "pg-svc-b"],
+        created_at="2026-01-01T00:00:00+00:00",
+        valid_from="2026-01-01",
+        valid_until="2028-12-31",
+        write_scope=WriteScope("project", "pg-pqc"),
+        client_id="fleet",
+    )
+    pg_store.add_entity_relation(
+        "pg-svc-a",
+        "backs_up",
+        "pg-svc-b",
+        memory_id=rel_mem["id"],
+        created_at="2026-01-01T00:00:00+00:00",
+        valid_from="2026-01-01",
+        valid_until="2028-12-31",
+        viewer="robin",
+        client_id="fleet",
+    )
+    in_window = pg_store.entity_neighbors(
+        "pg-svc-a",
+        hops=1,
+        as_of="2026-06-01",
+        viewer="robin",
+        client_id="fleet",
+    )
+    assert any(item["entity"] == "pg-svc-b" and item["relation"] == "backs_up" for item in in_window)
+    out_of_window = pg_store.entity_neighbors(
+        "pg-svc-a",
+        hops=1,
+        as_of="2025-01-01",
+        viewer="robin",
+        client_id="fleet",
+    )
+    assert out_of_window == []
+
+    # (b) AES-256-GCM encryption for medical sensitivity at rest in Postgres.
+    enc_key_path = tmp_path / "pg_enc.key"
+    crypto_at_rest.generate_key_file(enc_key_path, kid="k1")
+    monkeypatch.setenv("RECALLKEEPER_ENCRYPTION_KEY_FILE", str(enc_key_path))
+    med_marker = "PGENC_99182"
+    med = pg_store.remember_detailed(
+        f"Patient clinical marker {med_marker} dosage is 10 mg.",
+        "fact",
+        "robin",
+        sensitivity="medical",
+        write_scope=WriteScope("project", "pg-pqc"),
+        client_id="fleet",
+    )
+    with psycopg.connect(PG_URL) as conn:
+        raw_content = conn.execute(
+            "SELECT content FROM memories WHERE id = %s", (med["id"],)
+        ).fetchone()[0]
+    assert isinstance(raw_content, str) and raw_content.startswith("rkenc:v1:")
+    assert med_marker not in raw_content
+
+    with call_scope("pg-pqc", None):
+        med_hits = pg_store.recall(
+            "Patient clinical marker dosage",
+            limit=5,
+            viewer="robin",
+            client_id="fleet",
+        )
+    assert any(h["id"] == med["id"] and med_marker in h["content"] for h in med_hits)
+
+    # (c) Default Hybrid PQC encrypted .rkbundle export -> verify -> import on live PG.
+    bundle_marker = "PGBUNDLE_7731"
+    pg_store.remember_detailed(
+        f"Postgres hybrid bundle marker {bundle_marker} verified.",
+        "fact",
+        "robin",
+        write_scope=WriteScope("project", "pg-pqc"),
+        client_id="fleet",
+    )
+    sig_priv = tmp_path / "sig_priv.json"
+    sig_pub = tmp_path / "sig_pub.json"
+    kem_priv = tmp_path / "kem_priv.json"
+    kem_pub = tmp_path / "kem_pub.json"
+    bundle_path = tmp_path / "pg_export.rkbundle"
+    bundles.generate_bundle_keypair(sig_priv, sig_pub, algorithm="hybrid-mldsa87-ed25519")
+    bundles.generate_bundle_kem_keypair(kem_priv, kem_pub, algorithm="hybrid-mlkem1024-x25519")
+    bundles.export_bundle(
+        pg_store,
+        bundle_path,
+        signing_key_path=sig_priv,
+        project="pg-pqc",
+        client_id="fleet",
+        encrypt_to_public_key_path=kem_pub,
+    )
+    raw_bundle = bundle_path.read_bytes()
+    assert bundle_marker.encode("utf-8") not in raw_bundle
+    assert med_marker.encode("utf-8") not in raw_bundle
+
+    outer = bundles.verify_bundle(bundle_path, verify_key_path=sig_pub)
+    assert outer["valid"] is True and outer["encrypted"] is True
+    assert outer["decrypted_verified"] is False
+    full = bundles.verify_bundle(
+        bundle_path, verify_key_path=sig_pub, decrypt_key_path=kem_priv
+    )
+    assert full["valid"] is True and full["decrypted_verified"] is True
+
+    _truncate_all(PG_URL)
+    imported = bundles.import_bundle(
+        pg_store,
+        bundle_path,
+        verify_key_path=sig_pub,
+        decrypt_key_path=kem_priv,
+        client_id="fleet",
+    )
+    assert imported["verified"] is True and imported["encrypted"] is True
+    assert imported["memories_imported"] == 2
+    assert imported["relations_imported"] >= 1
+    with call_scope("pg-pqc", None):
+        after_hits = pg_store.recall(
+            bundle_marker,
+            limit=5,
+            viewer="robin",
+            client_id="fleet",
+        )
+    assert any(bundle_marker in h["content"] for h in after_hits)
+    after_nb = pg_store.entity_neighbors(
+        "pg-svc-a",
+        hops=1,
+        viewer="robin",
+        client_id="fleet",
+    )
+    assert any(item["entity"] == "pg-svc-b" and item["relation"] == "backs_up" for item in after_nb)
