@@ -16,13 +16,56 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Literal, Mapping, NotRequired, TypedDict
+
+from recallkeeper_mcp.scopes import ScopeError, parse_project
 
 BubbleStatus = Literal["ok", "partial", "empty", "unavailable"]
 BubbleMode = Literal["full", "unchanged"]
 
 CURSOR_HEX_LEN = 16
 _CURSOR_PLACEHOLDER = "0" * CURSOR_HEX_LEN
+_BRANCH_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,63}$")
+
+
+def split_project_branch(project: str) -> tuple[str, str | None]:
+    """Split `<project>` or `<project>@<branch>` into `(base_project, branch_or_None)`."""
+    if not isinstance(project, str):
+        raise ScopeError(f"Invalid project {project!r}.")
+    text = project.strip()
+    if not text:
+        raise ScopeError("bubble needs a project.")
+    if "@" not in text:
+        base = parse_project(text)
+        if base is None:
+            raise ScopeError("bubble needs a project.")
+        return base, None
+    base_raw, branch_raw = text.split("@", 1)
+    if "@" in branch_raw:
+        raise ScopeError(f"Invalid project/branch {project!r}: multiple '@' separators.")
+    if not base_raw.strip():
+        raise ScopeError(f"Invalid project/branch {project!r}: project name must not be empty.")
+    if not branch_raw or not branch_raw.strip():
+        raise ScopeError(f"Invalid project/branch {project!r}: branch name must not be empty.")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in branch_raw):
+        raise ScopeError(f"Invalid branch {branch_raw!r}: must not contain whitespace or control chars.")
+    base = parse_project(base_raw)
+    if base is None:
+        raise ScopeError(f"Invalid project/branch {project!r}: project name must not be empty.")
+    branch = branch_raw.lower()
+    if (
+        branch.startswith("/")
+        or branch.endswith("/")
+        or "//" in branch
+        or ".." in branch.split("/")
+        or not _BRANCH_RE.fullmatch(branch)
+    ):
+        raise ScopeError(
+            f"Invalid branch {branch_raw!r}: use lowercase letters, digits, '.', '-', '_', and '/', "
+            "1 to 64 characters without '..' or empty path segments."
+        )
+    return base, branch
 
 
 class BubbleItem(TypedDict):

@@ -1067,7 +1067,191 @@ DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
     "ingest-inbox", "export", "purge", "upkeep", "rejected", "backup",
     "audit-log", "legal-hold", "purge-subject", "sync-repo", "sync-vault",
+    "playbook", "branch-promote", "dream", "graph",
 }
+
+
+def cmd_playbook(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.playbooks import create_playbook, list_playbooks, match_playbooks
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            if args.playbook_cmd == "add":
+                prov = "owner_words" if args.owner_words else "bot_inferred"
+                res = create_playbook(
+                    store,
+                    slug=args.slug,
+                    title=args.title,
+                    trigger=args.trigger,
+                    steps=args.step,
+                    verification=args.verification or "",
+                    project=args.project,
+                    source_bot=args.bot,
+                    provenance=prov,
+                    client_id="fleet",
+                )
+                if args.json:
+                    print(json.dumps(res))
+                else:
+                    print(f"Created playbook '{args.slug}' (id {res.get('id', '')})")
+                return 0
+            if args.playbook_cmd == "list":
+                items = list_playbooks(
+                    store, project=args.project, viewer=None, client_id="fleet"
+                )
+                if args.json:
+                    print(json.dumps(items))
+                else:
+                    for item in items:
+                        print(f"{item.get('slug', '')}: {item.get('title', '')}")
+                return 0
+            items = match_playbooks(
+                store,
+                args.query,
+                project=args.project,
+                viewer=None,
+                client_id="fleet",
+                limit=args.limit,
+            )
+            if args.json:
+                print(json.dumps(items))
+            else:
+                for item in items:
+                    print(f"{item.get('slug', '')}: {item.get('title', '')}")
+            return 0
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+
+
+def cmd_branch_promote(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.store_bubbles import promote_branch
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            res = promote_branch(
+                store,
+                project=args.project,
+                branch=args.branch,
+                source_bot=args.bot,
+                client_id="fleet",
+                dry_run=bool(args.dry_run),
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        prefix = "Dry run: " if args.dry_run else ""
+        print(
+            f"{prefix}branch-promote {args.project}@{args.branch}: "
+            f"{json.dumps(res)}"
+        )
+    return 0
+
+
+def cmd_dream(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.dream import run_dream
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    if args.max_proposals < 1:
+        print("recallkeeper: --max-proposals must be >= 1.", file=sys.stderr)
+        return 2
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            res = run_dream(
+                store,
+                project=args.project,
+                client_id="fleet",
+                dry_run=bool(args.dry_run),
+                max_proposals=args.max_proposals,
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        prefix = "Dry run: " if res.get("dry_run") else ""
+        print(
+            f"{prefix}dream: duplicates_flagged {res.get('duplicates_flagged', 0)}, "
+            f"relations_proposed {res.get('relations_proposed', 0)}, "
+            f"playbook_drafts {res.get('playbook_drafts', 0)}"
+        )
+    return 0
+
+
+def cmd_graph(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            rows = store.entity_neighbors(
+                args.entity,
+                hops=args.hops,
+                as_of=args.as_of,
+                viewer=None,
+                client_id="fleet",
+            )
+        except ValueError as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(rows))
+    else:
+        for row in rows:
+            rel = row.get("relation", "")
+            hop = row.get("hop", row.get("depth", ""))
+            eid = row.get("entity", row.get("entity_id", row.get("id", "")))
+            print(f"[hop {hop}] {eid} ({rel})")
+    return 0
+
+
+def cmd_benchmark(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.benchmarks import format_markdown_scorecard, run_all_benchmarks
+
+    report = run_all_benchmarks(quick=bool(args.quick))
+    text = (
+        json.dumps(report, indent=2)
+        if args.json
+        else format_markdown_scorecard(report)
+    )
+    if args.output:
+        out_path = Path(args.output)
+        if out_path.is_symlink():
+            print(f"recallkeeper: refusing symlinked output path: {out_path}", file=sys.stderr)
+            return 2
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0 if report.get("summary", {}).get("passed") else 1
 
 def cmd_hooks(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
@@ -1169,6 +1353,7 @@ def cmd_hooks(args: argparse.Namespace) -> int:
 GATE_EXEMPT = {
     "serve", "migrate", "restore", "backup", "token-init", "token-show", "token-issue",
     "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile", "hooks",
+    "benchmark",
 }
 
 
@@ -1677,6 +1862,81 @@ def main() -> None:
     h_run.add_argument("--cursor-dir", default=None, help="Directory for session-start bubble cursors")
     h_run.add_argument("--json", action="store_true", help="Print JSON output")
     h_run.set_defaults(func=cmd_hooks)
+
+    pb_p = sub.add_parser(
+        "playbook",
+        help="Add, list, or match reusable playbooks",
+    )
+    pb_sub = pb_p.add_subparsers(dest="playbook_cmd", required=True)
+
+    pb_add = pb_sub.add_parser("add", help="Create a playbook memory")
+    pb_add.add_argument("--slug", required=True, help="Playbook slug")
+    pb_add.add_argument("--title", required=True, help="Playbook title")
+    pb_add.add_argument("--trigger", required=True, help="Trigger phrase")
+    pb_add.add_argument("--step", action="append", required=True, help="Step text (repeatable)")
+    pb_add.add_argument("--verification", default="", help="Verification check")
+    pb_add.add_argument("--project", default=None, help="Optional project scope slug")
+    pb_add.add_argument("--bot", default="system", help="Source bot id (default system)")
+    pb_add.add_argument(
+        "--owner-words", action="store_true",
+        help="Record with owner_words provenance instead of bot_inferred",
+    )
+    pb_add.add_argument("--json", action="store_true", help="Print JSON output")
+    pb_add.set_defaults(func=cmd_playbook)
+
+    pb_list = pb_sub.add_parser("list", help="List visible playbooks")
+    pb_list.add_argument("--project", default=None, help="Optional project scope slug")
+    pb_list.add_argument("--json", action="store_true", help="Print JSON output")
+    pb_list.set_defaults(func=cmd_playbook)
+
+    pb_match = pb_sub.add_parser("match", help="Rank playbooks matching a query")
+    pb_match.add_argument("query", help="Search query")
+    pb_match.add_argument("--project", default=None, help="Optional project scope slug")
+    pb_match.add_argument("--limit", type=int, default=5, help="Maximum matches (default 5)")
+    pb_match.add_argument("--json", action="store_true", help="Print JSON output")
+    pb_match.set_defaults(func=cmd_playbook)
+
+    bp_p = sub.add_parser(
+        "branch-promote",
+        help="Promote branch-tagged project memories into the base project bubble",
+    )
+    bp_p.add_argument("--project", required=True, help="Base project scope slug")
+    bp_p.add_argument("--branch", required=True, help="Branch name to promote")
+    bp_p.add_argument("--bot", default="system", help="Source bot id (default system)")
+    bp_p.add_argument("--dry-run", action="store_true", help="Preview promotion without writing")
+    bp_p.add_argument("--json", action="store_true", help="Print JSON output")
+    bp_p.set_defaults(func=cmd_branch_promote)
+
+    dr_p = sub.add_parser(
+        "dream",
+        help="Run deterministic sleep-time consolidation proposals",
+    )
+    dr_p.add_argument("--project", default=None, help="Optional project scope slug")
+    dr_p.add_argument("--max-proposals", type=int, default=20, help="Maximum proposals per run")
+    dr_p.add_argument("--dry-run", action="store_true", help="Preview proposals without writing")
+    dr_p.add_argument("--json", action="store_true", help="Print JSON output")
+    dr_p.set_defaults(func=cmd_dream)
+
+    gr_p = sub.add_parser(
+        "graph",
+        help="Inspect the entity relation graph",
+    )
+    gr_sub = gr_p.add_subparsers(dest="graph_cmd", required=True)
+    gr_nb = gr_sub.add_parser("neighbors", help="Traverse related entity neighbors")
+    gr_nb.add_argument("entity", help="Entity id or name")
+    gr_nb.add_argument("--hops", type=int, default=2, help="Traversal depth (1-3, default 2)")
+    gr_nb.add_argument("--as-of", default=None, help="Filter edges valid on YYYY-MM-DD")
+    gr_nb.add_argument("--json", action="store_true", help="Print JSON output")
+    gr_nb.set_defaults(func=cmd_graph)
+
+    bm_p = sub.add_parser(
+        "benchmark",
+        help="Run deterministic Recallkeeper benchmark suite in isolated temp databases",
+    )
+    bm_p.add_argument("--quick", action="store_true", help="Run quick benchmark mode")
+    bm_p.add_argument("--json", action="store_true", help="Print JSON report")
+    bm_p.add_argument("--output", default=None, help="Optional file path to write report")
+    bm_p.set_defaults(func=cmd_benchmark)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")

@@ -60,18 +60,24 @@ async def test_lists_resources_templates_and_prompts(store: MemoryStore, tmp_dat
         "recallkeeper://brief",
         "recallkeeper://rules",
         "recallkeeper://cards",
+        "recallkeeper://playbooks",
     }
     assert resources["recallkeeper://brief"].mimeType == "text/markdown"
     assert resources["recallkeeper://rules"].mimeType == "application/json"
     assert resources["recallkeeper://cards"].mimeType == "application/json"
+    assert resources["recallkeeper://playbooks"].mimeType == "application/json"
 
     templates = {t.uriTemplate: t for t in await mcp.list_resource_templates()}
     assert set(templates) == {
         "recallkeeper://bubble/{project}",
         "recallkeeper://entity/{slug}",
+        "recallkeeper://playbooks/{project}",
+        "recallkeeper://graph/{slug}",
     }
     assert templates["recallkeeper://bubble/{project}"].mimeType == "application/json"
     assert templates["recallkeeper://entity/{slug}"].mimeType == "application/json"
+    assert templates["recallkeeper://playbooks/{project}"].mimeType == "application/json"
+    assert templates["recallkeeper://graph/{slug}"].mimeType == "application/json"
 
     prompts = {p.name: p for p in await mcp.list_prompts()}
     assert set(prompts) == {"catchup", "handoff", "review-cards", "record-decision"}
@@ -477,3 +483,192 @@ async def test_global_tool_and_instruction_invariants(store: MemoryStore, tmp_da
     module_path = Path(__file__).resolve().parents[1] / "src" / "recallkeeper_mcp" / "mcp_resources.py"
     module_text = module_path.read_text(encoding="utf-8")
     assert "\u2014" not in module_text and "\u2013" not in module_text
+
+
+async def test_playbooks_and_graph_resources_and_isolation(
+    store: MemoryStore, tmp_data: Path
+) -> None:
+    from recallkeeper_mcp.playbooks import create_playbook
+
+    create_playbook(
+        store,
+        slug="deploy-alpha",
+        title="Deploy Alpha",
+        trigger="deploy",
+        steps=["Run tests", "Restart service"],
+        project="alpha",
+        source_bot="juno",
+    )
+    create_playbook(
+        store,
+        slug="deploy-alpha-oauth",
+        title="Deploy Alpha OAuth",
+        trigger="oauth",
+        steps=["Rotate key", "Verify callback"],
+        project="alpha@feat/oauth",
+        source_bot="juno",
+    )
+    create_playbook(
+        store,
+        slug="other-proj-runbook",
+        title="Other Runbook",
+        trigger="deploy",
+        steps=["Other step"],
+        project="other-proj",
+        source_bot="juno",
+    )
+
+    cedar = store.add_entity("Cedar Service", "thing", aliases=["cedar"])["id"]
+    maple = store.add_entity("Maple DB", "thing", aliases=["maple"])["id"]
+    birch = store.add_entity("Birch Vault", "thing", aliases=["birch"])["id"]
+    shared_mem = store.remember(
+        "Cedar Service uses Maple DB.",
+        "fact",
+        "juno",
+        entities=[cedar, maple],
+    )
+    store.add_entity_relation(cedar, "uses", maple, memory_id=shared_mem, client_id="fleet")
+    priv_mem = store.remember(
+        "Maple DB connects to Birch Vault.",
+        "fact",
+        "juno",
+        entities=[maple, birch],
+        write_scope=WriteScope(scope="private"),
+    )
+    store.add_entity_relation(
+        maple, "uses", birch, memory_id=priv_mem, viewer="juno", client_id="fleet"
+    )
+
+    mcp = create_mcp_server(_settings(tmp_data, "all"), store, stdio=True)
+    with policy_test_override(FLEET_DEFAULT):
+        pb_text, pb_mime = _resource_content(await mcp.read_resource("recallkeeper://playbooks"))
+        assert pb_mime == "application/json"
+        pb_data = json.loads(pb_text)
+        assert isinstance(pb_data["playbooks"], list)
+
+        pba_text, pba_mime = _resource_content(
+            await mcp.read_resource("recallkeeper://playbooks/alpha")
+        )
+        assert pba_mime == "application/json"
+        pba_data = json.loads(pba_text)
+        assert pba_data["project"] == "alpha"
+        assert pba_data["branch"] is None
+        slugs_base = {row.get("slug") for row in pba_data["playbooks"]}
+        assert "deploy-alpha" in slugs_base
+        assert "deploy-alpha-oauth" not in slugs_base
+        assert "other-proj-runbook" not in slugs_base
+
+        pbb_text, _ = _resource_content(
+            await mcp.read_resource("recallkeeper://playbooks/alpha@feat%2Foauth")
+        )
+        pbb_data = json.loads(pbb_text)
+        assert pbb_data["project"] == "alpha"
+        assert pbb_data["branch"] == "feat/oauth"
+        slugs_branch = {row.get("slug") for row in pbb_data["playbooks"]}
+        assert "deploy-alpha-oauth" in slugs_branch
+        assert "other-proj-runbook" not in slugs_branch
+
+        g_text, g_mime = _resource_content(
+            await mcp.read_resource("recallkeeper://graph/Cedar%20Service")
+        )
+        assert g_mime == "application/json"
+        g_data = json.loads(g_text)
+        assert g_data["hops"] == 2
+        # Fleet viewer=None does not bypass juno's private edge.
+        assert {n["entity"] for n in g_data["neighbors"]} == {maple}
+
+        for bad_uri in (
+            "recallkeeper://playbooks/..%2Fetc",
+            "recallkeeper://playbooks/alpha@..%2Fetc",
+            "recallkeeper://playbooks/alpha@%2Fetc",
+            "recallkeeper://graph/..%2Fetc",
+            "recallkeeper://graph/..",
+        ):
+            with pytest.raises((ValueError, ResourceError)):
+                await mcp.read_resource(bad_uri)
+
+    # Non-oracle isolation: juno sees its own private 2-hop edge; abacus only sees shared edge.
+    juno_policy = ClientPolicy(
+        client_id="juno-bot",
+        allowed_bots=frozenset({"juno"}),
+        write=False,
+        owner_words=False,
+        sensitivity_read=frozenset(),
+        tools_denied=frozenset(),
+    )
+    with policy_test_override(juno_policy):
+        g_juno_text, _ = _resource_content(
+            await mcp.read_resource("recallkeeper://graph/Cedar%20Service")
+        )
+        g_juno = json.loads(g_juno_text)
+        assert {n["entity"] for n in g_juno["neighbors"]} == {maple, birch}
+
+    abacus_policy = ClientPolicy(
+        client_id="abacus-bot",
+        allowed_bots=frozenset({"abacus"}),
+        write=False,
+        owner_words=False,
+        sensitivity_read=frozenset(),
+        tools_denied=frozenset(),
+    )
+    with policy_test_override(abacus_policy):
+        g_abacus_text, _ = _resource_content(
+            await mcp.read_resource("recallkeeper://graph/Cedar%20Service")
+        )
+        g_abacus = json.loads(g_abacus_text)
+        assert {n["entity"] for n in g_abacus["neighbors"]} == {maple}
+
+    # Project-pinned token: allowed alpha, denied other-proj and other-proj@feat.
+    pinned = ClientPolicy(
+        client_id="alpha-bot",
+        allowed_bots=frozenset({"juno"}),
+        write=True,
+        owner_words=False,
+        sensitivity_read=frozenset(),
+        tools_denied=frozenset(),
+        projects=frozenset({"alpha"}),
+    )
+    with policy_test_override(pinned):
+        ok_pb, _ = _resource_content(await mcp.read_resource("recallkeeper://playbooks/alpha"))
+        assert "other-proj-runbook" not in ok_pb
+        for bad_proj_uri in (
+            "recallkeeper://playbooks/other-proj",
+            "recallkeeper://playbooks/other-proj@feat",
+        ):
+            with pytest.raises((ValueError, ResourceError), match="may not use"):
+                await mcp.read_resource(bad_proj_uri)
+
+    # Tool-denied checks: recall gates playbooks, about gates graph.
+    no_recall = ClientPolicy(
+        client_id="no-recall",
+        allowed_bots=frozenset({"juno"}),
+        write=False,
+        owner_words=False,
+        sensitivity_read=frozenset(),
+        tools_denied=frozenset({"recall", "about"}),
+    )
+    with policy_test_override(no_recall):
+        with pytest.raises((ValueError, ResourceError), match="may not call tool 'recall'"):
+            await mcp.read_resource("recallkeeper://playbooks")
+        with pytest.raises((ValueError, ResourceError), match="may not call tool 'recall'"):
+            await mcp.read_resource("recallkeeper://playbooks/alpha")
+        with pytest.raises((ValueError, ResourceError), match="may not call tool 'about'"):
+            await mcp.read_resource("recallkeeper://graph/cedar")
+
+    # core-only server: allows playbooks (recall is core), denies graph (about is browse).
+    core_mcp = create_mcp_server(_settings(tmp_data, "core"), store, stdio=True)
+    with policy_test_override(FLEET_DEFAULT):
+        core_pb_text, _ = _resource_content(await core_mcp.read_resource("recallkeeper://playbooks"))
+        assert "playbooks" in json.loads(core_pb_text)
+        with pytest.raises((ValueError, ResourceError), match="not enabled|may not call"):
+            await core_mcp.read_resource("recallkeeper://graph/cedar")
+
+    # Unauthenticated context fails closed on all 3 new resources.
+    set_local_client(None)
+    for uri in (
+        "recallkeeper://playbooks",
+        "recallkeeper://playbooks/alpha",
+        "recallkeeper://graph/cedar",
+    ):
+        with pytest.raises((ValueError, ResourceError), match="No authenticated client"):
+            await mcp.read_resource(uri)

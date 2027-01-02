@@ -75,6 +75,23 @@ def _validate_text(value: str, settings: Settings, label: str, *, allow_empty: b
         raise ValueError(f"{label} exceeds {settings.max_content_bytes} bytes.")
 
 
+def _reject_traversal(value: str, label: str, *, allow_slash: bool = False) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{label} contains invalid control characters.")
+    if "\\" in value or value in (".", ".."):
+        raise ValueError(f"{label} contains an invalid path segment.")
+    if allow_slash:
+        if (
+            value.startswith("/")
+            or value.endswith("/")
+            or "//" in value
+            or ".." in value.split("/")
+        ):
+            raise ValueError(f"{label} contains an invalid path segment.")
+    elif "/" in value:
+        raise ValueError(f"{label} contains an invalid path segment.")
+
+
 def _to_json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
@@ -268,6 +285,94 @@ def register_mcp_resources_and_prompts(
                 client_id=policy.client_id,
             )
         return _to_json(data)
+
+    @mcp.resource(
+        "recallkeeper://playbooks",
+        name="playbooks",
+        description="Caller-scoped procedural playbooks as JSON (requires recall tool).",
+        mime_type="application/json",
+    )
+    async def read_playbooks() -> str:
+        from recallkeeper_mcp import playbooks
+
+        policy, _allowed = _require_backing_tool(settings, "recall")
+        viewer = _resolve_viewer(policy)
+        scoped_project = resolve_project(policy, None)
+        active_store = _resolve_store()
+        with call_scope(scoped_project, None):
+            rows = await db_read(
+                playbooks.list_playbooks,
+                active_store,
+                project=scoped_project,
+                viewer=viewer,
+                client_id=policy.client_id,
+            )
+        return _to_json({"playbooks": rows})
+
+    @mcp.resource(
+        "recallkeeper://playbooks/{project}",
+        name="playbooks-project",
+        description=(
+            "Caller-scoped project (or project@branch) playbooks as JSON (requires recall tool)."
+        ),
+        mime_type="application/json",
+    )
+    async def read_playbooks_project(project: str) -> str:
+        from recallkeeper_mcp import playbooks
+        from recallkeeper_mcp.bubbles import split_project_branch
+
+        policy, _allowed = _require_backing_tool(settings, "recall")
+        raw_project = unquote(project).strip()
+        if not raw_project:
+            raise ValueError("playbooks resource requires a project name.")
+        _validate_text(raw_project, settings, "project", allow_empty=False)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_project) or "\\" in raw_project:
+            raise ValueError("project contains invalid path characters.")
+        base_raw, branch = split_project_branch(raw_project)
+        _reject_traversal(base_raw, "project", allow_slash=False)
+        if branch is not None:
+            _reject_traversal(branch, "branch", allow_slash=True)
+        scoped_base = resolve_project(policy, base_raw)
+        if scoped_base is None:
+            raise ValueError("playbooks resource requires a valid project name.")
+        scoped_target = f"{scoped_base}@{branch}" if branch is not None else scoped_base
+        viewer = _resolve_viewer(policy)
+        active_store = _resolve_store()
+        with call_scope(scoped_base, None):
+            rows = await db_read(
+                playbooks.list_playbooks,
+                active_store,
+                project=scoped_target,
+                viewer=viewer,
+                client_id=policy.client_id,
+            )
+        return _to_json({"project": scoped_base, "branch": branch, "playbooks": rows})
+
+    @mcp.resource(
+        "recallkeeper://graph/{slug}",
+        name="graph",
+        description="Caller-scoped 2-hop entity graph neighbors as JSON (requires about tool).",
+        mime_type="application/json",
+    )
+    async def read_graph(slug: str) -> str:
+        policy, _allowed = _require_backing_tool(settings, "about")
+        raw_slug = unquote(slug).strip()
+        if not raw_slug:
+            raise ValueError("graph resource requires an entity slug.")
+        _validate_text(raw_slug, settings, "entity", allow_empty=False)
+        _reject_traversal(raw_slug, "entity", allow_slash=False)
+        viewer = _resolve_viewer(policy)
+        scoped_project = resolve_project(policy, None)
+        active_store = _resolve_store()
+        with call_scope(scoped_project, None):
+            neighbors = await db_read(
+                active_store.entity_neighbors,
+                raw_slug,
+                hops=2,
+                viewer=viewer,
+                client_id=policy.client_id,
+            )
+        return _to_json({"entity": raw_slug, "hops": 2, "neighbors": neighbors})
 
     @mcp.prompt(
         name="catchup",

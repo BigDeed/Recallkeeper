@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import uuid
 from collections import Counter, deque
 from collections.abc import Sequence
@@ -82,6 +83,197 @@ _BUBBLE_CORE_LIMIT = 64
 _BUBBLE_DETAIL_LIMIT = 64
 _SUMMARY_TAG = "summary"
 _SUMMARY_BOT = "system"
+_SINGLETON_BRANCH_TAGS = frozenset({"goal", "current-state", "next-step"})
+_PROMOTE_SINGLETON_TAGS = frozenset({"goal", "current-state"})
+_BRANCH_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/\-]{0,63}$")
+_PLAYBOOK_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._\-]{1,}")
+_PLAYBOOK_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "how", "what",
+        "when", "why", "into", "about", "are", "was", "were", "have", "has",
+        "not", "but", "you", "your", "our", "all", "can", "will",
+    }
+)
+
+
+def _split_project_branch_local(project: str) -> tuple[str, str | None]:
+    try:
+        from recallkeeper_mcp import bubbles as _bubbles_mod
+
+        fn = getattr(_bubbles_mod, "split_project_branch", None)
+    except ImportError:
+        fn = None
+    if fn is not None:
+        return fn(project)
+    raw = (project or "").strip()
+    if "@" not in raw:
+        clean = _norm_project_key(raw)
+        if not clean:
+            raise ValueError("Project name must not be empty.")
+        return clean, None
+    base, branch = raw.split("@", 1)
+    clean_base = _norm_project_key(base)
+    clean_branch = branch.strip().lower()
+    if not clean_base:
+        raise ValueError("Project name must not be empty.")
+    if (
+        not clean_branch
+        or ".." in clean_branch
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean_branch)
+        or not _BRANCH_NAME_RE.fullmatch(clean_branch)
+    ):
+        raise ValueError(f"Invalid branch name {branch!r}.")
+    return clean_base, clean_branch
+
+
+def _pg_branch_sql(branch: str | None) -> tuple[str, list[Any]]:
+    if branch is None:
+        return (
+            " AND NOT EXISTS ("
+            "SELECT 1 FROM jsonb_array_elements_text(m.tags) t "
+            "WHERE LOWER(t) LIKE 'branch:%')",
+            [],
+        )
+    return (
+        " AND ("
+        "NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) LIKE 'branch:%')"
+        " OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t WHERE LOWER(t) = %s)"
+        ")",
+        [f"branch:{branch.lower()}"],
+    )
+
+
+def _row_matches_branch(tags: Sequence[str], branch: str | None) -> bool:
+    btags = [t.strip().lower()[7:] for t in tags if t.strip().lower().startswith("branch:")]
+    if not btags:
+        return True
+    if branch is None:
+        return False
+    return branch.lower() in btags
+
+
+def _row_has_branch_tag(tags: Sequence[str], branch: str) -> bool:
+    needle = f"branch:{branch.lower()}"
+    return any(t.strip().lower() == needle for t in tags)
+
+
+def _playbook_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in _PLAYBOOK_TOKEN_RE.findall((text or "").lower())
+        if len(tok) >= 3 and tok not in _PLAYBOOK_STOPWORDS
+    }
+
+
+def _playbook_match_key(
+    row: dict[str, Any], tags: Sequence[str], topic_low: str, topic_tokens: set[str]
+) -> tuple[int, int] | None:
+    triggers = [
+        t.strip().lower()[8:].strip()
+        for t in tags
+        if t.strip().lower().startswith("trigger:") and t.strip().lower()[8:].strip()
+    ]
+    exact_hit = 0
+    best_overlap = 0
+    for trig in triggers:
+        if trig in topic_low or (len(topic_low) >= 4 and topic_low in trig):
+            exact_hit = 1
+        ov = len(_playbook_tokens(trig) & topic_tokens)
+        if ov > best_overlap:
+            best_overlap = ov
+    content_low = str(row.get("content") or "").lower()
+    if not exact_hit and topic_low and len(topic_low) >= 4 and topic_low in content_low:
+        exact_hit = 1
+    first_line = content_low.splitlines()[0] if content_low else ""
+    text_ov = len(_playbook_tokens(first_line) & topic_tokens)
+    if text_ov > best_overlap:
+        best_overlap = text_ov
+    if exact_hit == 0 and best_overlap == 0:
+        content_ov = len(_playbook_tokens(content_low) & topic_tokens)
+        if content_ov > best_overlap:
+            best_overlap = content_ov
+    if exact_hit == 0 and best_overlap == 0:
+        return None
+    return (exact_hit, best_overlap)
+
+
+def _pg_feedback_counts(host: _PgHost, memory_ids: Sequence[str]) -> dict[str, dict[str, int]]:
+    ids = sorted({str(m) for m in memory_ids if m})
+    out: dict[str, dict[str, int]] = {
+        mid: {"right": 0, "wrong": 0, "unclear": 0} for mid in ids
+    }
+    if not ids:
+        return out
+    marks = ",".join("%s" for _ in ids)
+    rows = host._fetchall(
+        f"SELECT memory_id, rating, COUNT(*) AS cnt FROM feedback "
+        f"WHERE memory_id IN ({marks}) GROUP BY memory_id, rating",
+        ids,
+    )
+    for r in rows:
+        mid = str(r.get("memory_id") or "")
+        rating = str(r.get("rating") or "").strip().lower()
+        if mid in out and rating in ("right", "wrong", "unclear"):
+            out[mid][rating] = int(r.get("cnt") or 0)
+    return out
+
+
+def _apply_blocked_by_readiness(
+    detail_candidates: list[tuple[str, BubbleItem, str | None]],
+    unresolved_ids: set[str],
+    *,
+    extra_candidates: Sequence[tuple[str, BubbleItem, str | None]] = (),
+) -> list[tuple[str, BubbleItem, str | None]]:
+    blocker_map: dict[str, set[str]] = {}
+    step_map: dict[str, set[str]] = {}
+    for mid, item, subj in (*extra_candidates, *detail_candidates):
+        low_tags = {t.strip().lower() for t in item["tags"]}
+        if "blocker" in low_tags:
+            blocker_map.setdefault(mid[:8].lower(), set()).add(mid)
+            if subj and str(subj).strip():
+                norm_subj = " ".join(str(subj).strip().lower().split())
+                blocker_map.setdefault(norm_subj, set()).add(mid)
+            for t in low_tags:
+                if t.startswith("blocker:") and t[8:].strip():
+                    blocker_map.setdefault(t[8:].strip(), set()).add(mid)
+                elif t.startswith("step:") and t[5:].strip():
+                    blocker_map.setdefault(t[5:].strip(), set()).add(mid)
+        if "next-step" in low_tags:
+            for t in low_tags:
+                if t.startswith("step:") and t[5:].strip():
+                    step_map.setdefault(t[5:].strip(), set()).add(mid)
+
+    next_indices: list[int] = []
+    unblocked_next: list[tuple[str, BubbleItem, str | None]] = []
+    blocked_next: list[tuple[str, BubbleItem, str | None]] = []
+    for idx, entry in enumerate(detail_candidates):
+        mid, item, _subj = entry
+        low_tags = {t.strip().lower() for t in item["tags"]}
+        if "next-step" not in low_tags:
+            continue
+        deps = [
+            t[11:].strip()
+            for t in low_tags
+            if t.startswith("blocked-by:") and t[11:].strip()
+        ]
+        is_blocked = any(
+            any(other != mid for other in blocker_map.get(dep, ()))
+            or any(other != mid for other in step_map.get(dep, ()))
+            for dep in deps
+        )
+        next_indices.append(idx)
+        if is_blocked:
+            unresolved_ids.add(mid)
+            blocked_next.append(entry)
+        else:
+            unblocked_next.append(entry)
+
+    if not next_indices:
+        return detail_candidates
+    out = list(detail_candidates)
+    for pos, entry in zip(next_indices, [*unblocked_next, *blocked_next], strict=True):
+        out[pos] = entry
+    return out
 
 
 def _pg_temporal_sql(
@@ -1585,6 +1777,223 @@ class PostgresOpsMixin:
             out["warnings"] = []
             return out
 
+    def feedback_counts(
+        self: _PgHost, memory_ids: Sequence[str]
+    ) -> dict[str, dict[str, int]]:
+        """Aggregate right/wrong/unclear feedback counts per memory id."""
+        if not memory_ids:
+            return {}
+        with self._acquire_read_conn():
+            return _pg_feedback_counts(self, memory_ids)
+
+    def promote_branch(
+        self: _PgHost,
+        *,
+        project: str,
+        branch: str,
+        source_bot: str,
+        client_id: str = "fleet",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Promote active visible `branch:<branch>` memories in `project` to base scope."""
+        base_proj, inline_branch = _split_project_branch_local(project)
+        raw_branch = (branch or inline_branch or "").strip()
+        if not raw_branch:
+            raise ValueError("branch must not be empty.")
+        _, clean_branch_opt = _split_project_branch_local(f"{base_proj}@{raw_branch}")
+        assert clean_branch_opt is not None
+        clean_branch = clean_branch_opt
+        bot = require_bot(source_bot)
+        allowed_projects = _projects_of(client_id)
+        if allowed_projects is not None and base_proj not in allowed_projects:
+            allowed = ", ".join(sorted(allowed_projects)) or "none"
+            raise ValueError(
+                f"Token client {client_id!r} may not use project {base_proj!r}; "
+                f"allowed projects: {allowed}."
+            )
+        branch_tag = f"branch:{clean_branch}"
+        now = utc_now_iso()
+        active = "m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+        with self._lock:
+            try:
+                with call_scope(project=base_proj):
+                    pvis_sql, pvis_params = _vis_sql(bot, client_id)
+                branch_sql, branch_params = _pg_branch_sql(clean_branch)
+                proj_rows = self._fetchall(
+                    f"SELECT m.* FROM memories m WHERE {active}{pvis_sql}"
+                    " AND m.scope = 'project' AND m.scope_key = %s"
+                    " AND (m.expires_at IS NULL OR m.expires_at > %s)"
+                    f"{branch_sql} ORDER BY m.created_at ASC, m.id ASC",
+                    [*pvis_params, base_proj, now, *branch_params],
+                )
+                to_promote: list[dict[str, Any]] = []
+                base_candidates: list[dict[str, Any]] = []
+                for row in proj_rows:
+                    if not self._can_view(row, bot, client_id):
+                        continue
+                    rtags = _json_list(row.get("tags"))
+                    low_tags = {t.strip().lower() for t in rtags}
+                    if branch_tag in low_tags:
+                        to_promote.append(row)
+                    elif not any(t.startswith("branch:") for t in low_tags):
+                        base_candidates.append(row)
+                promoted_singletons: set[str] = set()
+                for row in to_promote:
+                    low_tags = {t.strip().lower() for t in _json_list(row.get("tags"))}
+                    promoted_singletons.update(low_tags & _PROMOTE_SINGLETON_TAGS)
+                conflicting_base: list[dict[str, Any]] = []
+                skipped_legal_hold: list[str] = []
+                for row in base_candidates:
+                    rtags_low = {t.strip().lower() for t in _json_list(row.get("tags"))}
+                    if not (rtags_low & promoted_singletons):
+                        continue
+                    if row.get("legal_hold"):
+                        skipped_legal_hold.append(str(row["id"]))
+                    else:
+                        conflicting_base.append(row)
+                if dry_run:
+                    return {
+                        "project": base_proj,
+                        "branch": clean_branch,
+                        "dry_run": True,
+                        "promoted": len(to_promote),
+                        "superseded_base": len(conflicting_base),
+                        "skipped_legal_hold": skipped_legal_hold,
+                        "items": [
+                            {
+                                "old_id": str(r["id"]),
+                                "new_id": None,
+                                "tags": [
+                                    t
+                                    for t in _json_list(r.get("tags"))
+                                    if t.strip().lower() != branch_tag
+                                ],
+                            }
+                            for r in to_promote
+                        ],
+                        "receipt_key": None,
+                    }
+                if not to_promote:
+                    return {
+                        "project": base_proj,
+                        "branch": clean_branch,
+                        "dry_run": False,
+                        "promoted": 0,
+                        "superseded_base": 0,
+                        "skipped_legal_hold": skipped_legal_hold,
+                        "items": [],
+                        "receipt_key": None,
+                    }
+
+                promoted_ids: list[str] = []
+                promoted_items: list[dict[str, Any]] = []
+                superseded_branch_ids: list[str] = []
+                singleton_winner: dict[str, str] = {}
+                for row in to_promote:
+                    old_id = str(row["id"])
+                    old_tags = _json_list(row.get("tags"))
+                    new_tags = [t for t in old_tags if t.strip().lower() != branch_tag]
+                    linked = [
+                        str(er["entity_id"])
+                        for er in self._fetchall(
+                            "SELECT entity_id FROM memory_entities WHERE memory_id = %s",
+                            [old_id],
+                        )
+                    ]
+                    row_kind = "note" if row.get("note") else str(row.get("kind") or "fact")
+                    row_bot = str(row.get("source_bot") or bot)
+                    res = self.remember_detailed(
+                        str(row.get("content") or ""),
+                        row_kind,
+                        row_bot,
+                        tags=new_tags,
+                        subject=row.get("subject"),
+                        supersedes_id=old_id,
+                        entities=linked or None,
+                        provenance=row.get("provenance"),
+                        source_ref=row.get("source_ref"),
+                        enforce=True,
+                        event_date=row.get("event_date"),
+                        sensitivity=str(row.get("sensitivity") or "normal"),
+                        client_id=client_id,
+                        written_by=client_id,
+                        write_scope=WriteScope("project", base_proj, expires_at=row.get("expires_at")),
+                        valid_from=row.get("valid_from"),
+                        valid_until=row.get("valid_until"),
+                        _commit=False,
+                    )
+                    new_id = str(res["id"])
+                    promoted_ids.append(new_id)
+                    superseded_branch_ids.append(old_id)
+                    promoted_items.append({"old_id": old_id, "new_id": new_id, "tags": new_tags})
+                    low_new = {t.strip().lower() for t in new_tags}
+                    for stag in low_new & _PROMOTE_SINGLETON_TAGS:
+                        singleton_winner[stag] = new_id
+
+                superseded_base_ids: list[str] = []
+                for brow in conflicting_base:
+                    btags = {t.strip().lower() for t in _json_list(brow.get("tags"))}
+                    winner_id: str | None = None
+                    for stag in sorted(btags & singleton_winner.keys()):
+                        winner_id = singleton_winner[stag]
+                        break
+                    if winner_id is None:
+                        continue
+                    bid = str(brow["id"])
+                    cur = self._execute(
+                        "UPDATE memories SET superseded_by = %s "
+                        "WHERE id = %s AND superseded_by IS NULL AND forgotten_at IS NULL AND legal_hold = 0",
+                        [winner_id, bid],
+                    )
+                    rc = getattr(cur, "rowcount", None)
+                    if isinstance(rc, int) and rc == 0:
+                        continue
+                    superseded_base_ids.append(bid)
+
+                receipt_key = secrets.token_hex(8)
+                all_ids = sorted(set([*promoted_ids, *superseded_branch_ids, *superseded_base_ids]))
+                ref = {
+                    "project": base_proj,
+                    "branch": clean_branch,
+                    "promoted": promoted_items,
+                    "promoted_ids": promoted_ids,
+                    "superseded_base": superseded_base_ids,
+                    "superseded_branch_ids": superseded_branch_ids,
+                    "superseded_base_ids": superseded_base_ids,
+                }
+                desc = (
+                    f"Promoted {len(promoted_ids)} memory item(s) from branch "
+                    f"'{clean_branch}' into project '{base_proj}'."
+                )
+                self._execute(
+                    "INSERT INTO auto_changes "
+                    "(key, created_at, kind, description, memory_ids, ref, actor) "
+                    "VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s)",
+                    [
+                        receipt_key,
+                        now,
+                        "branch_promoted",
+                        desc,
+                        json.dumps(all_ids),
+                        json.dumps(ref, sort_keys=True),
+                        bot,
+                    ],
+                )
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {
+            "project": base_proj,
+            "branch": clean_branch,
+            "dry_run": False,
+            "promoted": len(promoted_items),
+            "superseded_base": len(superseded_base_ids),
+            "skipped_legal_hold": skipped_legal_hold,
+            "items": promoted_items,
+            "receipt_key": receipt_key,
+        }
+
     def bubble(
         self: _PgHost,
         *,
@@ -1599,7 +2008,8 @@ class PostgresOpsMixin:
         cap = clamp_budget(budget)
         if "brief" in denied or "bubble" in denied or {"recall", "decisions"} <= denied:
             return empty_bubble("unavailable")
-        clean_proj = _norm_project_key(project)
+        clean_proj, branch = _split_project_branch_local(project)
+        cursor_project = f"{clean_proj}@{branch}" if branch is not None else clean_proj
         clean_topic = (topic or "").strip()
         allowed_projects = _projects_of(client_id)
         if allowed_projects is not None and clean_proj not in allowed_projects:
@@ -1620,7 +2030,10 @@ class PostgresOpsMixin:
         now_sec = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         prior_cursor = parse_since(since)
         core_entries: list[tuple[str, BubbleItem]] = []
+        core_is_branch: list[bool] = []
+        core_subjects: dict[str, str | None] = {}
         detail_candidates: list[tuple[str, BubbleItem, str | None]] = []
+        detail_is_branch: list[bool] = []
         seen_core: set[str] = set()
         seen_core_content: set[str] = set()
         seen_details: set[str] = set()
@@ -1646,12 +2059,15 @@ class PostgresOpsMixin:
             " OR (m.scope = 'project' AND m.scope_key = %s))"
             " AND (m.expires_at IS NULL OR m.expires_at > %s)"
         )
+        branch_sql, branch_params = _pg_branch_sql(branch)
 
         with self._acquire_read_conn():
             with call_scope(project=clean_proj):
                 pvis_sql, pvis_params = _vis_sql(viewer, client_id)
             base_where = f"{active}{pvis_sql}{eligible_sql}"
             base_params: list[Any] = [*pvis_params, *team_params, clean_proj, now_sec]
+            proj_branch_where = f"{base_where} AND m.scope = 'project'{branch_sql}"
+            proj_branch_params: list[Any] = [*base_params, *branch_params]
 
             incoming_where = ""
             incoming_params: list[Any] = []
@@ -1680,11 +2096,14 @@ class PostgresOpsMixin:
                 ]
 
             if "decisions" not in denied:
-                project_rows = self._fetchall(
-                    f"SELECT m.* FROM memories m WHERE {base_where} AND {governed}"
-                    f" AND m.scope = 'project'{core_order}",
-                    [*base_params, _BUBBLE_CORE_LIMIT + 1],
-                )
+                project_rows = [
+                    r
+                    for r in self._fetchall(
+                        f"SELECT m.* FROM memories m WHERE {proj_branch_where} AND {governed}{core_order}",
+                        [*proj_branch_params, _BUBBLE_CORE_LIMIT + 1],
+                    )
+                    if _row_matches_branch(_json_list(r.get("tags")), branch)
+                ]
                 team_rows: list[dict[str, Any]] = []
                 if owning_teams:
                     team_rows = self._fetchall(
@@ -1694,10 +2113,14 @@ class PostgresOpsMixin:
                     )
                 in_core_rows: list[dict[str, Any]] = []
                 if foreign_permitted:
-                    in_core_rows = self._fetchall(
-                        f"SELECT m.* FROM memories m WHERE {incoming_where} AND {governed}{core_order}",
-                        [*incoming_params, _BUBBLE_CORE_LIMIT + 1],
-                    )
+                    in_core_rows = [
+                        r
+                        for r in self._fetchall(
+                            f"SELECT m.* FROM memories m WHERE {incoming_where} AND {governed}{core_order}",
+                            [*incoming_params, _BUBBLE_CORE_LIMIT + 1],
+                        )
+                        if _row_matches_branch(_json_list(r.get("tags")), None)
+                    ]
                 relevance = (
                     " AND (LOWER(TRIM(COALESCE(m.subject, ''))) = %s"
                     " OR LOWER(TRIM(COALESCE(m.subject, ''))) = %s"
@@ -1728,40 +2151,144 @@ class PostgresOpsMixin:
                         continue
                     seen_core.add(mid)
                     seen_core_content.add(norm_c)
+                    rtags = _json_list(row.get("tags"))
                     core_entries.append((mid, item_from_row(row)))
+                    core_is_branch.append(branch is not None and _row_has_branch_tag(rtags, branch))
+                    core_subjects[mid] = row.get("subject")
 
             if "recall" not in denied:
                 prio_filter, prio_order, prio_tags = _pg_priority_sql()
-                proj_where = f"{base_where} AND m.scope = 'project'"
+                proj_where = proj_branch_where
                 if "decisions" in denied:
                     proj_where += f" AND NOT ({governed})"
-                proj_rows = self._fetchall(
-                    f"SELECT m.* FROM memories m WHERE {proj_where} AND ({prio_filter})"
-                    f" ORDER BY {prio_order}, m.created_at DESC, m.id ASC LIMIT %s",
-                    [*base_params, *prio_tags, *prio_tags, _BUBBLE_DETAIL_LIMIT + 1],
-                )
+                proj_rows = [
+                    r
+                    for r in self._fetchall(
+                        f"SELECT m.* FROM memories m WHERE {proj_where} AND ({prio_filter})"
+                        f" ORDER BY {prio_order}, m.created_at DESC, m.id ASC LIMIT %s",
+                        [*proj_branch_params, *prio_tags, *prio_tags, _BUBBLE_DETAIL_LIMIT + 1],
+                    )
+                    if _row_matches_branch(_json_list(r.get("tags")), branch)
+                ]
                 incomplete = incomplete or len(proj_rows) > _BUBBLE_DETAIL_LIMIT
                 in_detail_rows: list[dict[str, Any]] = []
                 if foreign_permitted:
                     in_detail_where = incoming_where + (
                         f" AND NOT ({governed})" if "decisions" in denied else ""
                     )
-                    in_detail_rows = self._fetchall(
-                        f"SELECT m.* FROM memories m WHERE {in_detail_where}"
-                        f" ORDER BY {prio_order}, m.created_at DESC, m.id ASC LIMIT %s",
-                        [*incoming_params, *prio_tags, _BUBBLE_DETAIL_LIMIT + 1],
-                    )
+                    in_detail_rows = [
+                        r
+                        for r in self._fetchall(
+                            f"SELECT m.* FROM memories m WHERE {in_detail_where}"
+                            f" ORDER BY {prio_order}, m.created_at DESC, m.id ASC LIMIT %s",
+                            [*incoming_params, *prio_tags, _BUBBLE_DETAIL_LIMIT + 1],
+                        )
+                        if _row_matches_branch(_json_list(r.get("tags")), None)
+                    ]
                     incomplete = incomplete or len(in_detail_rows) > _BUBBLE_DETAIL_LIMIT
+
+                promoted_pb_details: list[tuple[str, BubbleItem, str | None, bool]] = []
+                promoted_pb_core: list[tuple[str, BubbleItem, bool]] = []
+                demoted_pb_ids: set[str] = set()
+                if clean_topic:
+                    topic_low = clean_topic.lower()
+                    topic_tokens = _playbook_tokens(clean_topic)
+                    pb_sql = (
+                        " AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t "
+                        "WHERE LOWER(t) = 'playbook')"
+                    )
+                    pb_proj_rows = [
+                        r
+                        for r in self._fetchall(
+                            f"SELECT m.* FROM memories m WHERE {proj_where}{pb_sql}"
+                            " ORDER BY m.created_at DESC, m.id ASC LIMIT %s",
+                            [*proj_branch_params, _BUBBLE_DETAIL_LIMIT],
+                        )
+                        if _row_matches_branch(_json_list(r.get("tags")), branch)
+                        and "playbook" in {t.strip().lower() for t in _json_list(r.get("tags"))}
+                    ]
+                    pb_shared_rows = [
+                        r
+                        for r in self._fetchall(
+                            f"SELECT m.* FROM memories m WHERE {active}{pvis_sql}"
+                            " AND m.sensitivity = 'normal' AND m.scope = 'shared'"
+                            " AND (m.expires_at IS NULL OR m.expires_at > %s)"
+                            f"{pb_sql}"
+                            " AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.tags) t "
+                            "WHERE LOWER(t) = %s)"
+                            " ORDER BY m.created_at DESC, m.id ASC LIMIT %s",
+                            [*pvis_params, now_sec, f"applies-to-{clean_proj}", _BUBBLE_DETAIL_LIMIT],
+                        )
+                        if str(r.get("scope") or "shared") == "shared"
+                        and _row_matches_branch(_json_list(r.get("tags")), None)
+                        and "playbook" in {t.strip().lower() for t in _json_list(r.get("tags"))}
+                        and f"applies-to-{clean_proj}" in {t.strip().lower() for t in _json_list(r.get("tags"))}
+                    ]
+                    pb_candidates: dict[str, tuple[dict[str, Any], list[str], tuple[int, int]]] = {}
+                    for prow in (*pb_proj_rows, *pb_shared_rows):
+                        pid = str(prow["id"])
+                        ptags = _json_list(prow.get("tags"))
+                        mkey = _playbook_match_key(prow, ptags, topic_low, topic_tokens)
+                        if mkey is not None and pid not in pb_candidates:
+                            pb_candidates[pid] = (prow, ptags, mkey)
+                    if pb_candidates:
+                        fb_map = _pg_feedback_counts(self, list(pb_candidates.keys()))
+                        scored_pbs: list[tuple[tuple[int, int, float, str], dict[str, Any], list[str]]] = []
+                        for pid, (prow, ptags, mkey) in pb_candidates.items():
+                            stats = fb_map.get(pid, {"right": 0, "wrong": 0, "unclear": 0})
+                            if stats["wrong"] > stats["right"] + 1:
+                                demoted_pb_ids.add(pid)
+                                continue
+                            win_rate = (stats["right"] + 1.0) / (stats["right"] + stats["wrong"] + 2.0)
+                            scored_pbs.append(
+                                ((mkey[0], mkey[1], win_rate, str(prow.get("created_at") or "")), prow, ptags)
+                            )
+                        scored_pbs.sort(key=lambda item: item[0], reverse=True)
+                        for _score, prow, ptags in scored_pbs:
+                            pid = str(prow["id"])
+                            is_br = branch is not None and _row_has_branch_tag(ptags, branch)
+                            is_gov = (
+                                str(prow.get("provenance") or "") == "owner_words"
+                                and str(prow.get("kind") or "") in ("rule", "decision")
+                                and not prow.get("note")
+                            )
+                            if is_gov and "decisions" not in denied:
+                                promoted_pb_core.append((pid, item_from_row(prow), is_br))
+                                core_subjects[pid] = prow.get("subject")
+                            else:
+                                promoted_pb_details.append((pid, item_from_row(prow), prow.get("subject"), is_br))
+
+                for pid, pitem, is_br in promoted_pb_core:
+                    norm_c = normalize_content(pitem["text"])
+                    if pid in seen_core or norm_c in seen_core_content:
+                        continue
+                    seen_core.add(pid)
+                    seen_core_content.add(norm_c)
+                    core_entries.append((pid, pitem))
+                    core_is_branch.append(is_br)
+
+                for pid, pitem, psubj, is_br in promoted_pb_details:
+                    norm_c = normalize_content(pitem["text"])
+                    if pid in seen_core or pid in seen_details or norm_c in seen_core_content or norm_c in seen_detail_content:
+                        continue
+                    seen_details.add(pid)
+                    seen_detail_content.add(norm_c)
+                    detail_candidates.append((pid, pitem, psubj))
+                    detail_is_branch.append(is_br)
                 for row in (*proj_rows[:_BUBBLE_DETAIL_LIMIT], *in_detail_rows[:_BUBBLE_DETAIL_LIMIT]):
                     mid = str(row["id"])
+                    if mid in demoted_pb_ids:
+                        continue
                     norm_c = normalize_content(str(row.get("content") or ""))
                     if mid in seen_core or mid in seen_details or norm_c in seen_core_content or norm_c in seen_detail_content:
                         continue
+                    rtags = _json_list(row.get("tags"))
                     seen_details.add(mid)
                     seen_detail_content.add(norm_c)
                     detail_candidates.append(
                         (mid, item_from_row(row), row.get("subject"))
                     )
+                    detail_is_branch.append(branch is not None and _row_has_branch_tag(rtags, branch))
                 if clean_topic:
                     with call_scope(project=clean_proj):
                         topic_hits = self.recall(
@@ -1783,6 +2310,9 @@ class PostgresOpsMixin:
                         exp = hit.get("expires_at")
                         if exp is not None and str(exp) <= now_sec:
                             continue
+                        htags = list(hit.get("tags") or [])
+                        if not _row_matches_branch(htags, branch):
+                            continue
                         if (
                             "decisions" in denied
                             and str(hit.get("provenance") or "") == "owner_words"
@@ -1790,6 +2320,8 @@ class PostgresOpsMixin:
                         ):
                             continue
                         hid = str(hit["id"])
+                        if hid in demoted_pb_ids:
+                            continue
                         kept_topic += 1
                         norm_h = normalize_content(str(hit.get("content") or ""))
                         if (
@@ -1804,7 +2336,32 @@ class PostgresOpsMixin:
                         detail_candidates.append(
                             (hid, item_from_row(hit), hit.get("subject"))
                         )
+                        detail_is_branch.append(branch is not None and _row_has_branch_tag(htags, branch))
 
+            if branch is not None:
+                core_singletons: set[str] = set()
+                for (_mid, item), is_br in zip(core_entries, core_is_branch, strict=True):
+                    if is_br:
+                        core_singletons.update({t.strip().lower() for t in item["tags"]} & _SINGLETON_BRANCH_TAGS)
+                if core_singletons:
+                    core_entries = [
+                        entry
+                        for entry, is_br in zip(core_entries, core_is_branch, strict=True)
+                        if is_br or not ({t.strip().lower() for t in entry[1]["tags"]} & core_singletons)
+                    ]
+                detail_singletons: set[str] = set()
+                for (_mid, item, _subj), is_br in zip(detail_candidates, detail_is_branch, strict=True):
+                    if is_br:
+                        detail_singletons.update({t.strip().lower() for t in item["tags"]} & _SINGLETON_BRANCH_TAGS)
+                if detail_singletons:
+                    detail_candidates = [
+                        entry
+                        for entry, is_br in zip(detail_candidates, detail_is_branch, strict=True)
+                        if is_br or not ({t.strip().lower() for t in entry[1]["tags"]} & detail_singletons)
+                    ]
+
+            seen_core = {mid for mid, _item in core_entries}
+            seen_details = {mid for mid, _item, _subj in detail_candidates}
             all_ids = seen_core | seen_details
             if all_ids and "review_cards" not in denied:
                 flag_rows = self._fetchall(
@@ -1821,6 +2378,10 @@ class PostgresOpsMixin:
                         unresolved_ids.update(fids)
                         has_review_card = True
 
+        core_blocker_pool = [(mid, item, core_subjects.get(mid)) for mid, item in core_entries]
+        detail_candidates = _apply_blocked_by_readiness(
+            detail_candidates, unresolved_ids, extra_candidates=core_blocker_pool
+        )
         pruned = prune_stale_next_steps(detail_candidates, unresolved_ids)
         details: list[tuple[str, BubbleItem]] = [(mid, item) for mid, item, _subj in pruned]
         limited = "decisions" in denied or "recall" in denied
@@ -1831,7 +2392,7 @@ class PostgresOpsMixin:
             incomplete=incomplete,
             has_candidates=bool(core_entries or details),
             unresolved_ids=unresolved_ids,
-            project=clean_proj,
+            project=cursor_project,
             topic=clean_topic,
             denied=denied,
             limited_by_denial=limited,
@@ -2522,6 +3083,31 @@ class PostgresOpsMixin:
                             "This summary was already undone or retired, so there is nothing left to undo."
                         )
                     summary = "The summary is gone and the original notes are back."
+                elif kind == "branch_promoted":
+                    promoted_ids = [str(x) for x in ref.get("promoted_ids") or []]
+                    sup_branch = [str(x) for x in ref.get("superseded_branch_ids") or []]
+                    sup_base = [str(x) for x in ref.get("superseded_base_ids") or []]
+                    promoted_set = set(promoted_ids)
+                    for oid in [*sup_branch, *sup_base]:
+                        orow = self._fetchone("SELECT * FROM memories WHERE id = %s", [oid])
+                        if (
+                            orow is not None
+                            and orow.get("forgotten_at") is None
+                            and str(orow.get("superseded_by") or "") in promoted_set
+                        ):
+                            self._execute(
+                                "UPDATE memories SET superseded_by = NULL WHERE id = %s",
+                                [oid],
+                            )
+                    for pid in promoted_ids:
+                        self._execute(
+                            "UPDATE memories SET forgotten_at = %s, forget_reason = %s, "
+                            "forget_source_bot = 'system', forget_source_bot_raw = 'system', "
+                            "forget_written_by = %s WHERE id = %s AND forgotten_at IS NULL "
+                            "AND superseded_by IS NULL AND legal_hold = 0",
+                            [stamp, "Branch promotion undone by the owner.", client_id, pid],
+                        )
+                    summary = "Undid the branch promotion and restored the previous memories."
                 self._execute(
                     "UPDATE auto_changes SET undone_at = %s, undone_by = %s WHERE key = %s",
                     [stamp, client_id, receipt_id],

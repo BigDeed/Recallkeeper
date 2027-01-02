@@ -58,7 +58,7 @@ from recallkeeper_mcp.sensitivity import (
     resolve_viewer,
 )
 from recallkeeper_mcp.site_profile import current_profile
-from recallkeeper_mcp.store_bubbles import StoreBubblesMixin
+from recallkeeper_mcp.store_bubbles import StoreBubblesMixin, _branch_tag_sql
 from recallkeeper_mcp.store_fts import (
     RECALL_COMMON_WORDS,
     TEXT_MATCH_CHARS,
@@ -945,16 +945,21 @@ class MemoryStore(
         with self._narrowed_to(where):
             visible_sql, visible_params = self._visible_clause(bot, client_id)
         same_sql, same_params = self._same_scope_sql(where, bot)
+        lowered_tags = {t.strip().lower() for t in tag_list}
+        dup_branch_sql = ""
+        dup_branch_params: tuple[Any, ...] = ()
+        if where.scope == "project" and where.key:
+            dup_branch_sql, dup_branch_params = _branch_tag_sql(lowered_tags)
         existing = self._conn.execute(
             f"""
             SELECT m.* FROM memories m
             WHERE m.content_hash = ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL
               AND m.hidden_by IS NULL
-            {visible_sql}{same_sql}
+            {visible_sql}{same_sql}{dup_branch_sql}
             ORDER BY {_AUTHORITY_SQL} DESC, m.created_at, m.id
             LIMIT 1
             """,
-            (ch, *visible_params, *same_params),
+            (ch, *visible_params, *same_params, *dup_branch_params),
         ).fetchone()
         new_auth = _authority(decision.provenance, decision.note, decision.stored_kind)
         replaces: sqlite3.Row | None = None
@@ -1115,6 +1120,7 @@ class MemoryStore(
             )
         if replaces is None and not supersedes_id and where.scope == "project" and where.key:
             lowered_tags = {t.strip().lower() for t in tag_list}
+            branch_sql, branch_params = _branch_tag_sql(lowered_tags)
             subj_norm = "" if _blank(subject) else subject.strip().lower()
             subj_filter = ""
             subj_params: tuple[Any, ...] = ()
@@ -1131,9 +1137,10 @@ class MemoryStore(
                         "AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ? "
                         "AND m.sensitivity = 'normal' AND m.expires_at IS NULL "
                         "AND LOWER(TRIM(COALESCE(m.subject, ''))) = ? "
+                        f"{branch_sql} "
                         "AND EXISTS (SELECT 1 FROM json_each(m.tags) je WHERE LOWER(CAST(je.value AS TEXT)) = 'goal') "
                         "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
-                        (memory_id, where.key, subj_norm),
+                        (memory_id, where.key, subj_norm, *branch_params),
                     ).fetchone()
                     if prior is not None:
                         from recallkeeper_mcp.client_policy import may_replace_owner_rules
@@ -1177,13 +1184,13 @@ class MemoryStore(
                     SELECT m.id FROM memories m
                     WHERE m.id != ? AND m.forgotten_at IS NULL AND m.superseded_by IS NULL
                       AND m.hidden_by IS NULL AND m.scope = 'project' AND m.scope_key = ?
-                    {visible_sql}{subj_filter}
+                    {visible_sql}{subj_filter}{branch_sql}
                       AND EXISTS (SELECT 1 FROM json_each(m.tags) je
                                   WHERE LOWER(CAST(je.value AS TEXT)) = ?)
                     ORDER BY m.created_at DESC, m.rowid DESC
                     LIMIT 1
                     """,
-                    (memory_id, where.key, *visible_params, *subj_params, stag),
+                    (memory_id, where.key, *visible_params, *subj_params, *branch_params, stag),
                 ).fetchone()
                 if prior is not None:
                     warnings.append(

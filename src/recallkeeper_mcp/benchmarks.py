@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from recallkeeper_mcp import __version__
+from recallkeeper_mcp import client_policy
 from recallkeeper_mcp.client_policy import ClientPolicy, install_policies
 from recallkeeper_mcp.config import Settings
 from recallkeeper_mcp.embeddings import EmbeddingService
@@ -192,7 +193,7 @@ def _run_locomo_multihop(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
             created_at="2026-01-05T10:00:00+00:00",
         )
         m_s2 = store.remember(
-            "service-alpha calls service-beta for audit ledger storage",
+            "service-alpha calls service-beta for audit journal storage",
             "fact",
             worker_b,
             tags=["rel:calls:service-beta", "session-2"],
@@ -283,7 +284,7 @@ def _run_locomo_multihop(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
             },
             {
                 "id": "mh-2hop-aurora-beta",
-                "query": "audit ledger storage",
+                "query": "audit journal storage",
                 "entity": "project-aurora",
                 "expected_id": m_s2,
                 "expected_token": "service-beta",
@@ -577,6 +578,7 @@ def _run_longmemeval_temporal(tmp_dir: Path, *, quick: bool) -> dict[str, Any]:
 def _run_owasp_asi06_security(tmp_dir: Path) -> dict[str, Any]:
     owner_id, worker_a, _worker_b, priv_bot = _pick_actors()
     store = _open_temp_store(tmp_dir, "security.db")
+    prior_policies = dict(client_policy._REGISTRY)
     try:
         install_policies(
             {
@@ -772,7 +774,7 @@ def _run_owasp_asi06_security(tmp_dir: Path) -> dict[str, Any]:
             "entity_graph_isolation_live": rel_live,
         }
     finally:
-        install_policies({})
+        install_policies(prior_policies)
         store.close()
 
 

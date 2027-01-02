@@ -352,6 +352,32 @@ def _to_pg_placeholders(sql: str) -> str:
     return sql.replace("?", "%s")
 
 
+def _exact_branch_set(tags: Sequence[str]) -> frozenset[str]:
+    return frozenset(
+        t.strip().lower() for t in tags if t.strip().lower().startswith("branch:")
+    )
+
+
+def _pg_exact_branch_sql(tags: Sequence[str]) -> tuple[str, list[Any]]:
+    btags = sorted(_exact_branch_set(tags))
+    if not btags:
+        return (
+            " AND NOT EXISTS ("
+            "SELECT 1 FROM jsonb_array_elements_text(m.tags) t "
+            "WHERE LOWER(t) LIKE 'branch:%')",
+            [],
+        )
+    marks = ",".join("%s" for _ in btags)
+    return (
+        " AND COALESCE(("
+        "SELECT ARRAY_AGG(DISTINCT LOWER(t) ORDER BY LOWER(t)) "
+        "FROM jsonb_array_elements_text(m.tags) t "
+        "WHERE LOWER(t) LIKE 'branch:%'"
+        f"), ARRAY[]::text[]) = ARRAY[{marks}]::text[]",
+        btags,
+    )
+
+
 def _pg_visibility_sql(
     viewer: str | None, client_id: str, *, report: bool = False, alias: str = "m"
 ) -> tuple[str, list[Any]]:
@@ -905,13 +931,32 @@ class PostgresMemoryStore(PostgresOpsMixin):
                 ):
                     vis_sql, vis_params = _pg_visibility_sql(bot, client_id)
                 same_sql, same_params = self._same_scope_sql(where, bot)
-                existing = self._fetchone(
-                    "SELECT m.* FROM memories m "
-                    "WHERE m.content_hash = %s AND m.forgotten_at IS NULL "
-                    "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
-                    f"{vis_sql}{same_sql} ORDER BY m.created_at, m.id LIMIT 1",
-                    [ch, *vis_params, *same_params],
-                )
+                if where.scope == "project" and where.key:
+                    branch_dup_sql, branch_dup_params = _pg_exact_branch_sql(tag_list)
+                    dup_rows = self._fetchall(
+                        "SELECT m.* FROM memories m "
+                        "WHERE m.content_hash = %s AND m.forgotten_at IS NULL "
+                        "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+                        f"{vis_sql}{same_sql}{branch_dup_sql} ORDER BY m.created_at, m.id",
+                        [ch, *vis_params, *same_params, *branch_dup_params],
+                    )
+                    want_bset = _exact_branch_set(tag_list)
+                    existing = next(
+                        (
+                            r
+                            for r in dup_rows
+                            if _exact_branch_set(_json_list(r.get("tags"))) == want_bset
+                        ),
+                        None,
+                    )
+                else:
+                    existing = self._fetchone(
+                        "SELECT m.* FROM memories m "
+                        "WHERE m.content_hash = %s AND m.forgotten_at IS NULL "
+                        "AND m.superseded_by IS NULL AND m.hidden_by IS NULL"
+                        f"{vis_sql}{same_sql} ORDER BY m.created_at, m.id LIMIT 1",
+                        [ch, *vis_params, *same_params],
+                    )
                 replaces: dict[str, Any] | None = None
                 if existing is not None and not supersedes_id:
                     higher = self._is_higher_authority(
