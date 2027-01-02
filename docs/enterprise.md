@@ -430,12 +430,34 @@ zero-JS `/console` CSP.
   `cards`, `audit`, `summaries`, `owner_updates`, `bubble`, `jsonl_io`, and `vault_sync`,
   with in-memory keyword recall fallback and atomic key rotation
   (`recallkeeper keygen-encryption`, `recallkeeper rotate-key`).
-- **Signed portable memory bundles (`bundles.py`, `recallkeeper bundle`):** Supports
-  `Ed25519` asymmetric and `HMAC-SHA256` symmetric `.rkbundle` files (`keygen`, `export`,
-  `verify`, `import`). Enforces signature verification, `payload_sha256`, per-record
-  `content_hash`, pre-write DLP across memory and entity fields, strict scope validation,
-  `owner_words` downgrade unless `--trust-owner-words`, and entity-relation remapping on
-  both SQLite and Postgres.
+- **Signed and encrypted portable memory bundles (`bundles.py`, `recallkeeper bundle`):**
+  Defaults to **Hybrid Post-Quantum Cryptography** (`hybrid-mldsa87-ed25519` signing and
+  `hybrid-mlkem1024-x25519` KEM encryption), combining NIST **FIPS 204** (`ML-DSA-87`)
+  and **FIPS 203** (`ML-KEM-1024`) with classical `Ed25519` and `X25519` so security holds
+  if either primitive remains unbroken. Also supports pure **CNSA 2.0** modes (`mldsa87`,
+  `mlkem1024`), legacy `ed25519`, and symmetric `hmac-sha256`.
+  - **Encrypt-then-Sign `.rkbundle` envelopes (`--encrypt-to` / `--decrypt-key`):**
+    Encapsulates with `ML-KEM-1024` (plus ephemeral `X25519` in hybrid mode), derives a
+    32-byte key via `HKDF-SHA-384`, encrypts the canonical payload with `AES-256-GCM`,
+    omits plaintext `payload` from disk, records both `payload_sha384` and
+    `payload_sha256` digests (requiring `payload_sha384` for PQC algorithms), and signs
+    the manifest with `ML-DSA-87 + Ed25519` (both halves must verify).
+  - **Fail-closed verification and import:** `verify_bundle` checks the outer signature
+    and `SHA-384`/`SHA-256` digests before any decapsulation; `import_bundle` requires
+    `--decrypt-key` for encrypted bundles, screens memory and entity fields with DLP
+    before writing, validates strict scopes, downgrades `owner_words` unless
+    `--trust-owner-words`, and remaps `entity_relations` on both SQLite and Postgres.
+- **Post-quantum readiness and OIDC (`crypto_at_rest.py`, `oidc_auth.py`):**
+  Run `recallkeeper crypto-status [--json]` to inspect live `cryptography` / OpenSSL PQC
+  capabilities (`cnsa_2_0_ready`, `AES-256-GCM`, `HKDF-SHA-384`, default bundle signing
+  and KEM algorithms, and supported OIDC PQC JWT algorithms). `OidcVerifier` accepts
+  `ML-DSA-65` and `ML-DSA-87` JWTs using `kty="AKP"` JWKs (strict base64url `pub`, exact
+  byte lengths `1952` / `2592`, matching `alg`, `use in (None, "sig")`).
+- **TLS 1.3 hybrid transport guidance:** Terminate external HTTPS in front of Recallkeeper
+  using a reverse proxy or gateway built on OpenSSL 3.5+ / BoringSSL (for example Caddy,
+  nginx, Cloudflare Tunnel, or Envoy) configured for TLS 1.3 with the hybrid post-quantum
+  key exchange group **`X25519MLKEM768`** (preferred) alongside `X25519` fallback while
+  keeping Recallkeeper bound to loopback `127.0.0.1:47840`.
 
 ## 9. PyPI Trusted Publishing setup checklist
 
@@ -477,8 +499,8 @@ Overall verdict: **PASS**
 | Cross-tenant leak rate | 0.000000 | == 0.000000 |
 | Mandatory LLM ingestion cost | $0.00 | == $0.00 |
 | CORE_TOOLS schema bytes | 8995 | < 9000 |
-| P50 write latency | 0.555 ms | informational |
-| P95 recall latency | 0.473 ms | informational |
+| P50 write latency | 0.547 ms | informational |
+| P95 recall latency | 0.470 ms | informational |
 
 ## Track Breakdown
 
@@ -486,6 +508,6 @@ Overall verdict: **PASS**
 | --- | --- |
 | locomo_multihop | accuracy=1.0000, top1=1.0000, top3=1.0000, ask=1.0000, multihop=1.0000, graph_live=True |
 | longmemeval_temporal | accuracy=1.0000, updates=1.0000, temporal=1.0000, abstention=1.0000, bitemporal_live=True |
-| owasp_asi06_security | passed=12/12, minja=1.0000, agentpoison=1.0000, rejection=1.0000, dlp=1.0000, leaks=0/11 |
-| performance_tco | write_p50=0.555ms, write_p95=0.759ms, recall_p50=0.385ms, recall_p95=0.473ms, ask_p50=0.667ms, bubble_p50=5.294ms |
+| owasp_asi06_security | passed=15/15, minja=1.0000, agentpoison=1.0000, rejection=1.0000, dlp=1.0000, leaks=0/11, pqc=True |
+| performance_tco | write_p50=0.547ms, write_p95=0.703ms, recall_p50=0.384ms, recall_p95=0.470ms, ask_p50=0.652ms, bubble_p50=5.207ms |
 ```

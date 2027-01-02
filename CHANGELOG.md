@@ -76,18 +76,35 @@ new), and the console `_CSP` remains strict zero-JS.
     `postgres_ops.py`) with in-memory keyword fallback and `rotate_encryption_key()`,
     plus CLI `keygen-encryption`, `rotate-key`, and `bundle keygen|export|verify|import`.
 
+- **Wave 5 (`90d8dd1`): NIST FIPS 203/204 hybrid post-quantum cryptography and CNSA 2.0 standard.**
+  - Added `pqc_status()` in `crypto_at_rest.py` and CLI `recallkeeper crypto-status [--json]`
+    reporting live `AES-256-GCM`, `HKDF-SHA-384`, `ML-DSA-87`, `ML-KEM-1024`, and OpenSSL
+    readiness with zero new dependencies.
+  - Made `hybrid-mldsa87-ed25519` signing and `hybrid-mlkem1024-x25519` KEM encryption the
+    default in `bundles.py` (alongside pure CNSA 2.0 `mldsa87` / `mlkem1024`, legacy
+    `ed25519`, and `hmac-sha256`), using Encrypt-then-Sign `.rkbundle` envelopes,
+    `HKDF-SHA-384`, dual `payload_sha384` / `payload_sha256` manifest digests (requiring
+    `payload_sha384` for PQC algorithms), and `--algorithm` / `--kem-private` /
+    `--kem-public` / `--kem-algorithm` / `--encrypt-to` / `--decrypt-key` CLI flags.
+  - Extended `oidc_auth.py` with `ML-DSA-65` and `ML-DSA-87` JWT verification using
+    `kty="AKP"` JWKs (strict base64url `pub`, exact lengths `1952` / `2592`).
+  - Added PQC red-team checks to `benchmarks.py` (`15/15`, `pqc=True`) and added live
+    `pgvector` v1.2.0 coverage in `tests/test_v100_postgres_live.py` (with `entity_relations`
+    truncation, `call_scope` wrapping, and `backs_up` relation import verification).
+
 **Files.** New modules (`hooks.py`, `mcp_resources.py`, `benchmarks.py`,
 `entity_graph.py`, `playbooks.py`, `dream.py`, `crypto_at_rest.py`, `bundles.py`),
-`scripts/run_benchmarks.py`, updated core/storage/search/bubble/CLI/maintenance modules,
-packaging pins (`pyproject.toml`, `src/recallkeeper_mcp/__init__.py`, `uv.lock`,
+`scripts/run_benchmarks.py`, updated core/storage/search/bubble/CLI/maintenance/OIDC
+modules, packaging pins (`pyproject.toml`, `src/recallkeeper_mcp/__init__.py`, `uv.lock`,
 `deploy/helm/recallkeeper/Chart.yaml`, `docker-compose.yml`), docs (`README.md`,
 `docs/enterprise.md`, `CHANGELOG.md`), updated legacy tests, and `tests/test_v120_*.py`.
 
-**Tests and risks.** Added comprehensive `tests/test_v120_wave{1,2,3,4}_*.py` suites and
-verified with `ruff`, 3-OS `mypy`, `uv build`, full `pytest`, `eval_bubbles.py`,
-`eval_bubbles_llm.py --provider dry-run --tier all`, and `scripts/run_benchmarks.py`.
-Migration `v12` is additive and rolls back cleanly to exact `v11` DDL. All new optional
-features (`RERANK`, `DREAM`, `ENCRYPTION_KEY_FILE`) remain off until enabled.
+**Tests and risks.** Added comprehensive `tests/test_v120_wave{1,2,3,4}_*.py` and
+`tests/test_v120_wave5_pqc.py` suites and verified with `ruff`, 3-OS `mypy`, `uv build`,
+full `pytest`, `eval_bubbles.py`, `eval_bubbles_llm.py --provider dry-run --tier all`, and
+`scripts/run_benchmarks.py`. Migration `v12` is additive and rolls back cleanly to exact
+`v11` DDL. All new optional features (`RERANK`, `DREAM`, `ENCRYPTION_KEY_FILE`) remain
+off until enabled.
 
 **Bot-visible behavior.** Default 6-tool `core` MCP schemas (`8995` bytes) and
 `server_instructions` (`450` words) are unchanged. MCP Resources (4 static, 4 templates)

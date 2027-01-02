@@ -610,8 +610,9 @@ recallkeeper benchmark [--quick] [--json] [--output PATH]
                                           # reproducible 4-track accuracy/security scorecard
 recallkeeper keygen-encryption --key-file PATH [--kid k1] [--json]
 recallkeeper rotate-key [--old-key-file PATH] --new-key-file PATH [--json]
+recallkeeper crypto-status [--json]       # report NIST FIPS 203/204 & CNSA 2.0 PQC readiness
 recallkeeper bundle keygen|export|verify|import ...
-                                          # Ed25519 / HMAC-SHA256 signed .rkbundle transfer
+                                          # hybrid ML-DSA-87+Ed25519 / ML-KEM-1024+X25519 .rkbundle
 recallkeeper upkeep [--preview]           # the nightly upkeep now (or dry-run preview without writing)
 recallkeeper rejected list                # values the owner called wrong (ids and keys only)
 recallkeeper rejected remove <id>         # lift one, with a receipt
@@ -988,8 +989,12 @@ additive SQLite schema `v11`):
   opt-in late-interaction / cross-encoder reranking (`RECALLKEEPER_RERANK=1`), procedural
   playbooks and branch overlays (`project@branch`, `blocked-by:*`, `branch-promote`),
   opt-in sleep-time dream consolidation (`RECALLKEEPER_DREAM=1`), optional `AES-256-GCM`
-  at-rest encryption (`RECALLKEEPER_ENCRYPTION_KEY_FILE`), signed `.rkbundle` portable
-  transfer (`Ed25519` / `HMAC-SHA256`), and the 4-track reproducible benchmark suite
+  at-rest encryption (`RECALLKEEPER_ENCRYPTION_KEY_FILE`), default hybrid post-quantum
+  cryptography (`ML-DSA-87 + Ed25519` signing, `ML-KEM-1024 + X25519` KEM encryption,
+  `AES-256-GCM`, and `SHA-384` digests; inspect via `recallkeeper crypto-status`),
+  signed/encrypted `.rkbundle` portable transfer (with pure CNSA 2.0 `mldsa87` / `mlkem1024`
+  and legacy `ed25519` / `hmac-sha256` support), `ML-DSA-65`/`ML-DSA-87` OIDC `kty="AKP"`
+  JWT verification, and the 4-track reproducible benchmark suite
   (`scripts/run_benchmarks.py`).
 
 See [docs/enterprise.md](docs/enterprise.md) for configuration details, migration v11
