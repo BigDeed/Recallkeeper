@@ -67,7 +67,11 @@ def _fts_row_tokens(size: bytes | None) -> int:
 
 def _bm25_idf(rows: int, hits: int) -> float:
     """FTS5's idf of a phrase found in `hits` of `rows` rows."""
-    idf = math.log((rows - hits + 0.5) / (hits + 0.5))
+    num = rows - hits + 0.5
+    den = hits + 0.5
+    if rows <= 0 or hits < 0 or num <= 0.0 or den <= 0.0:
+        return _BM25_MIN_IDF
+    idf = math.log(num / den)
     return idf if idf > 0.0 else _BM25_MIN_IDF
 
 def _escape_like(term: str) -> str:
@@ -378,18 +382,22 @@ class StoreFtsMixin(_StoreMixinHost):
         has an FTS row, both indexed by rowid."""
         hit = cache.get("fts-sizes")
         if hit is None:
-            top = int(self._conn.execute(
-                "SELECT MAX(COALESCE((SELECT MAX(rowid) FROM memories), 0), "
-                "COALESCE((SELECT MAX(id) FROM memories_fts_docsize), 0))"
-            ).fetchone()[0])
-            sizes = np.zeros(top + 1, dtype=np.float64)
-            present = np.zeros(top + 1, dtype=bool)
             ids_text, hex_text, n_rows = self._conn.execute(
                 "SELECT group_concat(id), group_concat(hex(sz), ''), COUNT(*) FROM "
                 "(SELECT id, sz FROM memories_fts_docsize ORDER BY id)"
             ).fetchone()
+            mem_top = int(
+                self._conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM memories").fetchone()[0]
+            )
             if n_rows:
                 rowids = np.array(ids_text.split(","), dtype=np.int64)
+                top = max(mem_top, int(rowids.max()))
+            else:
+                rowids = np.zeros(0, dtype=np.int64)
+                top = mem_top
+            sizes = np.zeros(top + 1, dtype=np.float64)
+            present = np.zeros(top + 1, dtype=bool)
+            if n_rows:
                 present[rowids] = True
                 data = np.frombuffer(bytes.fromhex(hex_text or ""), dtype=np.uint8)
                 if data.size == 3 * n_rows and (data.size == 0 or int(data.max()) < 0x80):
@@ -397,7 +405,9 @@ class StoreFtsMixin(_StoreMixinHost):
                     sizes[rowids] = data.reshape(-1, 3).astype(np.int64).sum(axis=1)
                 else:
                     for rowid, size in self._conn.execute("SELECT id, sz FROM memories_fts_docsize"):
-                        sizes[int(rowid)] = _fts_row_tokens(size)
+                        rid = int(rowid)
+                        if 0 <= rid < sizes.shape[0]:
+                            sizes[rid] = _fts_row_tokens(size)
             hit = cache["fts-sizes"] = (sizes, present)
         return hit
 
@@ -468,7 +478,13 @@ class StoreFtsMixin(_StoreMixinHost):
             counts = None
             totals = self._fts_index_totals(cache)
             sizes = self._fts_sizes(cache)[0]
-            if totals is not None and rowids.size == ranks.size and int(rowids.max()) < sizes.shape[0]:
+            if (
+                totals is not None
+                and totals[0] >= int(n)
+                and totals[1] > 0.0
+                and rowids.size == ranks.size
+                and int(rowids.max()) < sizes.shape[0]
+            ):
                 g_idf = _bm25_idf(totals[0], int(n))
                 s = -ranks / g_idf
                 norm = _BM25_K1 * (1 - _BM25_B + _BM25_B * sizes[rowids] / totals[1])

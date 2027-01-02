@@ -31,6 +31,12 @@ from recallkeeper_mcp.entities import (
     memory_haystack,
     require_entities,
 )
+from recallkeeper_mcp.entity_graph import (
+    StoreGraphMixin,
+    _record_memory_relations_in_tx,
+    extract_validity_from_tags,
+    validate_validity,
+)
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.migrations import SchemaVersionError, apply_migrations, schema_status
 from recallkeeper_mcp.provenance import GOVERNED_KINDS, decide_kind
@@ -152,18 +158,13 @@ def _policy_principal(client_id: str) -> str | None:
     return val if isinstance(val, str) and val.strip() else None
 
 
-class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaintenanceMixin):
+class MemoryStore(
+    StoreGraphMixin, StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaintenanceMixin
+):
     """The memory database with concurrent WAL readers and one serialized writer.
 
-    Threads: `_write_lock` (`RLock`) guards the primary read-write connection, write
-    transactions, and schema mutations. Read methods run inside `_read_scope()`, which checks
-    out a pooled `?mode=ro` WAL connection (`PRAGMA query_only=ON`) so reads overlap with each
-    other and proceed while a writer computes embeddings or commits. `_index_lock` guards
-    mutations, `refresh()`, and `snapshot()` on the copy-on-write `VectorIndex`; queries run
-    lock-free against immutable `VectorSnapshot` views. `exclusive()` is a fair barrier that
-    waits for active readers to drain and blocks new readers until it exits. Lock order:
-    `_write_lock` first, then `_index_lock` or the embedding model's lock, never the reverse.
-    """
+    Threads: `_write_lock` guards the primary RW connection and transactions; `_read_scope()`
+    checks out pooled `?mode=ro` WAL readers. Lock order: `_write_lock` -> `_index_lock`."""
 
     def __init__(
         self,
@@ -745,22 +746,28 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
 
     @staticmethod
     def _write_scope_out(row: Any) -> dict[str, Any]:
-        """The scope keys of a write's response (remember, supersede): always the same two."""
-        return {
+        """The scope keys (and optional validity bounds) of a write's response."""
+        out: dict[str, Any] = {
             "scope": row_get(row, "scope") or "shared",
             "expires_at": row_get(row, "expires_at"),
         }
+        for col in ("valid_from", "valid_until"):
+            val = row_get(row, col)
+            if val is not None:
+                out[col] = val
+        return out
 
     @staticmethod
     def _scope_item(row: Any) -> dict[str, Any]:
-        """The scope keys of a returned item: scope always, the rest only when set."""
+        """Scope and optional bi-temporal keys of a returned item."""
         item: dict[str, Any] = {"scope": row_get(row, "scope") or "shared"}
         key = row_get(row, "scope_key")
         if key is not None and item["scope"] == "project":
             item["project"] = key
-        expires = row_get(row, "expires_at")
-        if expires is not None:
-            item["expires_at"] = expires
+        for col in ("expires_at", "valid_from", "valid_until"):
+            val = row_get(row, col)
+            if val is not None:
+                item[col] = val
         return item
 
     def _write_extras(
@@ -780,42 +787,15 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         return self.remember_detailed(*args, **kwargs)["id"]
 
     def remember_detailed(
-        self,
-        content: str,
-        kind: str,
-        source_bot: str,
-        tags: list[str] | None = None,
-        subject: str | None = None,
-        supersedes_id: str | None = None,
-        created_at: str | None = None,
-        entities: list[str] | None = None,
-        provenance: str | None = None,
-        source_ref: str | None = None,
-        enforce: bool = True,
-        event_date: str | None = None,
-        sensitivity: str | None = None,
-        client_id: str = "fleet",
-        *,
-        vector: Any = None,
-        written_by: str | None = None,
-        entity_link_source: str = "manual",
-        write_scope: WriteScope | None = None,
-        principal: str | None = None,
+        self, content: str, kind: str, source_bot: str, tags: list[str] | None = None,
+        subject: str | None = None, supersedes_id: str | None = None, created_at: str | None = None,
+        entities: list[str] | None = None, provenance: str | None = None, source_ref: str | None = None,
+        enforce: bool = True, event_date: str | None = None, sensitivity: str | None = None,
+        client_id: str = "fleet", *, vector: Any = None, written_by: str | None = None,
+        entity_link_source: str = "manual", write_scope: WriteScope | None = None,
+        principal: str | None = None, valid_from: str | None = None, valid_until: str | None = None,
     ) -> dict[str, Any]:
-        """Store a memory and report what was actually stored.
-
-        `enforce=False` is for trusted admin imports only: it skips the rule that only
-        the owner's own words can be a rule or decision. `client_id` is the calling token's
-        client: duplicate and supersede checks only match rows that client may see.
-        `vector` is a precomputed embedding of `content` (for example from a near-duplicate
-        check) that is stored instead of embedding the text again. Otherwise the text is
-        embedded here, BEFORE the write transaction starts, so BEGIN IMMEDIATE never waits on
-        the model (the vector is only stored when the write creates a new row). `written_by`
-        is stamped on a new row (default: `client_id`, the calling token's client).
-        `entity_link_source` is the link source of `entities` (the summary job passes "system",
-        so its own links never count as a bot's links made on purpose). `write_scope` is where
-        the row goes (default shared, see scopes.py).
-        """
+        """Store a memory and return the stored record metadata (embeds outside _write_transaction)."""
         if vector is None:
             vector = self._embed_foreground(content)
         with self._narrowed_to(write_scope):
@@ -827,6 +807,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                 enforce=enforce, event_date=event_date, sensitivity=sensitivity, client_id=client_id,
                 vector=vector, written_by=written_by, entity_link_source=entity_link_source,
                 near_duplicate=near_duplicate, write_scope=write_scope, principal=principal,
+                valid_from=valid_from, valid_until=valid_until,
             )
         return self._after_owner_write(out, source_bot, client_id)
 
@@ -885,30 +866,14 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         return hit
 
     def _remember_detailed_in_tx(
-        self,
-        content: str,
-        kind: str,
-        source_bot: str,
-        tags: list[str] | None = None,
-        subject: str | None = None,
-        supersedes_id: str | None = None,
-        created_at: str | None = None,
-        entities: list[str] | None = None,
-        provenance: str | None = None,
-        source_ref: str | None = None,
-        enforce: bool = True,
-        event_date: str | None = None,
-        sensitivity: str | None = None,
-        *,
-        client_id: str,
-        skip_secret_check: bool = False,
-        inherit_entities_from: str | None = None,
-        vector: Any = None,
-        written_by: str | None = None,
-        entity_link_source: str = "manual",
-        near_duplicate: tuple[str, float] | None = None,
-        write_scope: WriteScope | None = None,
-        principal: str | None = None,
+        self, content: str, kind: str, source_bot: str, tags: list[str] | None = None,
+        subject: str | None = None, supersedes_id: str | None = None, created_at: str | None = None,
+        entities: list[str] | None = None, provenance: str | None = None, source_ref: str | None = None,
+        enforce: bool = True, event_date: str | None = None, sensitivity: str | None = None,
+        *, client_id: str, skip_secret_check: bool = False, inherit_entities_from: str | None = None,
+        vector: Any = None, written_by: str | None = None, entity_link_source: str = "manual",
+        near_duplicate: tuple[str, float] | None = None, write_scope: WriteScope | None = None,
+        principal: str | None = None, valid_from: str | None = None, valid_until: str | None = None,
     ) -> dict[str, Any]:
         if kind != "note":
             parse_kind(kind)
@@ -952,6 +917,11 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         )
         decision = decide_kind(kind, provenance, source_ref, bot, enforce)
         tag_list = parse_tags(tags)
+        tag_vf, tag_vu = extract_validity_from_tags(tag_list)
+        vf, vu = validate_validity(
+            valid_from if valid_from is not None else tag_vf,
+            valid_until if valid_until is not None else tag_vu,
+        )
         ref = source_ref.strip() if source_ref and source_ref.strip() else None
         if not skip_secret_check:
             check_no_secrets(content, subject, " ".join(tag_list))
@@ -1090,6 +1060,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
             "scope": where.scope,
             "scope_key": where.key,
             "expires_at": where.expires_at,
+            "valid_from": vf,
+            "valid_until": vu,
         }
         row_values.update(
             self._write_extras(content, subject, tag_list, bot, event_basis, event_date)
@@ -1114,8 +1086,13 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
         if vector is not None:
             self._store_vector(memory_id, vector)
         link_memory(self._conn, memory_id, explicit, entity_link_source)
-        auto = EntityMatcher(self._conn).match(memory_haystack(content, subject, tag_list))
+        matcher = EntityMatcher(self._conn)
+        auto = matcher.match(memory_haystack(content, subject, tag_list))
         link_memory(self._conn, memory_id, auto, "auto")
+        _record_memory_relations_in_tx(
+            self._conn, memory_id, content, tag_list, list(dict.fromkeys([*explicit, *auto])),
+            matcher, valid_from=vf, valid_until=vu, created_at=ts,
+        )
         if supersedes_id:
             self._mark_superseded(supersedes_id, memory_id, bot, client_id)
         if inherit_entities_from:
@@ -1468,7 +1445,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
     def supersede_detailed(
         self, old_id: str, new_content: str, source_bot: str, kind: str | None = None,
         tags: list[str] | None = None, subject: str | None = None, provenance: str | None = None,
-        source_ref: str | None = None, client_id: str = "fleet", *, principal: str | None = None,
+        source_ref: str | None = None, client_id: str = "fleet", *,
+        principal: str | None = None, valid_from: str | None = None, valid_until: str | None = None,
     ) -> dict[str, Any]:
         require_bot(source_bot)
         with self._read_scope():
@@ -1490,8 +1468,8 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                     new_content, use_kind, source_bot, tags=use_tags, subject=use_subject,
                     provenance=provenance, source_ref=source_ref, sensitivity=old["sensitivity"],
                     supersedes_id=old_id, client_id=client_id, skip_secret_check=True,
-                    inherit_entities_from=old_id, vector=vector,
-                    write_scope=WriteScope.from_row(old), principal=use_principal,
+                    inherit_entities_from=old_id, vector=vector, write_scope=WriteScope.from_row(old),
+                    principal=use_principal, valid_from=valid_from, valid_until=valid_until,
                 )
             return self._after_owner_write(out, source_bot, client_id)
 
@@ -1592,6 +1570,7 @@ class MemoryStore(StoreSearchMixin, StoreBubblesMixin, StoreFtsMixin, StoreMaint
                     )
                     self._conn.execute("DELETE FROM memory_use WHERE memory_id = ?", (memory_id,))
                     self._conn.execute("DELETE FROM memory_embeddings WHERE memory_id = ?", (memory_id,))
+                    self._conn.execute("DELETE FROM entity_relations WHERE memory_id = ?", (memory_id,))
                     _scrub_subject_aux_tables(
                         self._conn, delete_ids={memory_id}, entity_id=None, entity_deleted=False, scrub_rejected=False
                     )

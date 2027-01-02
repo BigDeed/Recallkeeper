@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
 
 from recallkeeper_mcp.config import RecallFloor, parse_min_cosine
-from recallkeeper_mcp.dates import normalize_created_at
+from recallkeeper_mcp.dates import normalize_created_at, parse_iso_date
+from recallkeeper_mcp.embeddings import rerank_candidates, rerank_enabled
 from recallkeeper_mcp.entities import EntityMatcher, resolve_entity
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.store_fts import (
@@ -51,6 +52,105 @@ class StoreSearchMixin(_StoreMixinHost):
             client_id: str = "fleet",
         ) -> set[str]: ...
 
+        def graph_candidate_memory_ids(
+            self,
+            seed_entities: Sequence[str],
+            *,
+            hops: int = 2,
+            as_of: str | None = None,
+            viewer: str | None = None,
+            client_id: str = "fleet",
+            limit: int = 40,
+        ) -> dict[str, float]: ...
+
+    @staticmethod
+    def _normalize_as_of(value: str | date | None) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        text = str(value).strip()
+        if not text:
+            return None
+        return parse_iso_date(text)
+
+    @classmethod
+    def _split_as_of_tags(
+        cls, tags: list[str] | None, as_of: str | date | None
+    ) -> tuple[list[str] | None, str | None]:
+        resolved = cls._normalize_as_of(as_of)
+        if not tags:
+            return tags, resolved
+        kept: list[str] = []
+        for raw in tags:
+            text = str(raw).strip()
+            if text.lower().startswith("as-of:"):
+                parsed = parse_iso_date(text[6:].strip())
+                if resolved is not None and resolved != parsed:
+                    raise ValueError(f"Conflicting as-of dates: {resolved!r} and {parsed!r}.")
+                resolved = parsed
+            else:
+                kept.append(raw)
+        return (kept or None), resolved
+
+    def _has_validity_columns(self) -> bool:
+        cols = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(memories)")}
+        return "valid_from" in cols and "valid_until" in cols
+
+    def _temporal_clause(
+        self,
+        as_of_day: str | None,
+        include_superseded: bool,
+        *,
+        today_iso: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        has_val = self._has_validity_columns()
+        if as_of_day is not None:
+            sql = (
+                " AND substr(m.created_at, 1, 10) <= ?"
+                " AND (m.superseded_by IS NULL OR EXISTS ("
+                "SELECT 1 FROM memories s WHERE s.id = m.superseded_by"
+                " AND substr(s.created_at, 1, 10) > ?))"
+            )
+            params: list[Any] = [as_of_day, as_of_day]
+            if has_val:
+                sql += (
+                    " AND (m.valid_from IS NULL OR substr(m.valid_from, 1, 10) <= ?)"
+                    " AND (m.valid_until IS NULL OR ? <= substr(m.valid_until, 1, 10))"
+                )
+                params.extend([as_of_day, as_of_day])
+            return sql, params
+        if not include_superseded and has_val:
+            day = today_iso or date.today().isoformat()
+            return " AND (m.valid_until IS NULL OR substr(m.valid_until, 1, 10) >= ?)", [day]
+        return "", []
+
+    def _graph_candidate_ids(
+        self,
+        seed_entities: Sequence[str],
+        *,
+        hops: int = 2,
+        as_of: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        limit: int = 40,
+    ) -> dict[str, float]:
+        fn = getattr(self, "graph_candidate_memory_ids", None)
+        if not callable(fn):
+            return {}
+        return dict(
+            fn(
+                seed_entities,
+                hops=hops,
+                as_of=as_of,
+                viewer=viewer,
+                client_id=client_id,
+                limit=limit,
+            )
+        )
+
     def ask(
         self,
         question: str,
@@ -62,6 +162,7 @@ class StoreSearchMixin(_StoreMixinHost):
         today: date | None = None,
         tz: tzinfo | None = None,
         denied: frozenset[str] = frozenset(),
+        as_of: str | date | None = None,
     ) -> dict[str, Any]:
         """One answer with a confidence level (see ask.py). recall is the only candidate
         source, with the caller's visibility. One clock: `today` defaults to the date in `tz`
@@ -74,7 +175,7 @@ class StoreSearchMixin(_StoreMixinHost):
             DATE_POOL,
             build_ask,
         )
-        from recallkeeper_mcp.cues import date_range, generic_rest
+        from recallkeeper_mcp.cues import as_of_cue, date_range, generic_rest
 
         if "recall" in denied:
             raise ValueError(f"Token client {client_id!r} may not call tool 'recall'.")
@@ -84,13 +185,21 @@ class StoreSearchMixin(_StoreMixinHost):
         limit = max(1, min(int(limit), ASK_MAX_LIMIT))
         if today is None:
             today = datetime.now(tz).date() if tz is not None else date.today()
-        span = date_range(question, today)
+        today_iso = today.isoformat()
+        as_of_day = self._normalize_as_of(as_of)
+        work_question = question
+        if as_of_day is None:
+            cue = as_of_cue(question, today)
+            if cue is not None:
+                as_of_day = cue.day.isoformat()
+                work_question = cue.without_phrase(question)
+        span = date_range(work_question, today)
         if span is not None:
             # The date filter runs after recall, so ask for a large pool, and leave the date
             # words out of the search.
-            text, pool = span.without_phrase(question), DATE_POOL
+            text, pool = span.without_phrase(work_question), DATE_POOL
         else:
-            text, pool = question, limit * CANDIDATE_FACTOR
+            text, pool = work_question, limit * CANDIDATE_FACTOR
         try:
             if span is not None and (not re.search(r"\w", text) or generic_rest(text)):
                 # Only a date phrase, or a date phrase with words that ask for nothing in
@@ -98,15 +207,19 @@ class StoreSearchMixin(_StoreMixinHost):
                 # nothing to search for, so read that range directly.
                 candidates = self.rows_in_range(
                     span.start, span.end, entity=entity, viewer=viewer, client_id=client_id,
-                    limit=DATE_POOL, tz=tz,
+                    limit=DATE_POOL, tz=tz, as_of=as_of_day, _today_iso=today_iso,
                 )
             else:
                 # recall embeds the text before it takes the store lock.
                 candidates = self.recall(
-                    text, limit=pool, entity=entity, viewer=viewer, client_id=client_id
+                    text, limit=pool, entity=entity, viewer=viewer, client_id=client_id,
+                    as_of=as_of_day, _today_iso=today_iso,
                 )
                 if span is not None and entity is None:
-                    candidates = self._with_entity_range(question, candidates, span, viewer, client_id, tz)
+                    candidates = self._with_entity_range(
+                        work_question, candidates, span, viewer, client_id, tz,
+                        as_of=as_of_day, _today_iso=today_iso,
+                    )
             from recallkeeper_mcp.ask import CONFIDENCE_LEVELS, row_day
             from recallkeeper_mcp.summaries import is_summary
 
@@ -157,6 +270,17 @@ class StoreSearchMixin(_StoreMixinHost):
                         with_dispute="review_cards" not in denied,
                         today=today,
                     )
+                    related_items = built.get("related")
+                    if related_items and (as_of_day is not None or self._has_validity_columns()):
+                        rel_sql, rel_params = self._temporal_clause(
+                            as_of_day, False, today_iso=today_iso
+                        )
+                        if rel_sql:
+                            rel_ids = [str(item["id"]) for item in related_items if "id" in item]
+                            ok_rel = self._ids_matching(rel_ids, rel_sql, rel_params)
+                            built["related"] = [
+                                item for item in related_items if str(item.get("id")) in ok_rel
+                            ]
                     return self._summary_answer(built, filtered, viewer=viewer, client_id=client_id)
 
             out = _eval_candidates(candidates)
@@ -174,10 +298,15 @@ class StoreSearchMixin(_StoreMixinHost):
                     span=span,
                     viewer=viewer,
                     client_id=client_id,
+                    as_of=as_of_day,
+                    _today_iso=today_iso,
                 )
                 if len(merged) > len(candidates):
                     if span is not None and entity is None:
-                        merged = self._with_entity_range(question, merged, span, viewer, client_id, tz)
+                        merged = self._with_entity_range(
+                            work_question, merged, span, viewer, client_id, tz,
+                            as_of=as_of_day, _today_iso=today_iso,
+                        )
                     out2 = _eval_candidates(merged)
                     if CONFIDENCE_LEVELS.index(out2["confidence"]) > CONFIDENCE_LEVELS.index(
                         out["confidence"]
@@ -200,6 +329,8 @@ class StoreSearchMixin(_StoreMixinHost):
         span: Any,
         viewer: str | None,
         client_id: str,
+        as_of: str | date | None = None,
+        _today_iso: str | None = None,
     ) -> list[dict[str, Any]]:
         """Deterministic second-pass candidate expansion (R3-e) when Pass 1 is unsure.
 
@@ -254,11 +385,15 @@ class StoreSearchMixin(_StoreMixinHost):
                 if tokens:
                     entity_aliases[eid] = tokens
 
+        as_of_day = self._normalize_as_of(as_of)
         extra: list[dict[str, Any]] = []
         for eid in cued:
             if entity is None:
                 extra.extend(
-                    self.recall(text, limit=pool, entity=eid, viewer=viewer, client_id=client_id)
+                    self.recall(
+                        text, limit=pool, entity=eid, viewer=viewer, client_id=client_id,
+                        as_of=as_of_day, _today_iso=_today_iso,
+                    )
                 )
             alias_tokens = entity_aliases.get(eid)
             if alias_tokens:
@@ -269,6 +404,8 @@ class StoreSearchMixin(_StoreMixinHost):
                         entity=entity,
                         viewer=viewer,
                         client_id=client_id,
+                        as_of=as_of_day,
+                        _today_iso=_today_iso,
                     )
                 )
         if span is None:
@@ -289,6 +426,8 @@ class StoreSearchMixin(_StoreMixinHost):
                         entity=entity,
                         viewer=viewer,
                         client_id=client_id,
+                        as_of=as_of_day,
+                        _today_iso=_today_iso,
                     )
                 )
                 extra.extend(
@@ -299,6 +438,8 @@ class StoreSearchMixin(_StoreMixinHost):
                         entity=entity,
                         viewer=viewer,
                         client_id=client_id,
+                        as_of=as_of_day,
+                        _today_iso=_today_iso,
                     )
                 )
 
@@ -331,12 +472,16 @@ class StoreSearchMixin(_StoreMixinHost):
         merged = list(candidates)
         with self._read_scope():
             visible_sql, visible_params = self._visible_clause(viewer, client_id)
-            active = self._active_filter(False) + visible_sql
+            temporal_sql, temporal_params = self._temporal_clause(
+                as_of_day, False, today_iso=_today_iso
+            )
+            active = self._active_filter(as_of_day is not None) + visible_sql + temporal_sql
+            active_params = [*visible_params, *temporal_params]
             real_kw_ids = self._real_keyword_ids(
                 text,
                 [r["id"] for r in new_rows],
                 active,
-                visible_params,
+                active_params,
                 viewer=viewer,
                 client_id=client_id,
             )
@@ -349,7 +494,7 @@ class StoreSearchMixin(_StoreMixinHost):
                     snap = cand_snap
                     scores = snap.scores(qvec)
                     if scores is not None:
-                        population = self._population_positions(snap, active, visible_params)
+                        population = self._population_positions(snap, active, active_params)
                         stats = z_stats(scores[population], self.recall_floor.min_rows)
             for row in new_rows:
                 pos = snap.position(row["id"]) if (snap is not None and scores is not None) else None
@@ -431,6 +576,9 @@ class StoreSearchMixin(_StoreMixinHost):
         viewer: str | None,
         client_id: str,
         tz: tzinfo | None,
+        *,
+        as_of: str | date | None = None,
+        _today_iso: str | None = None,
     ) -> list[dict[str, Any]]:
         """R3-c J: a question with a date phrase that names exactly one entity that is not
         common (ask.common_entities, counted over the caller's rows) also reads that entity's
@@ -451,7 +599,7 @@ class StoreSearchMixin(_StoreMixinHost):
             return candidates
         extra = self.rows_in_range(
             span.start, span.end, entity=cued[0], viewer=viewer, client_id=client_id,
-            limit=DATE_POOL, tz=tz,
+            limit=DATE_POOL, tz=tz, as_of=as_of, _today_iso=_today_iso,
         )
         seen = {c["id"] for c in candidates}
         return list(candidates) + [r for r in extra if r["id"] not in seen]
@@ -466,6 +614,9 @@ class StoreSearchMixin(_StoreMixinHost):
         client_id: str = "fleet",
         limit: int = 100,
         tz: tzinfo | None = None,
+        *,
+        as_of: str | date | None = None,
+        _today_iso: str | None = None,
     ) -> list[dict[str, Any]]:
         """Current memories the viewer may see whose day falls in [start, end], newest first, at
         most `limit`, as recall items (matched_by "recent"). The day is ask.row_day: a date from
@@ -479,7 +630,11 @@ class StoreSearchMixin(_StoreMixinHost):
 
         from recallkeeper_mcp.ask import row_day
 
+        as_of_day = self._normalize_as_of(as_of)
         visible_sql, visible_params = self._visible_clause(viewer, client_id)
+        temporal_sql, temporal_params = self._temporal_clause(
+            as_of_day, False, today_iso=_today_iso
+        )
         extra_sql, extra_params = self._apply_filters(
             None, None, None, entity, viewer=viewer, client_id=client_id
         )
@@ -488,12 +643,13 @@ class StoreSearchMixin(_StoreMixinHost):
         cursor = self._conn.execute(
             f"""
             SELECT m.* FROM memories m
-            WHERE {self._active_filter(False)}{visible_sql}{extra_sql}
+            WHERE {self._active_filter(as_of_day is not None)}{visible_sql}{temporal_sql}{extra_sql}
               AND m.event_date BETWEEN ? AND ?
             ORDER BY m.created_at DESC, m.id DESC
             """,
             (
                 *visible_params,
+                *temporal_params,
                 *extra_params,
                 wide_start.isoformat(),
                 wide_end.isoformat(),
@@ -588,6 +744,8 @@ class StoreSearchMixin(_StoreMixinHost):
         min_cosine: float | None = None,
         floor: RecallFloor | None = None,
         include_hidden: bool = False,
+        as_of: str | date | None = None,
+        _today_iso: str | None = None,
     ) -> list[dict[str, Any]]:
         """Hybrid keyword and semantic search.
 
@@ -614,6 +772,7 @@ class StoreSearchMixin(_StoreMixinHost):
 
         Notes folded into a summary (hidden_by, R3-b) are left out unless `include_hidden`.
         """
+        clean_tags, as_of_day = self._split_as_of_tags(tags, as_of)
         query = _clean_utf8(query)
         limit = max(1, min(limit, 100))
         use = floor or self.recall_floor
@@ -623,8 +782,8 @@ class StoreSearchMixin(_StoreMixinHost):
         qvec = self._embed_foreground(query) if query.strip() else None
         with self._read_scope():
             return self._recall_locked(
-                query, limit, kind, tags, subject, include_superseded, entity, viewer,
-                client_id, qvec, use, include_hidden,
+                query, limit, kind, clean_tags, subject, include_superseded, entity, viewer,
+                client_id, qvec, use, include_hidden, as_of=as_of_day, _today_iso=_today_iso,
             )
 
     def _recall_locked(
@@ -645,16 +804,25 @@ class StoreSearchMixin(_StoreMixinHost):
         eligibility_sql: str = "",
         eligibility_params: Sequence[Any] = (),
         vec_snap: VectorSnapshot | None = None,
+        as_of: str | date | None = None,
+        _today_iso: str | None = None,
     ) -> list[dict[str, Any]]:
+        clean_tags, as_of_day = self._split_as_of_tags(tags, as_of)
         query = _clean_utf8(query)
         pool = max(50, 3 * limit)
         visible_sql, visible_params = self._visible_clause(viewer, client_id)
-        active = (
-            self._active_filter(include_superseded, include_hidden) + visible_sql + eligibility_sql
+        temporal_sql, temporal_params = self._temporal_clause(
+            as_of_day, include_superseded, today_iso=_today_iso
         )
-        active_params = [*visible_params, *eligibility_params]
+        active = (
+            self._active_filter(include_superseded or as_of_day is not None, include_hidden)
+            + visible_sql
+            + eligibility_sql
+            + temporal_sql
+        )
+        active_params = [*visible_params, *eligibility_params, *temporal_params]
         extra_sql, extra_params = self._apply_filters(
-            kind, tags, subject, entity, viewer=viewer, client_id=client_id
+            kind, clean_tags, subject, entity, viewer=viewer, client_id=client_id
         )
         vis_params = [*active_params, *extra_params]
 
@@ -672,12 +840,17 @@ class StoreSearchMixin(_StoreMixinHost):
 
         fts_ranks: dict[str, float] = {}
         phrases = self._fts_phrases(query)
-        if phrases and (visible_sql or eligibility_sql):
-            # Recall's BM25 population includes visible history. A bubble
-            # instead ranks over just its eligible, current project rows.
+        if phrases and (visible_sql or eligibility_sql or temporal_sql):
+            # Recall's BM25 population includes visible history (and respects as_of when set).
+            # A bubble instead ranks over just its eligible, current project rows.
+            if eligibility_sql:
+                pop_sql, pop_params = f" AND ({active})", active_params
+            elif as_of_day is not None:
+                pop_sql, pop_params = f"{visible_sql}{temporal_sql}", [*visible_params, *temporal_params]
+            else:
+                pop_sql, pop_params = visible_sql, visible_params
             ranked = self._keyword_ranked(
-                phrases, f"{active}{extra_sql}", vis_params,
-                f" AND ({active})" if eligibility_sql else visible_sql, active_params, pool,
+                phrases, f"{active}{extra_sql}", vis_params, pop_sql, pop_params, pool,
             )
         elif phrases:
             ranked = [
@@ -732,6 +905,37 @@ class StoreSearchMixin(_StoreMixinHost):
         for mid, score in sem_ranks.items():
             merged[mid] = merged.get(mid, 0.0) + score
 
+        valid_graph: dict[str, float] = {}
+        seed_entities: list[str] = []
+        if entity:
+            seed_row = resolve_entity(self._conn, entity)
+            if seed_row is not None and self._can_view_entity(seed_row["id"], viewer, client_id):
+                seed_entities = [seed_row["id"]]
+        else:
+            seed_entities = [
+                eid
+                for eid in EntityMatcher(self._conn).match(query)
+                if self._can_view_entity(eid, viewer, client_id)
+            ]
+        if seed_entities:
+            raw_graph = self._graph_candidate_ids(
+                seed_entities,
+                hops=2,
+                as_of=as_of_day,
+                viewer=viewer,
+                client_id=client_id,
+                limit=40,
+            )
+            if raw_graph:
+                ok_ids = self._ids_matching(
+                    list(raw_graph), f" AND ({active}{extra_sql})", vis_params
+                )
+                for mid in ok_ids:
+                    weight = max(0.0, min(float(raw_graph[mid]), 1.0))
+                    if weight > 0.0:
+                        valid_graph[mid] = weight
+                        merged[mid] = merged.get(mid, 0.0) + 0.12 * weight
+
         def text_matches() -> list[dict[str, Any]]:
             return self._text_matches(query, f"{active}{extra_sql}", vis_params, limit, index, scores)
 
@@ -742,7 +946,11 @@ class StoreSearchMixin(_StoreMixinHost):
 
         matched: dict[str, str] = {}
         if not semantic:
-            matched = {mid: "keyword" for mid in merged}
+            for mid in merged:
+                if mid in fts_ranks or mid in sem_ranks:
+                    matched[mid] = "keyword"
+                elif mid in valid_graph:
+                    matched[mid] = "graph"
         else:
             assert index is not None and scores is not None
             for mid in merged:
@@ -766,6 +974,8 @@ class StoreSearchMixin(_StoreMixinHost):
                     matched[mid] = "keyword"
                 elif by_sem:
                     matched[mid] = "semantic"
+                elif mid in valid_graph:
+                    matched[mid] = "graph"
                 # else: not relevant enough
             if not matched:
                 # The floor left nothing: a partial word ("Comc") may still be in the text.
@@ -788,10 +998,12 @@ class StoreSearchMixin(_StoreMixinHost):
             ),
             reverse=True,
         )
+        do_rerank = rerank_enabled()
+        collect_limit = max(limit, pool) if do_rerank else limit
         results: list[dict[str, Any]] = list(text_first)
         seen_content: set[str] = {normalize_content(r["content"]) for r in text_first}
         for mid in ranked_ids:
-            if len(results) >= limit:
+            if len(results) >= collect_limit:
                 break
             row = by_id[mid]
             norm = normalize_content(row["content"])
@@ -799,8 +1011,10 @@ class StoreSearchMixin(_StoreMixinHost):
                 continue
             seen_content.add(norm)
             results.append(self._recall_item(row, merged[mid], cos_of.get(mid), matched[mid]))
-            if len(results) >= limit:
+            if len(results) >= collect_limit:
                 break
+        if do_rerank:
+            return rerank_candidates(query, results, top_k=limit, enabled=True)
         return results[:limit]
 
     def _recall_item(
@@ -976,16 +1190,21 @@ class StoreSearchMixin(_StoreMixinHost):
         only_owner_words: bool = False,
         viewer: str | None = None,
         client_id: str = "fleet",
+        *,
+        as_of: str | date | None = None,
     ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))
+        as_of_day = self._normalize_as_of(as_of)
         visible_sql, visible_params = self._visible_clause(viewer, client_id)
+        temporal_sql, temporal_params = self._temporal_clause(as_of_day, False)
         clauses = [
             "forgotten_at IS NULL",
-            "superseded_by IS NULL",
             "hidden_by IS NULL",
             "kind IN ('decision', 'rule')",
             "note = 0",
         ]
+        if as_of_day is None:
+            clauses.append("superseded_by IS NULL")
         if only_owner_words:
             clauses.append("provenance = 'owner_words'")
         params: list[Any] = []
@@ -999,11 +1218,11 @@ class StoreSearchMixin(_StoreMixinHost):
         rows = self._conn.execute(
             f"""
             SELECT * FROM memories m
-            WHERE {where}{visible_sql}
+            WHERE {where}{visible_sql}{temporal_sql}
             ORDER BY created_at DESC, rowid ASC
             LIMIT ?
             """,
-            (*params, *visible_params, limit),
+            (*params, *visible_params, *temporal_params, limit),
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
@@ -1097,12 +1316,75 @@ class StoreSearchMixin(_StoreMixinHost):
         limit: int = 100,
         include_superseded: bool = False,
         client_id: str = "fleet",
+        *,
+        as_of: str | date | None = None,
     ) -> dict[str, Any]:
-        from recallkeeper_mcp.timeline import build_timeline
+        from recallkeeper_mcp.timeline import MAX_LIMIT, _like, build_timeline
 
-        return build_timeline(
-            self, subject, from_date, to_date, viewer, limit, include_superseded, client_id
+        as_of_day = self._normalize_as_of(as_of)
+        temporal_sql, temporal_params = self._temporal_clause(as_of_day, include_superseded)
+        if as_of_day is None and not temporal_sql:
+            return build_timeline(
+                self, subject, from_date, to_date, viewer, limit, include_superseded, client_id
+            )
+        start = parse_iso_date(from_date) if from_date else None
+        end = parse_iso_date(to_date) if to_date else None
+        if start and end and start > end:
+            raise ValueError(f"from_date {start} is after to_date {end}.")
+        limit = max(1, min(limit, MAX_LIMIT))
+
+        where = ["m.forgotten_at IS NULL"]
+        params: list[Any] = []
+        if as_of_day is not None:
+            where.append("m.hidden_by IS NULL")
+        elif not include_superseded:
+            where.append("m.superseded_by IS NULL")
+        match: dict[str, Any] = {"entity": None, "by": "all"}
+        if subject and subject.strip():
+            text = subject.strip()
+            ent = resolve_entity(self._conn, text)
+            if ent is not None and not self._can_view_entity(ent["id"], viewer, client_id):
+                ent = None
+            ors = ["LOWER(m.subject) = LOWER(?)"]
+            params_or: list[Any] = [text]
+            by = ["subject"]
+            if ent is not None:
+                ors.append("m.id IN (SELECT memory_id FROM memory_entities WHERE entity_id = ?)")
+                params_or.append(ent["id"])
+                by.insert(0, "entity")
+                match["entity"] = ent["id"]
+            else:
+                ors.append("m.content LIKE ? ESCAPE '\\'")
+                params_or.append(_like(text))
+                by.append("text")
+            where.append("(" + " OR ".join(ors) + ")")
+            params.extend(params_or)
+            match["by"] = "+".join(by)
+        if start:
+            where.append("m.event_date >= ?")
+            params.append(start)
+        if end:
+            where.append("m.event_date <= ?")
+            params.append(end)
+        visible_sql, visible_params = self._visible_clause(viewer, client_id)
+        sql = (
+            "SELECT m.* FROM memories m WHERE "
+            + " AND ".join(where)
+            + visible_sql
+            + temporal_sql
+            + " ORDER BY m.event_date ASC, m.created_at ASC, m.rowid ASC"
         )
+        rows = self._conn.execute(sql, [*params, *visible_params, *temporal_params]).fetchall()
+        shown = rows[:limit]
+        return {
+            "subject": subject,
+            "match": match,
+            "from_date": start,
+            "to_date": end,
+            "count": len(rows),
+            "truncated": len(rows) > len(shown),
+            "events": [self._row_to_dict(r) for r in shown],
+        }
 
     def _active_filter(self, include_superseded: bool, include_hidden: bool = False) -> str:
         """The state clause of every read path (alias m): not forgotten, not superseded unless

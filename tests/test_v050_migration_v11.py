@@ -30,10 +30,11 @@ def test_migration_11_up_down_restores_exact_v10_ddl_and_retires_enterprise_rows
     st = MemoryStore(db, disabled_embeddings)
     try:
         conn = st._conn
-        assert applied_versions(conn)[-1] == 11
+        assert applied_versions(conn)[-1] == 12
         shared_id = st.remember("Shared hallway light switch info", "fact", "pike")
         med_id = st.remember("Clinic appointment date", "fact", "pike", sensitivity="medical")
 
+        rollback_migration(conn, 12, db)
         rollback_migration(conn, 11, db)
         assert applied_versions(conn)[-1] == 10
         v10_schema = _schema(conn)
@@ -43,11 +44,11 @@ def test_migration_11_up_down_restores_exact_v10_ddl_and_retires_enterprise_rows
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='access_audit_log'"
         ).fetchone() is None
 
-        # Upgrade 10 -> 11 cleanly.
+        # Upgrade 10 -> 12 cleanly.
         migrations.apply_migrations(conn, db)
-        assert applied_versions(conn)[-1] == 11
-        mem_cols_v11 = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
-        assert {"principal", "legal_hold", "legal_hold_reason"} <= mem_cols_v11
+        assert applied_versions(conn)[-1] == 12
+        mem_cols_v12 = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+        assert {"principal", "legal_hold", "legal_hold_reason"} <= mem_cols_v12
         assert conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='access_audit_log'"
         ).fetchone() is not None
@@ -68,6 +69,7 @@ def test_migration_11_up_down_restores_exact_v10_ddl_and_retires_enterprise_rows
                 "'2026-01-01T00:00:00+00:00', 'bot_inferred', 'confidential', 'shared', NULL, 'bob', 0, NULL)"
             )
 
+        rollback_migration(conn, 12, db)
         rollback_migration(conn, 11, db)
         assert applied_versions(conn)[-1] == 10
         assert _schema(conn) == v10_schema

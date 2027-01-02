@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
-from collections import Counter
+import uuid
+from collections import Counter, deque
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -48,6 +50,15 @@ from recallkeeper_mcp.entities import (
     norm_text,
     slugify,
 )
+from recallkeeper_mcp.entity_graph import (
+    _hop_weight,
+    _today_iso,
+    is_currently_expired_validity,
+    is_valid_at,
+    normalize_as_of,
+    normalize_relation,
+    validate_validity,
+)
 from recallkeeper_mcp.ingest import ref_hash as ingest_ref_hash
 from recallkeeper_mcp.kinds import parse_kind
 from recallkeeper_mcp.policy_enforcement import strip_owner_words_if_needed
@@ -71,6 +82,37 @@ _BUBBLE_CORE_LIMIT = 64
 _BUBBLE_DETAIL_LIMIT = 64
 _SUMMARY_TAG = "summary"
 _SUMMARY_BOT = "system"
+
+
+def _pg_temporal_sql(
+    as_of_day: str | None,
+    today_iso: str,
+    *,
+    include_superseded: bool = False,
+    alias: str = "m",
+) -> tuple[str, list[Any]]:
+    """Build Postgres WHERE predicates for active expiry or point-in-time as_of."""
+    if as_of_day is None:
+        if include_superseded:
+            return "", []
+        return (
+            f" AND {alias}.superseded_by IS NULL"
+            f" AND (NULLIF({alias}.valid_until, '') IS NULL"
+            f" OR SUBSTRING({alias}.valid_until, 1, 10) >= %s)",
+            [today_iso],
+        )
+    return (
+        f" AND SUBSTRING({alias}.created_at, 1, 10) <= %s"
+        f" AND (NULLIF({alias}.valid_from, '') IS NULL"
+        f" OR SUBSTRING({alias}.valid_from, 1, 10) <= %s)"
+        f" AND (NULLIF({alias}.valid_until, '') IS NULL"
+        f" OR SUBSTRING({alias}.valid_until, 1, 10) >= %s)"
+        f" AND ({alias}.superseded_by IS NULL"
+        " OR EXISTS (SELECT 1 FROM memories succ"
+        f" WHERE succ.id = {alias}.superseded_by"
+        " AND SUBSTRING(succ.created_at, 1, 10) > %s))",
+        [as_of_day, as_of_day, as_of_day, as_of_day],
+    )
 
 
 class _PgHost(Protocol):
@@ -145,9 +187,43 @@ class _PgHost(Protocol):
         entity_link_source: str = "manual",
         write_scope: WriteScope | None = None,
         principal: str | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
         _inherited_entity_ids: Sequence[str] = (),
         _commit: bool = True,
     ) -> dict[str, Any]: ...
+    def add_entity(
+        self,
+        name: str,
+        etype: str = "thing",
+        aliases: list[str] | None = None,
+        description: str = "",
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> dict[str, Any]: ...
+    def add_entity_relation(
+        self,
+        source_entity: str,
+        relation: str,
+        target_entity: str,
+        *,
+        memory_id: str | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
+        weight: float = 1.0,
+        created_at: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> str: ...
+    def _pg_relation_visible(
+        self,
+        edge: dict[str, Any],
+        *,
+        as_of_day: str | None,
+        today_iso: str,
+        viewer: str | None,
+        client_id: str,
+    ) -> bool: ...
     def recall(
         self,
         query: str,
@@ -163,6 +239,7 @@ class _PgHost(Protocol):
         min_cosine: float | None = None,
         floor: Any = None,
         include_hidden: bool = False,
+        as_of: str | date | None = None,
     ) -> list[dict[str, Any]]: ...
     def decisions(
         self,
@@ -286,6 +363,12 @@ def _scrub_pg_aux_tables(
         if scrub_rejected:
             host._execute("DELETE FROM rejected_values WHERE memory_id = %s", [mid])
         host._execute("DELETE FROM summary_state WHERE summary_id = %s", [mid])
+        host._execute("DELETE FROM entity_relations WHERE memory_id = %s", [mid])
+    if entity_deleted and entity_id is not None:
+        host._execute(
+            "DELETE FROM entity_relations WHERE source_entity = %s OR target_entity = %s",
+            [entity_id, entity_id],
+        )
     if entity_deleted and entity_id is not None:
         esc_eid = _like_escape(entity_id)
         host._execute(
@@ -799,15 +882,21 @@ class PostgresOpsMixin:
         limit: int = 100,
         include_superseded: bool = False,
         client_id: str = "fleet",
+        *,
+        as_of: str | date | None = None,
     ) -> dict[str, Any]:
         k = max(1, min(int(limit), 200))
         start = parse_iso_date(from_date) if from_date else None
         end = parse_iso_date(to_date) if to_date else None
+        as_of_day = normalize_as_of(as_of)
+        today_iso = _today_iso()
         vis_sql, vis_params = _vis_sql(viewer, client_id)
         where = "m.forgotten_at IS NULL AND m.hidden_by IS NULL"
-        if not include_superseded:
-            where += " AND m.superseded_by IS NULL"
-        params: list[Any] = []
+        temp_sql, temp_params = _pg_temporal_sql(
+            as_of_day, today_iso, include_superseded=include_superseded
+        )
+        where += temp_sql
+        params: list[Any] = list(temp_params)
         match = "all"
         with self._acquire_read_conn():
             if subject and subject.strip():
@@ -832,11 +921,29 @@ class PostgresOpsMixin:
                 where += " AND COALESCE(m.event_date, SUBSTRING(m.created_at, 1, 10)) <= %s"
                 params.append(end)
             params.extend(vis_params)
-            rows = self._fetchall(
+            raw_rows = self._fetchall(
                 f"SELECT m.* FROM memories m WHERE {where}{vis_sql} "
                 "ORDER BY COALESCE(m.event_date, SUBSTRING(m.created_at, 1, 10)) ASC, m.created_at ASC, m.id ASC",
                 params,
             )
+            rows: list[dict[str, Any]] = []
+            for r in raw_rows:
+                vf = r.get("valid_from")
+                vu = r.get("valid_until")
+                sup = r.get("superseded_by")
+                if as_of_day is None:
+                    if not include_superseded and is_currently_expired_validity(vu, today_iso):
+                        continue
+                else:
+                    if str(r.get("created_at") or "")[:10] > as_of_day:
+                        continue
+                    if sup is not None:
+                        succ = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(sup)])
+                        if succ is None or str(succ.get("created_at") or "")[:10] <= as_of_day:
+                            continue
+                    if not is_valid_at(vf, vu, as_of_day):
+                        continue
+                rows.append(r)
         shown = rows[:k]
         return {
             "subject": subject,
@@ -847,6 +954,459 @@ class PostgresOpsMixin:
             "truncated": len(rows) > len(shown),
             "events": [self._memory_item(r) for r in shown],
         }
+
+    # ------------------------------------------------------------------ bi-temporal entity graph
+
+    def _pg_relation_visible(
+        self: _PgHost,
+        edge: dict[str, Any],
+        *,
+        as_of_day: str | None,
+        today_iso: str,
+        viewer: str | None,
+        client_id: str,
+    ) -> bool:
+        mid = edge.get("memory_id")
+        evf = edge.get("valid_from")
+        evu = edge.get("valid_until")
+        if mid is not None:
+            mem = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(mid)])
+            if mem is None or not self._can_view(mem, viewer, client_id):
+                return False
+            if mem.get("forgotten_at") is not None or mem.get("hidden_by") is not None:
+                return False
+            sup = mem.get("superseded_by")
+            if as_of_day is None:
+                if sup is not None:
+                    return False
+                if is_currently_expired_validity(mem.get("valid_until"), today_iso):
+                    return False
+                return not is_currently_expired_validity(evu, today_iso)
+            if str(mem.get("created_at") or "")[:10] > as_of_day:
+                return False
+            if sup is not None:
+                succ = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(sup)])
+                if succ is None or str(succ.get("created_at") or "")[:10] <= as_of_day:
+                    return False
+            return is_valid_at(mem.get("valid_from"), mem.get("valid_until"), as_of_day) and is_valid_at(
+                evf, evu, as_of_day
+            )
+        src = str(edge["source_entity"])
+        tgt = str(edge["target_entity"])
+        if not (
+            self._can_view_entity(src, viewer, client_id)
+            and self._can_view_entity(tgt, viewer, client_id)
+        ):
+            return False
+        if as_of_day is None:
+            return not is_currently_expired_validity(evu, today_iso)
+        if str(edge.get("created_at") or "")[:10] > as_of_day:
+            return False
+        return is_valid_at(evf, evu, as_of_day)
+
+    def add_entity_relation(
+        self: _PgHost,
+        source_entity: str,
+        relation: str,
+        target_entity: str,
+        *,
+        memory_id: str | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
+        weight: float = 1.0,
+        created_at: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> str:
+        rel = normalize_relation(relation)
+        vf, vu = validate_validity(valid_from, valid_until)
+        w = float(weight)
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"weight must be a positive finite number, got {weight!r}")
+        stamp = created_at or utc_now_iso()
+        with self._lock:
+            try:
+                src_id = self._resolve_entity_id(source_entity)
+                if src_id is None or not self._can_view_entity(src_id, viewer, client_id):
+                    raise ValueError(f"Unknown entity {source_entity!r}")
+                tgt_id = self._resolve_entity_id(target_entity)
+                if tgt_id is None or not self._can_view_entity(tgt_id, viewer, client_id):
+                    raise ValueError(f"Unknown entity {target_entity!r}")
+                if src_id == tgt_id:
+                    raise ValueError("source_entity and target_entity must differ")
+                if memory_id is not None:
+                    mem = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(memory_id)])
+                    if mem is None or not self._can_view(mem, viewer, client_id):
+                        raise ValueError(f"Memory not found: {memory_id}")
+                    existing = self._fetchone(
+                        "SELECT id FROM entity_relations "
+                        "WHERE source_entity = %s AND relation = %s "
+                        "AND target_entity = %s AND memory_id = %s LIMIT 1",
+                        [src_id, rel, tgt_id, str(memory_id)],
+                    )
+                else:
+                    existing = self._fetchone(
+                        "SELECT id FROM entity_relations "
+                        "WHERE source_entity = %s AND relation = %s "
+                        "AND target_entity = %s AND memory_id IS NULL LIMIT 1",
+                        [src_id, rel, tgt_id],
+                    )
+                if existing is not None:
+                    eid = str(existing["id"])
+                    if memory_id is None:
+                        self._execute(
+                            "UPDATE entity_relations SET valid_from = COALESCE(%s, valid_from), "
+                            "valid_until = COALESCE(%s, valid_until), weight = %s WHERE id = %s",
+                            [vf, vu, w, eid],
+                        )
+                        self._commit()
+                    return eid
+                edge_id = str(uuid.uuid4())
+                self._execute(
+                    "INSERT INTO entity_relations ("
+                    "id, source_entity, relation, target_entity, memory_id, "
+                    "valid_from, valid_until, weight, created_at"
+                    ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING",
+                    [edge_id, src_id, rel, tgt_id, memory_id, vf, vu, w, stamp],
+                )
+                self._commit()
+                return edge_id
+            except Exception:
+                self._rollback()
+                raise
+
+    def entity_neighbors(
+        self: _PgHost,
+        entity_ref: str,
+        *,
+        hops: int = 2,
+        as_of: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+    ) -> list[dict[str, Any]]:
+        max_hops = max(1, min(int(hops), 3))
+        as_of_day = normalize_as_of(as_of)
+        today_iso = _today_iso()
+        out: list[dict[str, Any]] = []
+        with self._acquire_read_conn():
+            start = self._resolve_entity_id(entity_ref)
+            if start is None or not self._can_view_entity(start, viewer, client_id):
+                return []
+            visited = {start}
+            seen_edges: set[str] = set()
+            queue: deque[tuple[str, int]] = deque([(start, 0)])
+            while queue:
+                cur, depth = queue.popleft()
+                if depth >= max_hops:
+                    continue
+                edges = self._fetchall(
+                    "SELECT * FROM entity_relations "
+                    "WHERE source_entity = %s OR target_entity = %s "
+                    "ORDER BY created_at, id",
+                    [cur, cur],
+                )
+                for edge in edges:
+                    edge_id = str(edge["id"])
+                    if edge_id in seen_edges:
+                        continue
+                    if not self._pg_relation_visible(
+                        edge,
+                        as_of_day=as_of_day,
+                        today_iso=today_iso,
+                        viewer=viewer,
+                        client_id=client_id,
+                    ):
+                        continue
+                    seen_edges.add(edge_id)
+                    src = str(edge["source_entity"])
+                    tgt = str(edge["target_entity"])
+                    nbr, direction = (tgt, "outgoing") if src == cur else (src, "incoming")
+                    next_hop = depth + 1
+                    out.append(
+                        {
+                            "entity": nbr,
+                            "relation": str(edge["relation"]),
+                            "direction": direction,
+                            "from": cur,
+                            "hop": next_hop,
+                            "weight": round(_hop_weight(next_hop) * float(edge.get("weight") or 1.0), 4),
+                            "memory_id": edge.get("memory_id"),
+                            "valid_from": edge.get("valid_from"),
+                            "valid_until": edge.get("valid_until"),
+                        }
+                    )
+                    if nbr not in visited:
+                        visited.add(nbr)
+                        queue.append((nbr, next_hop))
+        return out
+
+    def graph_candidate_memory_ids(
+        self: _PgHost,
+        seed_entities: Sequence[str],
+        *,
+        hops: int = 2,
+        as_of: str | None = None,
+        viewer: str | None = None,
+        client_id: str = "fleet",
+        limit: int = 40,
+    ) -> dict[str, float]:
+        cap = max(0, int(limit))
+        if cap == 0 or not seed_entities:
+            return {}
+        max_hops = max(1, min(int(hops), 3))
+        as_of_day = normalize_as_of(as_of)
+        today_iso = _today_iso()
+        scores: dict[str, float] = {}
+        with self._acquire_read_conn():
+            seeds: list[str] = []
+            for ref in seed_entities:
+                eid = self._resolve_entity_id(str(ref))
+                if eid is not None and self._can_view_entity(eid, viewer, client_id) and eid not in seeds:
+                    seeds.append(eid)
+            if not seeds:
+                return {}
+            visited_depth = {s: 0 for s in seeds}
+            seen_edges: set[str] = set()
+            queue: deque[tuple[str, int]] = deque((s, 0) for s in seeds)
+            while queue:
+                cur, depth = queue.popleft()
+                if depth >= max_hops:
+                    continue
+                edges = self._fetchall(
+                    "SELECT * FROM entity_relations "
+                    "WHERE source_entity = %s OR target_entity = %s "
+                    "ORDER BY created_at, id",
+                    [cur, cur],
+                )
+                for edge in edges:
+                    edge_id = str(edge["id"])
+                    if edge_id in seen_edges:
+                        continue
+                    if not self._pg_relation_visible(
+                        edge,
+                        as_of_day=as_of_day,
+                        today_iso=today_iso,
+                        viewer=viewer,
+                        client_id=client_id,
+                    ):
+                        continue
+                    seen_edges.add(edge_id)
+                    next_hop = depth + 1
+                    w = round(_hop_weight(next_hop) * float(edge.get("weight") or 1.0), 4)
+                    mid = edge.get("memory_id")
+                    if mid is not None:
+                        ms = str(mid)
+                        if w > scores.get(ms, 0.0):
+                            scores[ms] = w
+                    src = str(edge["source_entity"])
+                    tgt = str(edge["target_entity"])
+                    nbr = tgt if src == cur else src
+                    if nbr not in visited_depth:
+                        visited_depth[nbr] = next_hop
+                        queue.append((nbr, next_hop))
+                        hw = _hop_weight(next_hop)
+                        linked_rows = self._fetchall(
+                            "SELECT m.* FROM memories m JOIN memory_entities me ON me.memory_id = m.id "
+                            "WHERE me.entity_id = %s",
+                            [nbr],
+                        )
+                        for mr in linked_rows:
+                            if not self._can_view(mr, viewer, client_id):
+                                continue
+                            if mr.get("forgotten_at") is not None or mr.get("hidden_by") is not None:
+                                continue
+                            sup = mr.get("superseded_by")
+                            if as_of_day is None:
+                                if sup is not None or is_currently_expired_validity(mr.get("valid_until"), today_iso):
+                                    continue
+                            else:
+                                if str(mr.get("created_at") or "")[:10] > as_of_day:
+                                    continue
+                                if sup is not None:
+                                    succ = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(sup)])
+                                    if succ is None or str(succ.get("created_at") or "")[:10] <= as_of_day:
+                                        continue
+                                if not is_valid_at(mr.get("valid_from"), mr.get("valid_until"), as_of_day):
+                                    continue
+                            lm = str(mr["id"])
+                            if hw > scores.get(lm, 0.0):
+                                scores[lm] = hw
+        return dict(sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:cap])
+
+    def export_jsonl(self: _PgHost) -> list[str]:
+        from recallkeeper_mcp.jsonl_io import EXPORT_VERSION, _dumps_line
+
+        out: list[str] = []
+        with self._acquire_read_conn():
+            mems = self._fetchall("SELECT * FROM memories ORDER BY created_at, id")
+            for r in mems:
+                rec = dict(r)
+                rec.pop("tsv", None)
+                rec.pop("embedding", None)
+                rec["export_version"] = EXPORT_VERSION
+                rec["tags"] = _json_list(rec.get("tags"))
+                rec["note"] = int(rec.get("note") or 0)
+                rec["legal_hold"] = int(rec.get("legal_hold") or 0)
+                erows = self._fetchall(
+                    "SELECT me.source, me.created_at AS link_created_at, e.* "
+                    "FROM memory_entities me JOIN entities e ON e.id = me.entity_id "
+                    "WHERE me.memory_id = %s ORDER BY e.id",
+                    [str(r["id"])],
+                )
+                rec["entities"] = [
+                    {
+                        "id": er["id"],
+                        "source": er["source"],
+                        "entity_source": er.get("source", "manual"),
+                        "name": er["name"],
+                        "type": er["type"],
+                        "aliases": _json_list(er.get("aliases")),
+                        "description": str(er.get("description") or ""),
+                        "created_at": str(er.get("created_at") or ""),
+                        "link_created_at": str(er.get("link_created_at") or ""),
+                    }
+                    for er in erows
+                ]
+                out.append(_dumps_line(rec))
+            rels = self._fetchall("SELECT * FROM entity_relations ORDER BY created_at, id")
+            for rr in rels:
+                out.append(
+                    _dumps_line(
+                        {
+                            "export_version": EXPORT_VERSION,
+                            "record_type": "entity_relation",
+                            "id": rr["id"],
+                            "source_entity": rr["source_entity"],
+                            "relation": rr["relation"],
+                            "target_entity": rr["target_entity"],
+                            "memory_id": rr.get("memory_id"),
+                            "valid_from": rr.get("valid_from"),
+                            "valid_until": rr.get("valid_until"),
+                            "weight": float(rr.get("weight") or 1.0),
+                            "created_at": str(rr.get("created_at") or ""),
+                        }
+                    )
+                )
+        return out
+
+    def import_jsonl(self: _PgHost, lines: Any) -> dict[str, int]:
+        from recallkeeper_mcp.jsonl_io import EXPORT_VERSION
+
+        entity_objs: list[dict[str, Any]] = []
+        memory_objs: list[dict[str, Any]] = []
+        relation_objs: list[dict[str, Any]] = []
+        for raw in lines:
+            text = str(raw).strip()
+            if not text:
+                continue
+            obj = json.loads(text)
+            if obj.get("export_version") == EXPORT_VERSION and obj.get("record_type") == "entity_relation":
+                normalize_relation(str(obj["relation"]))
+                validate_validity(obj.get("valid_from"), obj.get("valid_until"))
+                w = float(obj.get("weight") if obj.get("weight") is not None else 1.0)
+                if not math.isfinite(w) or w <= 0.0:
+                    raise ValueError(f"weight must be a positive finite number, got {obj.get('weight')!r}")
+                relation_objs.append(obj)
+            elif obj.get("record_type") == "entity":
+                entity_objs.append(obj)
+            else:
+                memory_objs.append(obj)
+
+        def _ensure_entity_mapped(ent: dict[str, Any], entity_id_map: dict[str, str]) -> str | None:
+            name = str(ent.get("name") or "").strip()
+            if not name:
+                return None
+            with self._acquire_read_conn():
+                existing_id = self._resolve_entity_id(name)
+            if existing_id is None:
+                try:
+                    created = self.add_entity(
+                        name,
+                        str(ent.get("type") or "thing"),
+                        aliases=list(ent.get("aliases") or []),
+                        description=str(ent.get("description") or ""),
+                    )
+                    existing_id = str(created["id"])
+                except ValueError:
+                    with self._acquire_read_conn():
+                        existing_id = self._resolve_entity_id(name)
+            if existing_id is not None and ent.get("id") is not None:
+                entity_id_map[str(ent["id"])] = existing_id
+            return existing_id
+
+        imported = 0
+        skipped = 0
+        relations = 0
+        id_map: dict[str, str] = {}
+        entity_id_map: dict[str, str] = {}
+        for obj in entity_objs:
+            for ent in obj.get("entities") or []:
+                if isinstance(ent, dict):
+                    _ensure_entity_mapped(ent, entity_id_map)
+        for obj in memory_objs:
+            linked_eids: list[str] = []
+            for ent in obj.get("entities") or []:
+                if isinstance(ent, dict):
+                    mapped_eid = _ensure_entity_mapped(ent, entity_id_map)
+                    if mapped_eid is not None and mapped_eid not in linked_eids:
+                        linked_eids.append(mapped_eid)
+            out = self.remember_detailed(
+                str(obj["content"]),
+                "note" if obj.get("note") else str(obj.get("kind") or "fact"),
+                str(obj.get("source_bot") or "import"),
+                tags=list(obj.get("tags") or []),
+                subject=obj.get("subject"),
+                created_at=obj.get("created_at"),
+                entities=linked_eids or None,
+                provenance=obj.get("provenance"),
+                source_ref=obj.get("source_ref"),
+                event_date=obj.get("event_date"),
+                sensitivity=obj.get("sensitivity"),
+                valid_from=obj.get("valid_from"),
+                valid_until=obj.get("valid_until"),
+                enforce=False,
+            )
+            if obj.get("id") is not None and out.get("id") is not None:
+                id_map[str(obj["id"])] = str(out["id"])
+            if out.get("duplicate"):
+                skipped += 1
+            else:
+                imported += 1
+        for obj in relation_objs:
+            raw_src = str(obj["source_entity"])
+            raw_tgt = str(obj["target_entity"])
+            src_id = entity_id_map.get(raw_src, raw_src)
+            tgt_id = entity_id_map.get(raw_tgt, raw_tgt)
+            raw_mid = obj.get("memory_id")
+            mapped_mid: str | None = None
+            with self._acquire_read_conn():
+                if (
+                    self._fetchone("SELECT * FROM entities WHERE id = %s", [src_id]) is None
+                    or self._fetchone("SELECT * FROM entities WHERE id = %s", [tgt_id]) is None
+                ):
+                    continue
+                if raw_mid is not None:
+                    mapped_mid = id_map.get(str(raw_mid))
+                    if mapped_mid is None:
+                        existing_mem = self._fetchone(
+                            "SELECT * FROM memories WHERE id = %s", [str(raw_mid)]
+                        )
+                        if existing_mem is None:
+                            continue
+                        mapped_mid = str(existing_mem["id"])
+            self.add_entity_relation(
+                src_id,
+                str(obj["relation"]),
+                tgt_id,
+                memory_id=mapped_mid,
+                valid_from=obj.get("valid_from"),
+                valid_until=obj.get("valid_until"),
+                weight=float(obj.get("weight") if obj.get("weight") is not None else 1.0),
+                created_at=obj.get("created_at"),
+            )
+            relations += 1
+        return {"imported": imported, "skipped": skipped, "relations": relations}
 
     # ------------------------------------------------------------------ ask, brief, bubble
 
@@ -861,12 +1421,20 @@ class PostgresOpsMixin:
         today: date | None = None,
         tz: tzinfo | None = None,
         denied: frozenset[str] = frozenset(),
+        as_of: str | date | None = None,
     ) -> dict[str, Any]:
         del today, tz
         if "ask" in denied or "recall" in denied or "decisions" in denied:
             raise ValueError("This token may not use ask (requires recall and decisions).")
         try:
-            hits = self.recall(question, limit=limit, entity=entity, viewer=viewer, client_id=client_id)
+            hits = self.recall(
+                question,
+                limit=limit,
+                entity=entity,
+                viewer=viewer,
+                client_id=client_id,
+                as_of=as_of,
+            )
             if not hits:
                 return {
                     "status": "ok",

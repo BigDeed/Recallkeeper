@@ -201,6 +201,85 @@ def date_range(question: str, today: date) -> DateRange | None:
     return DateRange(start, end, re.sub(r"\s+", " ", m.group(0).strip()), (m.start(), m.end()))
 
 
+@dataclass(frozen=True)
+class AsOfCue:
+    """A point-in-time cue in a question ("as of 2026-03-01", "effective on May 1, 2026")."""
+
+    day: date
+    phrase: str
+    span: tuple[int, int] = field(default=(0, 0), compare=False)
+
+    def without_phrase(self, question: str) -> str:
+        """The question with the point-in-time phrase taken out."""
+        a, b = self.span
+        return re.sub(r"\s+", " ", question[:a] + " " + question[b:]).strip()
+
+
+_AS_OF_PREFIX = r"(?i:as\s+of|effective\s+on|valid\s+on)"
+_AS_OF_MONTH_TOKEN = r"((?i:" + _MONTH_ALT + r")\.?|May)"
+_AS_OF_ISO = re.compile(
+    _B + _AS_OF_PREFIX + r"\s+(\d{4})-(\d{2})-(\d{2})" + _E
+)
+_AS_OF_MDY = re.compile(
+    _B + _AS_OF_PREFIX + r"\s+" + _AS_OF_MONTH_TOKEN
+    + r"\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})" + _E
+)
+_AS_OF_MY = re.compile(
+    _B + _AS_OF_PREFIX + r"\s+" + _AS_OF_MONTH_TOKEN + r"\s+(\d{4})" + _E
+)
+_AS_OF_REL = re.compile(
+    _B + _AS_OF_PREFIX + r"\s+(?i:(yesterday|last\s+month|last\s+year))" + _E
+)
+
+
+def as_of_cue(question: str, today: date) -> AsOfCue | None:
+    """Parse an unquoted point-in-time cue (`as of`, `effective on`, `valid on`), or None."""
+    quoted = [(m.start(), m.end()) for m in _QUOTED.finditer(question)]
+    found: list[tuple[re.Match[str], date]] = []
+
+    m = _first_unquoted(_AS_OF_ISO, question, quoted)
+    if m:
+        try:
+            found.append((m, date(int(m.group(1)), int(m.group(2)), int(m.group(3)))))
+        except ValueError:
+            pass
+
+    m = _first_unquoted(_AS_OF_MDY, question, quoted)
+    if m:
+        month = _MONTH_NUMBERS[m.group(1).lower().rstrip(".")]
+        try:
+            found.append((m, date(int(m.group(3)), month, int(m.group(2)))))
+        except ValueError:
+            pass
+
+    m = _first_unquoted(_AS_OF_MY, question, quoted)
+    if m:
+        month = _MONTH_NUMBERS[m.group(1).lower().rstrip(".")]
+        try:
+            year = int(m.group(2))
+            found.append((m, _month_range(year, month)[1]))
+        except ValueError:
+            pass
+
+    m = _first_unquoted(_AS_OF_REL, question, quoted)
+    if m:
+        rel = re.sub(r"\s+", " ", m.group(1).lower())
+        try:
+            if rel == "yesterday":
+                found.append((m, today - timedelta(days=1)))
+            elif rel == "last month":
+                found.append((m, _month_range(*_shift_month(today.year, today.month, 1))[1]))
+            else:
+                found.append((m, date(today.year - 1, 12, 31)))
+        except (ValueError, OverflowError):
+            pass
+
+    if not found:
+        return None
+    m, day = min(found, key=lambda f: f[0].start())
+    return AsOfCue(day, re.sub(r"\s+", " ", m.group(0).strip()), (m.start(), m.end()))
+
+
 # R3-c H: words that ask for nothing in particular once the date phrase is taken out
 # ("What's coming up", "What are we doing", "Anything planned"). A first estimate. A question
 # whose other words are all in this list (or are recall's common words) is generic.

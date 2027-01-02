@@ -13,7 +13,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import numpy as np
@@ -36,8 +36,17 @@ from recallkeeper_mcp.dates import (
 )
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.entities import EntityMatcher, memory_haystack
+from recallkeeper_mcp.entity_graph import (
+    _today_iso,
+    extract_relations_for_memory,
+    extract_validity_from_tags,
+    is_currently_expired_validity,
+    is_valid_at,
+    normalize_as_of,
+    validate_validity,
+)
 from recallkeeper_mcp.kinds import parse_kind
-from recallkeeper_mcp.postgres_ops import PostgresOpsMixin
+from recallkeeper_mcp.postgres_ops import PostgresOpsMixin, _json_list, _pg_temporal_sql
 from recallkeeper_mcp.postgres_pool import (
     SENSITIVE_DSN_PARAMS,
     PostgresConnectionPool,
@@ -116,6 +125,8 @@ CREATE TABLE IF NOT EXISTS memories (
     legal_hold_reason TEXT,
     use_count INTEGER NOT NULL DEFAULT 0,
     last_used_at TEXT,
+    valid_from TEXT,
+    valid_until TEXT,
     tsv tsvector GENERATED ALWAYS AS (
         to_tsvector(
             'english',
@@ -141,6 +152,19 @@ CREATE TABLE IF NOT EXISTS memory_entities (
     source TEXT NOT NULL DEFAULT 'auto',
     created_at TEXT NOT NULL,
     PRIMARY KEY (memory_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS entity_relations (
+    id TEXT PRIMARY KEY,
+    source_entity TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    relation TEXT NOT NULL,
+    target_entity TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    memory_id TEXT REFERENCES memories(id) ON DELETE CASCADE,
+    valid_from TEXT,
+    valid_until TEXT,
+    weight REAL NOT NULL DEFAULT 1.0,
+    created_at TEXT NOT NULL,
+    UNIQUE(source_entity, relation, target_entity, memory_id)
 );
 
 CREATE TABLE IF NOT EXISTS pending_review (
@@ -259,6 +283,10 @@ CREATE INDEX IF NOT EXISTS idx_memories_expires ON memories (expires_at);
 CREATE INDEX IF NOT EXISTS idx_memories_principal ON memories (principal);
 CREATE INDEX IF NOT EXISTS idx_memories_legal_hold ON memories (legal_hold);
 CREATE INDEX IF NOT EXISTS idx_me_entity ON memory_entities (entity_id);
+CREATE INDEX IF NOT EXISTS idx_memories_validity ON memories (valid_from, valid_until) WHERE forgotten_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_er_source ON entity_relations (source_entity);
+CREATE INDEX IF NOT EXISTS idx_er_target ON entity_relations (target_entity);
+CREATE INDEX IF NOT EXISTS idx_er_memory ON entity_relations (memory_id);
 CREATE INDEX IF NOT EXISTS idx_review_status ON pending_review (status);
 CREATE INDEX IF NOT EXISTS idx_ingest_ref ON ingest_log (source_ref);
 CREATE INDEX IF NOT EXISTS idx_access_audit_ts ON access_audit_log (ts);
@@ -517,6 +545,12 @@ class PostgresMemoryStore(PostgresOpsMixin):
                 self._execute(
                     "ALTER TABLE memories ADD COLUMN IF NOT EXISTS last_used_at TEXT"
                 )
+                self._execute(
+                    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_from TEXT"
+                )
+                self._execute(
+                    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS valid_until TEXT"
+                )
                 self._commit()
             except Exception:
                 self._rollback()
@@ -577,6 +611,10 @@ class PostgresMemoryStore(PostgresOpsMixin):
             item["team"] = row["scope_key"]
         if row.get("expires_at") is not None:
             item["expires_at"] = row["expires_at"]
+        if row.get("valid_from") is not None:
+            item["valid_from"] = row["valid_from"]
+        if row.get("valid_until") is not None:
+            item["valid_until"] = row["valid_until"]
         if matched_by is not None:
             item["matched_by"] = matched_by
         if score is not None:
@@ -754,6 +792,8 @@ class PostgresMemoryStore(PostgresOpsMixin):
         entity_link_source: str = "manual",
         write_scope: WriteScope | None = None,
         principal: str | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
         _inherited_entity_ids: Sequence[str] = (),
         _commit: bool = True,
     ) -> dict[str, Any]:
@@ -767,6 +807,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
         if event_date:
             event_date = parse_iso_date(event_date)
         tag_list = parse_tags(tags)
+        tag_vf, tag_vu = extract_validity_from_tags(tag_list)
+        vf, vu = validate_validity(
+            valid_from if valid_from is not None else tag_vf,
+            valid_until if valid_until is not None else tag_vu,
+        )
         ref = source_ref.strip() if source_ref and source_ref.strip() else None
         check_no_secrets(content, subject, " ".join(tag_list))
         check_no_secrets(ref, cards=False)
@@ -906,17 +951,17 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     "id, content, kind, source_bot, source_bot_raw, subject, tags, content_hash, "
                     "created_at, provenance, source_ref, note, requested_kind, event_date, "
                     "event_date_source, sensitivity, sensitivity_source, written_by, scope, "
-                    "scope_key, expires_at, principal, embedding"
+                    "scope_key, expires_at, valid_from, valid_until, principal, embedding"
                     ") VALUES ("
                     "%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-                    "%s, %s, %s, %s, %s, %s::vector"
+                    "%s, %s, %s, %s, %s, %s, %s, %s::vector"
                     ")",
                     [
                         memory_id, content, decision.stored_kind, bot, source_bot, subject,
                         json.dumps(tag_list), ch, ts, decision.provenance, ref, decision.note,
                         decision.requested_kind, ev_date, ev_src, sens, sens_source,
                         written_by or client_id, where.scope, where.key, where.expires_at,
-                        resolved_principal, vec_literal,
+                        vf, vu, resolved_principal, vec_literal,
                     ],
                 )
                 supersede_targets: list[str] = []
@@ -945,6 +990,25 @@ class PostgresMemoryStore(PostgresOpsMixin):
                         "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
                         [memory_id, str(eid), "inherited", ts],
                     )
+                linked_for_rel = list(dict.fromkeys([*resolved_entities, *(str(e) for e in _inherited_entity_ids)]))
+                if len(linked_for_rel) >= 2 or any(t.lower().startswith("rel:") for t in tag_list):
+                    raw_ents = self._fetchall("SELECT id, name, aliases FROM entities")
+                    mrows = [
+                        (str(er["id"]), str(er["name"]), _parse_tags_value(er.get("aliases")))
+                        for er in raw_ents
+                    ]
+                    matcher = EntityMatcher.from_rows(mrows) if mrows else None
+                    for src_e, rel_p, tgt_e in extract_relations_for_memory(
+                        content, tag_list, linked_for_rel, matcher
+                    ):
+                        self._execute(
+                            "INSERT INTO entity_relations ("
+                            "id, source_entity, relation, target_entity, memory_id, "
+                            "valid_from, valid_until, weight, created_at"
+                            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                            "ON CONFLICT DO NOTHING",
+                            [str(uuid.uuid4()), src_e, rel_p, tgt_e, memory_id, vf, vu, 1.0, ts],
+                        )
                 if _commit:
                     self._commit()
             except Exception:
@@ -952,7 +1016,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     self._rollback()
                 raise
         all_entities = list(dict.fromkeys([*resolved_entities, *(str(e) for e in _inherited_entity_ids)]))
-        return {
+        result_out: dict[str, Any] = {
             "id": memory_id,
             "duplicate": False,
             "kind": decision.effective_kind,
@@ -966,6 +1030,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
             "scope": where.scope,
             "expires_at": where.expires_at,
         }
+        if vf is not None:
+            result_out["valid_from"] = vf
+        if vu is not None:
+            result_out["valid_until"] = vu
+        return result_out
 
     def supersede_detailed(
         self,
@@ -980,6 +1049,8 @@ class PostgresMemoryStore(PostgresOpsMixin):
         client_id: str = "fleet",
         *,
         principal: str | None = None,
+        valid_from: str | None = None,
+        valid_until: str | None = None,
     ) -> dict[str, Any]:
         bot = require_bot(source_bot)
         with self._lock:
@@ -1011,6 +1082,8 @@ class PostgresMemoryStore(PostgresOpsMixin):
             client_id=client_id,
             write_scope=WriteScope.from_row(old),
             principal=use_principal,
+            valid_from=valid_from,
+            valid_until=valid_until,
             _inherited_entity_ids=inherited_entities,
         )
 
@@ -1098,6 +1171,30 @@ class PostgresMemoryStore(PostgresOpsMixin):
             params.append(json.dumps([tag]))
         return "".join(parts), params
 
+    @staticmethod
+    def _row_matches_filter(
+        row: dict[str, Any],
+        *,
+        kind: str | None = None,
+        tags: list[str] | None = None,
+        subject: str | None = None,
+    ) -> bool:
+        if kind:
+            if kind == "note":
+                if not row.get("note"):
+                    return False
+            elif row.get("note") or str(row.get("kind") or "") != kind:
+                return False
+        if subject and subject.strip():
+            if str(row.get("subject") or "").strip().lower() != subject.strip().lower():
+                return False
+        if tags:
+            row_tags = {t.lower() for t in _json_list(row.get("tags"))}
+            for tag in parse_tags(tags):
+                if tag not in row_tags:
+                    return False
+        return True
+
     def recall(
         self,
         query: str,
@@ -1113,22 +1210,47 @@ class PostgresMemoryStore(PostgresOpsMixin):
         min_cosine: float | None = None,
         floor: RecallFloor | None = None,
         include_hidden: bool = False,
+        as_of: str | date | None = None,
     ) -> list[dict[str, Any]]:
         del floor  # pgvector orders by cosine distance directly with optional min_cosine
         k = max(1, min(int(limit), 100))
+        resolved_as_of = normalize_as_of(as_of)
+        cleaned_tags: list[str] = []
+        for raw_t in tags or []:
+            ts_val = str(raw_t).strip()
+            if ts_val.lower().startswith("as-of:"):
+                parsed_tag = parse_iso_date(ts_val[6:].strip())
+                if resolved_as_of is not None and resolved_as_of != parsed_tag:
+                    raise ValueError(
+                        f"Conflicting as-of dates: {resolved_as_of!r} and {parsed_tag!r}."
+                    )
+                resolved_as_of = parsed_tag
+                continue
+            cleaned_tags.append(raw_t)
+        as_of_day = resolved_as_of
+        today_iso = _today_iso()
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
-        flt_sql, flt_params = self._filter_sql(kind=kind, tags=tags, subject=subject)
+        user_flt_sql, user_flt_params = self._filter_sql(
+            kind=kind, tags=cleaned_tags or None, subject=subject
+        )
+        flt_sql = user_flt_sql
+        flt_params = list(user_flt_params)
         active = "m.forgotten_at IS NULL"
         if not include_hidden:
             active += " AND m.hidden_by IS NULL"
-        if not include_superseded:
-            active += " AND m.superseded_by IS NULL"
+        temp_sql, temp_params = _pg_temporal_sql(
+            as_of_day, today_iso, include_superseded=include_superseded
+        )
 
         vec_rows: list[dict[str, Any]] = []
+        fts_rows: list[dict[str, Any]] = []
+        graph_scores: dict[str, float] = {}
+        graph_rows: dict[str, dict[str, Any]] = {}
         qvec: Any = None
         if self.embeddings.enabled and query.strip():
             qvec = self.embeddings.embed_one(query)
         with self._acquire_read_conn():
+            resolved_eid: str | None = None
             if entity and entity.strip():
                 resolved_eid = self._resolve_entity_id(entity)
                 if resolved_eid is None or not self._can_view_entity(
@@ -1140,8 +1262,8 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     "WHERE me.memory_id = m.id AND me.entity_id = %s)"
                 )
                 flt_params.append(resolved_eid)
-            where_sql = f"{active}{vis_sql}{flt_sql}"
-            base_params = [*vis_params, *flt_params]
+            where_sql = f"{active}{temp_sql}{vis_sql}{flt_sql}"
+            base_params = [*temp_params, *vis_params, *flt_params]
             if qvec is not None:
                 vec_lit = _format_vector_literal(qvec, expected_dim=self.vector_dim)
                 if vec_lit is not None:
@@ -1151,7 +1273,6 @@ class PostgresMemoryStore(PostgresOpsMixin):
                         "ORDER BY m.embedding <=> %s::vector LIMIT %s",
                         [vec_lit, *base_params, vec_lit, k * 4],
                     )
-            fts_rows: list[dict[str, Any]] = []
             if query.strip():
                 fts_rows = self._fetchall(
                     "SELECT m.*, ts_rank_cd(m.tsv, plainto_tsquery('english', %s)) AS rank "
@@ -1160,6 +1281,54 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     "ORDER BY rank DESC, m.created_at DESC LIMIT %s",
                     [query, *base_params, query, k * 4],
                 )
+            if resolved_eid is not None:
+                graph_scores = self.graph_candidate_memory_ids(
+                    [resolved_eid],
+                    hops=2,
+                    as_of=as_of_day,
+                    viewer=viewer,
+                    client_id=client_id,
+                    limit=max(20, k * 2),
+                )
+                for gid in graph_scores:
+                    grow = self._fetchone(
+                        f"SELECT m.* FROM memories m WHERE m.id = %s{user_flt_sql}",
+                        [gid, *user_flt_params],
+                    )
+                    if (
+                        grow is not None
+                        and self._can_view(grow, viewer, client_id)
+                        and self._row_matches_filter(
+                            grow, kind=kind, tags=cleaned_tags or None, subject=subject
+                        )
+                    ):
+                        graph_rows[gid] = grow
+
+            def _pg_row_temporal_ok(r: dict[str, Any]) -> bool:
+                if r.get("forgotten_at") is not None:
+                    return False
+                if not include_hidden and r.get("hidden_by") is not None:
+                    return False
+                vf = r.get("valid_from")
+                vu = r.get("valid_until")
+                sup = r.get("superseded_by")
+                if as_of_day is None:
+                    if not include_superseded and sup is not None:
+                        return False
+                    if not include_superseded and is_currently_expired_validity(vu, today_iso):
+                        return False
+                    return True
+                if str(r.get("created_at") or "")[:10] > as_of_day:
+                    return False
+                if sup is not None:
+                    succ = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(sup)])
+                    if succ is None or str(succ.get("created_at") or "")[:10] <= as_of_day:
+                        return False
+                return is_valid_at(vf, vu, as_of_day)
+
+            vec_rows = [r for r in vec_rows if _pg_row_temporal_ok(r)]
+            fts_rows = [r for r in fts_rows if _pg_row_temporal_ok(r)]
+            graph_rows = {gid: r for gid, r in graph_rows.items() if _pg_row_temporal_ok(r)}
 
         by_id: dict[str, dict[str, Any]] = {}
         rrf: dict[str, float] = {}
@@ -1182,6 +1351,13 @@ class PostgresMemoryStore(PostgresOpsMixin):
             by_id.setdefault(mid, row)
             rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (_RRF_K + rank_idx)
             match_sets.setdefault(mid, set()).add("keyword")
+        for gid, gweight in graph_scores.items():
+            grow_opt = graph_rows.get(gid)
+            if grow_opt is None:
+                continue
+            by_id.setdefault(gid, grow_opt)
+            rrf[gid] = rrf.get(gid, 0.0) + 0.12 * gweight
+            match_sets.setdefault(gid, set()).add("graph")
 
         ordered = sorted(
             rrf,
@@ -1191,7 +1367,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
         out: list[dict[str, Any]] = []
         for mid in ordered:
             sources = match_sets[mid]
-            matched_by = "both" if len(sources) == 2 else next(iter(sources))
+            matched_by = (
+                "both"
+                if {"semantic", "keyword"} <= sources
+                else ("semantic" if "semantic" in sources else ("keyword" if "keyword" in sources else "graph"))
+            )
             out.append(
                 self._memory_item(
                     by_id[mid],
@@ -1210,17 +1390,22 @@ class PostgresMemoryStore(PostgresOpsMixin):
         only_owner_words: bool = False,
         viewer: str | None = None,
         client_id: str = "fleet",
+        *,
+        as_of: str | date | None = None,
     ) -> list[dict[str, Any]]:
         k = max(1, min(int(limit), 200))
+        as_of_day = normalize_as_of(as_of)
+        today_iso = _today_iso()
         vis_sql, vis_params = _pg_visibility_sql(viewer, client_id)
         flt_sql, flt_params = self._filter_sql(subject=subject)
+        temp_sql, temp_params = _pg_temporal_sql(as_of_day, today_iso)
         sql = (
             "SELECT m.* FROM memories m "
-            "WHERE m.forgotten_at IS NULL AND m.superseded_by IS NULL AND m.hidden_by IS NULL "
+            "WHERE m.forgotten_at IS NULL AND m.hidden_by IS NULL "
             "AND m.note = 0 AND m.kind IN ('decision', 'rule')"
-            f"{vis_sql}{flt_sql}"
+            f"{temp_sql}{vis_sql}{flt_sql}"
         )
-        params: list[Any] = [*vis_params, *flt_params]
+        params: list[Any] = [*temp_params, *vis_params, *flt_params]
         if only_owner_words:
             sql += " AND m.provenance = 'owner_words'"
         if since:
@@ -1230,7 +1415,25 @@ class PostgresMemoryStore(PostgresOpsMixin):
         params.append(k)
         with self._acquire_read_conn():
             rows = self._fetchall(sql, params)
-        return [self._memory_item(r) for r in rows]
+            filtered: list[dict[str, Any]] = []
+            for r in rows:
+                vf = r.get("valid_from")
+                vu = r.get("valid_until")
+                sup = r.get("superseded_by")
+                if as_of_day is None:
+                    if is_currently_expired_validity(vu, today_iso):
+                        continue
+                else:
+                    if str(r.get("created_at") or "")[:10] > as_of_day:
+                        continue
+                    if sup is not None:
+                        succ = self._fetchone("SELECT * FROM memories WHERE id = %s", [str(sup)])
+                        if succ is None or str(succ.get("created_at") or "")[:10] <= as_of_day:
+                            continue
+                    if not is_valid_at(vf, vu, as_of_day):
+                        continue
+                filtered.append(r)
+        return [self._memory_item(r) for r in filtered]
 
     def history(
         self,
