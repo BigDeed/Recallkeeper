@@ -5,11 +5,13 @@ from __future__ import annotations
 import hmac
 import html
 import logging
+import re
 import secrets
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from starlette.requests import Request
@@ -32,7 +34,9 @@ from recallkeeper_mcp.policy_enforcement import (
 from recallkeeper_mcp.receipts import undo as _undo_tx
 from recallkeeper_mcp.secrets_guard import check_no_secrets
 from recallkeeper_mcp.sensitivity import RESTRICTED
+from recallkeeper_mcp.setup_wizard import CLIENTS, CLIENT_SPECS, _mcp_url, client_config
 from recallkeeper_mcp.site_profile import current_profile
+from recallkeeper_mcp.token_admin import TokenError, issue_token
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
@@ -73,7 +77,15 @@ _STYLE = (
     "table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #ddd}"
     "th,td{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:13px}"
     "button{padding:6px 12px;border:1px solid #888;border-radius:6px;background:#fff;cursor:pointer}"
-    "input[type=text],input[type=password]{padding:6px 8px;border:1px solid #bbb;border-radius:6px;width:320px;max-width:100%}"
+    "input[type=text],input[type=password],select{padding:6px 8px;border:1px solid #bbb;border-radius:6px;width:320px;max-width:100%}"
+    "pre{background:#f3f4f6;border:1px solid #ddd;border-radius:6px;padding:12px;overflow-x:auto;font-size:12px;user-select:all}"
+    "code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}"
+    ".pills{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}"
+    ".pill{display:inline-block;padding:4px 10px;border:1px solid #cbd5e1;border-radius:999px;font-size:12px;color:#0b57d0;text-decoration:none;background:#fff}"
+    ".pill.active{background:#0b57d0;color:#fff;border-color:#0b57d0}"
+    ".warn{background:#fff8e1;border-color:#f5c242;color:#5c3d00}"
+    ".field{margin:8px 0}"
+    ".field label{display:block;font-size:13px;font-weight:500;margin-bottom:4px}"
     ".inline{display:inline-block;margin:4px 6px 4px 0}"
 )
 
@@ -201,6 +213,7 @@ def _html_page(
             '<a href="/console/cards">Review cards</a>'
             '<a href="/console/receipts">Receipts</a>'
             '<a href="/console/audit">Audit</a>'
+            '<a href="/console/connect">Connect</a>'
             f'<span class="badge">{_esc(sess.policy.client_id)}</span>'
             '<form method="post" action="/console/logout">'
             f'<input type="hidden" name="csrf_token" value="{_esc(sess.csrf_token)}">'
@@ -285,6 +298,41 @@ def _can_view_audit(policy: ClientPolicy, registered: frozenset[str]) -> bool:
     if "stats" not in effective_tools(registered, policy):
         return False
     return _is_global_audit_viewer(policy)
+
+
+def _can_issue_tokens(policy: ClientPolicy, settings: Settings) -> bool:
+    return bool(
+        settings.tokens_dir is not None
+        and _is_global_audit_viewer(policy)
+        and policy.write
+        and policy.owner_words
+        and policy.toolsets is None
+        and not policy.tools_denied
+    )
+
+
+def _connect_public_url(settings: Settings) -> str | None:
+    raw = env("PUBLIC_URL") or getattr(settings, "oauth_issuer", None)
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+def _split_csv_or_space(raw: str) -> list[str]:
+    return [part for part in re.split(r"[\s,]+", raw.strip()) if part]
+
+
+def _split_csv(raw: str) -> list[str]:
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _cli_hint(client: str, url: str, token: str) -> str:
+    if client == "claude-code":
+        return f'claude mcp add --transport http recallkeeper {url} --header "Authorization: Bearer {token}"'
+    if client == "gemini-cli":
+        return f'gemini mcp add --transport http recallkeeper {url} --header "Authorization: Bearer {token}"'
+    return ""
 
 
 async def _read_form(request: Request) -> dict[str, str]:
@@ -511,6 +559,12 @@ def register_console_routes(
                 parts.append(
                     f'<div class="card err">Audit log unavailable ({_esc(type(exc).__name__)}).</div>'
                 )
+        parts.append(
+            '<div class="card">'
+            "<p><strong>Client setup</strong></p>"
+            '<p><a href="/console/connect">Connect an MCP client</a></p>'
+            "</div>"
+        )
         if not parts:
             parts.append('<div class="card"><p>No console views permitted for this token.</p></div>')
         return _html_page("Recallkeeper Governance Console", "".join(parts), sess=sess)
@@ -908,6 +962,297 @@ def register_console_routes(
         )
         return _html_page("Compliance Audit Log", head + table, sess=sess)
 
+    def _render_connect_html(
+        sess: _ConsoleSession,
+        *,
+        selected_client: str,
+        selected_transport: str,
+        public_url: str | None,
+        can_issue: bool,
+        banner: str = "",
+        banner_ok: bool = True,
+        minted_token: str | None = None,
+        minted_name: str | None = None,
+    ) -> str:
+        policy = sess.policy
+        parts: list[str] = []
+        if banner:
+            cls = "ok" if banner_ok else "err"
+            parts.append(f'<div class="card {cls}">{_esc(banner)}</div>')
+
+        if minted_token is not None:
+            minted_snippet = client_config(
+                selected_client, settings, minted_token, "http", public_url=public_url
+            )
+            minted_url = _mcp_url(settings, public_url=public_url)
+            minted_cli = _cli_hint(selected_client, minted_url, minted_token)
+            cli_block = (
+                f"<p><strong>CLI shortcut:</strong></p><pre>{_esc(minted_cli)}</pre>"
+                if minted_cli
+                else ""
+            )
+            parts.append(
+                '<div class="card warn">'
+                f"<p><strong>One-time token for {_esc(minted_name or 'client')}:</strong> "
+                "copy this configuration now. The token is shown once and is never stored in logs or shown again.</p>"
+                f"<pre>{_esc(minted_snippet)}</pre>"
+                f"{cli_block}"
+                "</div>"
+            )
+
+        bots_text = ", ".join(sorted(policy.allowed_bots)) or "none"
+        projects_text = "all" if policy.projects is None else (", ".join(sorted(policy.projects)) or "none")
+        teams_text = "all" if policy.teams is None else (", ".join(sorted(policy.teams)) or "none")
+        toolsets_text = "all" if policy.toolsets is None else (", ".join(sorted(policy.toolsets)) or "none")
+        parts.append(
+            '<div class="card">'
+            "<h2>Current Session Access</h2>"
+            f"<p><strong>Client ID:</strong> {_esc(policy.client_id)} | "
+            f"<strong>Role:</strong> {_esc(policy.role or 'default')} | "
+            f"<strong>Write:</strong> {_esc(policy.write)}</p>"
+            f"<p><strong>Owner words:</strong> {_esc(policy.owner_words)} | "
+            f"<strong>Owner quotes:</strong> {_esc(policy.owner_quotes)}</p>"
+            f"<p><strong>Allowed bots:</strong> {_esc(bots_text)}</p>"
+            f"<p><strong>Projects:</strong> {_esc(projects_text)} | "
+            f"<strong>Teams:</strong> {_esc(teams_text)}</p>"
+            f"<p><strong>Toolsets:</strong> {_esc(toolsets_text)}</p>"
+            "</div>"
+        )
+
+        client_pills = "".join(
+            f'<a class="pill{" active" if key == selected_client else ""}" '
+            f'href="/console/connect?client={_esc(key)}&amp;transport={_esc(selected_transport)}">'
+            f"{_esc(CLIENT_SPECS[key].label)}</a>"
+            for key in CLIENTS
+        )
+        transport_pills = "".join(
+            f'<a class="pill{" active" if tr == selected_transport else ""}" '
+            f'href="/console/connect?client={_esc(selected_client)}&amp;transport={_esc(tr)}">'
+            f"{_esc(tr)}</a>"
+            for tr in ("http", "stdio")
+        )
+        placeholder = "<YOUR_BEARER_TOKEN>"
+        snippet = client_config(
+            selected_client,
+            settings,
+            placeholder,
+            selected_transport,
+            public_url=public_url,
+        )
+        spec = CLIENT_SPECS[selected_client]
+        cli_hint_text = (
+            _cli_hint(selected_client, _mcp_url(settings, public_url=public_url), placeholder)
+            if selected_transport == "http"
+            else ""
+        )
+        cli_html = (
+            f"<p><strong>CLI shortcut:</strong></p><pre>{_esc(cli_hint_text)}</pre>"
+            if cli_hint_text
+            else ""
+        )
+        parts.append(
+            '<div class="card">'
+            "<h2>Client Configuration</h2>"
+            f'<div class="pills">{client_pills}</div>'
+            f'<div class="pills">{transport_pills}</div>'
+            f"<p>{_esc(spec.note)}</p>"
+            f"<pre>{_esc(snippet)}</pre>"
+            f"{cli_html}"
+            "</div>"
+        )
+
+        if can_issue:
+            options = "".join(
+                f'<option value="{_esc(key)}"{" selected" if key == selected_client else ""}>'
+                f"{_esc(CLIENT_SPECS[key].label)}</option>"
+                for key in CLIENTS
+            )
+            parts.append(
+                '<div class="card">'
+                "<h2>Mint Scoped Bearer Token</h2>"
+                "<p>Create a new per-client token file. The secret is displayed once after creation.</p>"
+                '<form method="post" action="/console/connect/issue">'
+                f'<input type="hidden" name="csrf_token" value="{_esc(sess.csrf_token)}">'
+                '<div class="field"><label for="tok-name">Token name (lowercase, digits, hyphens)</label>'
+                '<input id="tok-name" type="text" name="name" placeholder="my-claude-code" required></div>'
+                f'<div class="field"><label for="tok-client">Client format</label><select id="tok-client" name="client">{options}</select></div>'
+                '<div class="field"><label for="tok-bots">Allowed bots (comma or space separated)</label>'
+                f'<input id="tok-bots" type="text" name="bots" placeholder="{_esc(bots_text)}" required></div>'
+                '<div class="field"><label for="tok-project">Projects (optional, comma separated)</label>'
+                '<input id="tok-project" type="text" name="project" placeholder="proj-a, proj-b"></div>'
+                '<div class="field"><label for="tok-toolsets">Toolsets (optional, comma separated)</label>'
+                '<input id="tok-toolsets" type="text" name="toolsets" placeholder="core, read"></div>'
+                '<div class="field"><label><input type="checkbox" name="read_only" value="1"> Read-only token</label></div>'
+                '<div class="field"><label><input type="checkbox" name="owner_quotes" value="1"> Allow owner_quotes with source_ref</label></div>'
+                '<p><button type="submit">Mint token</button></p>'
+                "</form></div>"
+            )
+        return "".join(parts)
+
+    async def console_connect_get(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
+        sess = _current_session(request)
+        if sess is None:
+            return _redirect("/console/login")
+        raw_client = request.query_params.get("client", "").strip()
+        raw_transport = request.query_params.get("transport", "").strip().lower()
+        notes: list[str] = []
+        if not raw_client:
+            selected_client = "claude-code"
+        elif raw_client in CLIENTS:
+            selected_client = raw_client
+        else:
+            selected_client = "claude-code"
+            notes.append(f"Unknown client {raw_client!r}; showing claude-code.")
+        if not raw_transport:
+            selected_transport = "http"
+        elif raw_transport in ("http", "stdio"):
+            selected_transport = raw_transport
+        else:
+            selected_transport = "http"
+            notes.append(f"Unknown transport {raw_transport!r}; showing http.")
+        banner = " ".join(notes)
+        return _html_page(
+            "Connect MCP Client",
+            _render_connect_html(
+                sess,
+                selected_client=selected_client,
+                selected_transport=selected_transport,
+                public_url=_connect_public_url(settings),
+                can_issue=_can_issue_tokens(sess.policy, settings),
+                banner=banner,
+                banner_ok=not banner,
+            ),
+            sess=sess,
+        )
+
+    def _issue_token_with_audit(
+        *,
+        policy: ClientPolicy,
+        name: str,
+        target_client: str,
+        bots: list[str],
+        projects: list[str] | None,
+        toolsets: list[str] | None,
+        read_only: bool,
+        owner_quotes: bool,
+    ) -> str:
+        tokens_dir = settings.tokens_dir
+        if tokens_dir is None:
+            raise ValueError("Token directory is not configured.")
+        issued = issue_token(
+            name,
+            tokens_dir=tokens_dir,
+            bots=bots,
+            read_only=read_only,
+            projects=projects,
+            owner_quotes=owner_quotes,
+            toolsets=toolsets,
+        )
+        raw_token = Path(issued["token_file"]).read_text(encoding="utf-8").strip()
+        reloader = getattr(verifier, "request_reload", None)
+        if callable(reloader):
+            reloader()
+        record_audit_event(
+            store,
+            action="token_issue",
+            tool="console",
+            client_id=policy.client_id,
+            principal=policy.principal,
+            actor_bot=_console_actor(policy),
+            target_ids=[name],
+            detail=f"client={target_client} read_only={read_only}",
+        )
+        return raw_token
+
+    async def console_connect_issue(request: Request) -> Response:
+        bad_host = _check_host(request)
+        if bad_host is not None:
+            return bad_host
+        sess = _current_session(request)
+        if sess is None:
+            return _redirect("/console/login")
+        policy = sess.policy
+        try:
+            form = await _read_form(request)
+        except ValueError:
+            return _html_page(
+                "Payload Too Large", "<p>Request body too large.</p>", sess=sess, status_code=413
+            )
+        if not _verify_csrf(request, sess, form):
+            return _html_page("Forbidden", "<p>Invalid CSRF token.</p>", sess=sess, status_code=403)
+        if not _can_issue_tokens(policy, settings):
+            return _html_page(
+                "Forbidden",
+                "<p>Token minting requires privileged owner-level console access.</p>",
+                sess=sess,
+                status_code=403,
+            )
+        public_url = _connect_public_url(settings)
+        raw_target_client = form.get("client", "claude-code").strip() or "claude-code"
+        selected_client = raw_target_client if raw_target_client in CLIENTS else "claude-code"
+        name = form.get("name", "").strip()
+        bots = _split_csv_or_space(form.get("bots", ""))
+        projects = _split_csv(form.get("project", "")) or None
+        toolsets = _split_csv(form.get("toolsets", "")) or None
+        read_only = form.get("read_only", "") == "1"
+        owner_quotes = form.get("owner_quotes", "") == "1"
+        try:
+            if not name:
+                raise ValueError("Token name is required.")
+            if raw_target_client not in CLIENTS:
+                raise ValueError(f"Unknown client {raw_target_client!r}.")
+            if not bots:
+                raise ValueError("Specify at least one allowed bot.")
+            for bot in bots:
+                if bot not in policy.allowed_bots:
+                    raise ValueError(f"Bot {bot!r} is not permitted by this session.")
+            with pin_policy(policy):
+                raw_token = await db_write(
+                    _issue_token_with_audit,
+                    policy=policy,
+                    name=name,
+                    target_client=raw_target_client,
+                    bots=bots,
+                    projects=projects,
+                    toolsets=toolsets,
+                    read_only=read_only,
+                    owner_quotes=owner_quotes,
+                )
+            return _html_page(
+                "Connect MCP Client",
+                _render_connect_html(
+                    sess,
+                    selected_client=selected_client,
+                    selected_transport="http",
+                    public_url=public_url,
+                    can_issue=True,
+                    banner=f"Minted scoped token {name}.",
+                    banner_ok=True,
+                    minted_token=raw_token,
+                    minted_name=name,
+                ),
+                sess=sess,
+                status_code=200,
+            )
+        except (TokenError, ValueError, OSError) as exc:
+            return _html_page(
+                "Connect MCP Client",
+                _render_connect_html(
+                    sess,
+                    selected_client=selected_client,
+                    selected_transport="http",
+                    public_url=public_url,
+                    can_issue=True,
+                    banner=str(exc),
+                    banner_ok=False,
+                ),
+                sess=sess,
+                status_code=400,
+            )
+
     mcp.custom_route("/console/login", methods=["GET"])(console_login_get)
     mcp.custom_route("/console/login", methods=["POST"])(console_login_post)
     mcp.custom_route("/console/logout", methods=["POST"])(console_logout)
@@ -917,3 +1262,5 @@ def register_console_routes(
     mcp.custom_route("/console/receipts", methods=["GET"])(console_receipts_get)
     mcp.custom_route("/console/receipts/{receipt_id}/undo", methods=["POST"])(console_receipt_undo)
     mcp.custom_route("/console/audit", methods=["GET"])(console_audit_get)
+    mcp.custom_route("/console/connect", methods=["GET"])(console_connect_get)
+    mcp.custom_route("/console/connect/issue", methods=["POST"])(console_connect_issue)
