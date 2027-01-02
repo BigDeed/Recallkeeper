@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 import numpy as np
 
 from recallkeeper_mcp.config import RecallFloor, parse_min_cosine
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted, load_keyring
 from recallkeeper_mcp.dates import normalize_created_at, parse_iso_date
 from recallkeeper_mcp.embeddings import rerank_candidates, rerank_enabled
 from recallkeeper_mcp.entities import EntityMatcher, resolve_entity
@@ -31,6 +32,24 @@ from recallkeeper_mcp.store_locks import _StoreMixinHost, _read_locked, normaliz
 from recallkeeper_mcp.vector_index import VectorSnapshot, floor_passes, stable_top, z_stats
 
 log = logging.getLogger("recallkeeper_mcp.store")
+
+_ENC_KW_SCAN_LIMIT = 500
+
+
+def _enc_keyword_score(plaintext: str, query: str) -> tuple[int, int] | None:
+    q_low = " ".join(query.lower().split())
+    if not q_low:
+        return None
+    p_low = plaintext.lower()
+    if q_low in p_low:
+        return (1, len(q_low))
+    tokens = [tok for tok in re.findall(r"[a-z0-9_]+", q_low) if len(tok) >= 2]
+    if not tokens:
+        return None
+    hits = sum(1 for tok in tokens if tok in p_low)
+    if hits == len(tokens):
+        return (0, hits)
+    return None
 
 
 class StoreSearchMixin(_StoreMixinHost):
@@ -872,6 +891,30 @@ class StoreSearchMixin(_StoreMixinHost):
         for i, mid in enumerate(ranked):
             fts_ranks[mid] = 1.0 / (60 + i + 1)
 
+        enc_kw_ids: set[str] = set()
+        if query.strip() and load_keyring() is not None:
+            enc_rows = self._conn.execute(
+                f"SELECT m.id, m.content, m.created_at FROM memories m "
+                f"WHERE {active}{extra_sql} AND m.content LIKE 'rkenc:v1:%' "
+                f"ORDER BY m.created_at DESC, m.rowid ASC LIMIT ?",
+                (*vis_params, _ENC_KW_SCAN_LIMIT),
+            ).fetchall()
+            enc_scored: list[tuple[tuple[int, int, str], str]] = []
+            for er in enc_rows:
+                emid = str(er["id"])
+                eraw = str(er["content"] or "")
+                if not is_encrypted(eraw):
+                    continue
+                pt = decrypt_content(eraw, memory_id=emid)
+                sc = _enc_keyword_score(pt, query)
+                if sc is not None:
+                    enc_scored.append(((sc[0], sc[1], str(er["created_at"] or "")), emid))
+            enc_scored.sort(key=lambda item: item[0], reverse=True)
+            for i, (_sc, emid) in enumerate(enc_scored):
+                enc_kw_ids.add(emid)
+                if emid not in fts_ranks:
+                    fts_ranks[emid] = 1.0 / (60 + i + 1)
+
         # Semantic candidates. The index scores every row; SQL (visibility, state, filters)
         # decides which rows count. `semantic` is False when embeddings are off for this query
         # (then there is no floor and every cosine is null, as before).
@@ -960,7 +1003,7 @@ class StoreSearchMixin(_StoreMixinHost):
                         cos_of[mid] = float(scores[pos])
             real_keyword = self._real_keyword_ids(
                 query, list(fts_ranks), active, active_params, viewer=viewer, client_id=client_id
-            )
+            ) | enc_kw_ids
             scored = [mid for mid in merged if mid in cos_of]
             cos_arr = np.array([cos_of[mid] for mid in scored], dtype=np.float64)
             z_arr = None if stats is None else (cos_arr - stats[0]) / stats[1]
@@ -1006,7 +1049,9 @@ class StoreSearchMixin(_StoreMixinHost):
             if len(results) >= collect_limit:
                 break
             row = by_id[mid]
-            norm = normalize_content(row["content"])
+            raw_c = str(row["content"])
+            plain_c = decrypt_content(raw_c, memory_id=str(row["id"])) if is_encrypted(raw_c) else raw_c
+            norm = normalize_content(plain_c)
             if norm in seen_content:
                 continue
             seen_content.add(norm)

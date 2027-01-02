@@ -42,6 +42,14 @@ from recallkeeper_mcp.bubbles import (
     unchanged_bubble,
 )
 from recallkeeper_mcp.client_policy import get_policy, may_replace_owner_rules, owner_level
+from recallkeeper_mcp.crypto_at_rest import (
+    Keyring,
+    decrypt_content,
+    encrypt_content,
+    is_encrypted,
+    load_keyring,
+    should_encrypt_sensitivity,
+)
 from recallkeeper_mcp.dates import normalize_created_at, parse_created_at, parse_iso_date
 from recallkeeper_mcp.embeddings import EmbeddingService
 from recallkeeper_mcp.entities import (
@@ -165,6 +173,20 @@ def _playbook_tokens(text: str) -> set[str]:
     }
 
 
+def _plain_pg_text(row: dict[str, Any]) -> str:
+    raw = str(row.get("content") or "")
+    return decrypt_content(raw, memory_id=str(row["id"])) if is_encrypted(raw) else raw
+
+
+def _plain_pg_row(row: dict[str, Any]) -> dict[str, Any]:
+    raw = row.get("content")
+    if isinstance(raw, str) and is_encrypted(raw):
+        out = dict(row)
+        out["content"] = decrypt_content(raw, memory_id=str(row["id"]))
+        return out
+    return row
+
+
 def _playbook_match_key(
     row: dict[str, Any], tags: Sequence[str], topic_low: str, topic_tokens: set[str]
 ) -> tuple[int, int] | None:
@@ -181,7 +203,7 @@ def _playbook_match_key(
         ov = len(_playbook_tokens(trig) & topic_tokens)
         if ov > best_overlap:
             best_overlap = ov
-    content_low = str(row.get("content") or "").lower()
+    content_low = _plain_pg_text(row).lower()
     if not exact_hit and topic_low and len(topic_low) >= 4 and topic_low in content_low:
         exact_hit = 1
     first_line = content_low.splitlines()[0] if content_low else ""
@@ -965,7 +987,7 @@ class PostgresOpsMixin:
                         if not self._can_view(mr, viewer, client_id):
                             continue
                         hay = memory_haystack(
-                            str(mr.get("content") or ""),
+                            _plain_pg_text(mr),
                             mr.get("subject"),
                             _json_list(mr.get("tags")),
                         )
@@ -1436,6 +1458,8 @@ class PostgresOpsMixin:
                 rec = dict(r)
                 rec.pop("tsv", None)
                 rec.pop("embedding", None)
+                if isinstance(rec.get("content"), str) and is_encrypted(rec["content"]):
+                    rec["content"] = decrypt_content(rec["content"], memory_id=str(rec["id"]))
                 rec["export_version"] = EXPORT_VERSION
                 rec["tags"] = _json_list(rec.get("tags"))
                 rec["note"] = int(rec.get("note") or 0)
@@ -1903,7 +1927,7 @@ class PostgresOpsMixin:
                     row_kind = "note" if row.get("note") else str(row.get("kind") or "fact")
                     row_bot = str(row.get("source_bot") or bot)
                     res = self.remember_detailed(
-                        str(row.get("content") or ""),
+                        _plain_pg_text(row),
                         row_kind,
                         row_bot,
                         tags=new_tags,
@@ -2146,13 +2170,14 @@ class PostgresOpsMixin:
                     *shared_rows[:_BUBBLE_CORE_LIMIT],
                 ):
                     mid = str(row["id"])
-                    norm_c = normalize_content(str(row.get("content") or ""))
+                    prow = _plain_pg_row(row)
+                    norm_c = normalize_content(str(prow.get("content") or ""))
                     if mid in seen_core or norm_c in seen_core_content:
                         continue
                     seen_core.add(mid)
                     seen_core_content.add(norm_c)
                     rtags = _json_list(row.get("tags"))
-                    core_entries.append((mid, item_from_row(row)))
+                    core_entries.append((mid, item_from_row(prow)))
                     core_is_branch.append(branch is not None and _row_has_branch_tag(rtags, branch))
                     core_subjects[mid] = row.get("subject")
 
@@ -2253,10 +2278,10 @@ class PostgresOpsMixin:
                                 and not prow.get("note")
                             )
                             if is_gov and "decisions" not in denied:
-                                promoted_pb_core.append((pid, item_from_row(prow), is_br))
+                                promoted_pb_core.append((pid, item_from_row(_plain_pg_row(prow)), is_br))
                                 core_subjects[pid] = prow.get("subject")
                             else:
-                                promoted_pb_details.append((pid, item_from_row(prow), prow.get("subject"), is_br))
+                                promoted_pb_details.append((pid, item_from_row(_plain_pg_row(prow)), prow.get("subject"), is_br))
 
                 for pid, pitem, is_br in promoted_pb_core:
                     norm_c = normalize_content(pitem["text"])
@@ -2279,14 +2304,15 @@ class PostgresOpsMixin:
                     mid = str(row["id"])
                     if mid in demoted_pb_ids:
                         continue
-                    norm_c = normalize_content(str(row.get("content") or ""))
+                    prow = _plain_pg_row(row)
+                    norm_c = normalize_content(str(prow.get("content") or ""))
                     if mid in seen_core or mid in seen_details or norm_c in seen_core_content or norm_c in seen_detail_content:
                         continue
                     rtags = _json_list(row.get("tags"))
                     seen_details.add(mid)
                     seen_detail_content.add(norm_c)
                     detail_candidates.append(
-                        (mid, item_from_row(row), row.get("subject"))
+                        (mid, item_from_row(prow), row.get("subject"))
                     )
                     detail_is_branch.append(branch is not None and _row_has_branch_tag(rtags, branch))
                 if clean_topic:
@@ -2664,7 +2690,7 @@ class PostgresOpsMixin:
                         "said_by": _display_bot(str(r.get("source_bot") or "")),
                         "when": _when(str(r.get("created_at") or "")),
                         "source": _source_words(str(r.get("provenance") or "bot_inferred")),
-                        "text": snippet(str(r.get("content") or ""), 200),
+                        "text": snippet(_plain_pg_text(r), 200),
                     }
                     for i, r in enumerate(mem_rows, start=1)
                 ]
@@ -2900,15 +2926,88 @@ class PostgresOpsMixin:
                             f"Token client {client_id!r} may only change sensitivity between classes "
                             f"it can read ({', '.join(sorted(allowed))})."
                         )
-                self._execute(
-                    "UPDATE memories SET sensitivity = %s, sensitivity_source = %s WHERE id = %s",
-                    [new_sens, f"manual:{viewer.bot}", memory_id],
-                )
+                raw_content = str(row.get("content") or "")
+                cur_enc = is_encrypted(raw_content)
+                want_enc = should_encrypt_sensitivity(new_sens)
+                new_content = raw_content
+                if want_enc and not cur_enc:
+                    new_content = encrypt_content(raw_content, memory_id=memory_id)
+                elif not want_enc and cur_enc:
+                    new_content = decrypt_content(raw_content, memory_id=memory_id)
+                if new_content != raw_content:
+                    self._execute(
+                        "UPDATE memories SET sensitivity = %s, sensitivity_source = %s, content = %s WHERE id = %s",
+                        [new_sens, f"manual:{viewer.bot}", new_content, memory_id],
+                    )
+                else:
+                    self._execute(
+                        "UPDATE memories SET sensitivity = %s, sensitivity_source = %s WHERE id = %s",
+                        [new_sens, f"manual:{viewer.bot}", memory_id],
+                    )
                 self._commit()
             except Exception:
                 self._rollback()
                 raise
         return {"id": memory_id, "sensitivity": new_sens, "previous": prev, "by": viewer.bot}
+
+    def rotate_encryption_key(
+        self: _PgHost,
+        *,
+        old_keyring: Keyring | None = None,
+        new_keyring: Keyring,
+    ) -> dict[str, int]:
+        """Re-encrypt all encrypted rows and newly eligible rows to `new_keyring.active_kid`."""
+        dec_ring = old_keyring if old_keyring is not None else load_keyring()
+        rotated = 0
+        encrypted_new = 0
+        skipped_unencrypted = 0
+        total_checked = 0
+        with self._lock:
+            try:
+                rows = self._fetchall("SELECT id, content, sensitivity FROM memories")
+                for row in rows:
+                    total_checked += 1
+                    mid = str(row["id"])
+                    raw = str(row.get("content") or "")
+                    sens = str(row.get("sensitivity") or "normal")
+                    if is_encrypted(raw):
+                        parts = raw.split(":", 3)
+                        kid = parts[2] if len(parts) == 4 else ""
+                        if kid == new_keyring.active_kid:
+                            continue
+                        use_ring: Keyring | None
+                        if dec_ring is not None and kid in dec_ring.keys:
+                            use_ring = dec_ring
+                        elif kid in new_keyring.keys:
+                            use_ring = new_keyring
+                        else:
+                            use_ring = dec_ring if dec_ring is not None else new_keyring
+                        plaintext = decrypt_content(raw, memory_id=mid, keyring=use_ring)
+                        new_ct = encrypt_content(plaintext, memory_id=mid, keyring=new_keyring)
+                        self._execute(
+                            "UPDATE memories SET content = %s WHERE id = %s",
+                            [new_ct, mid],
+                        )
+                        rotated += 1
+                    elif should_encrypt_sensitivity(sens, keyring=new_keyring):
+                        new_ct = encrypt_content(raw, memory_id=mid, keyring=new_keyring)
+                        self._execute(
+                            "UPDATE memories SET content = %s WHERE id = %s",
+                            [new_ct, mid],
+                        )
+                        encrypted_new += 1
+                    else:
+                        skipped_unencrypted += 1
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return {
+            "rotated": rotated,
+            "encrypted_new": encrypted_new,
+            "skipped_unencrypted": skipped_unencrypted,
+            "total_checked": total_checked,
+        }
 
     def feedback(
         self: _PgHost,
@@ -3372,7 +3471,7 @@ class PostgresOpsMixin:
             )
         if not rows:
             return {"embedded": 0, "remaining": 0}
-        texts = [str(r["content"]) for r in rows]
+        texts = [_plain_pg_text(r) for r in rows]
         vecs = self.embeddings.embed(texts)
         embedded = 0
         with self._lock:

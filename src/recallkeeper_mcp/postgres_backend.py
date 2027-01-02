@@ -28,6 +28,13 @@ from recallkeeper_mcp.compliance import (
     emit_audit_sink,
 )
 from recallkeeper_mcp.config import RecallFloor
+from recallkeeper_mcp.crypto_at_rest import (
+    decrypt_content,
+    encrypt_content,
+    is_encrypted,
+    load_keyring,
+    should_encrypt_sensitivity,
+)
 from recallkeeper_mcp.dates import (
     normalize_created_at,
     parse_created_at,
@@ -617,7 +624,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
     ) -> dict[str, Any]:
         item: dict[str, Any] = {
             "id": row["id"],
-            "content": row["content"],
+            "content": (
+                decrypt_content(str(row["content"]), memory_id=str(row["id"]))
+                if isinstance(row.get("content"), str) and is_encrypted(row["content"])
+                else row["content"]
+            ),
             "kind": "note" if row.get("note") else row["kind"],
             "source_bot": row["source_bot"],
             "subject": row.get("subject"),
@@ -991,6 +1002,11 @@ class PostgresMemoryStore(PostgresOpsMixin):
                         }
 
                 memory_id = str(uuid.uuid4())
+                stored_content = (
+                    encrypt_content(content, memory_id=memory_id)
+                    if should_encrypt_sensitivity(sens)
+                    else content
+                )
                 self._execute(
                     "INSERT INTO memories ("
                     "id, content, kind, source_bot, source_bot_raw, subject, tags, content_hash, "
@@ -1002,7 +1018,7 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     "%s, %s, %s, %s, %s, %s, %s, %s::vector"
                     ")",
                     [
-                        memory_id, content, decision.stored_kind, bot, source_bot, subject,
+                        memory_id, stored_content, decision.stored_kind, bot, source_bot, subject,
                         json.dumps(tag_list), ch, ts, decision.provenance, ref, decision.note,
                         decision.requested_kind, ev_date, ev_src, sens, sens_source,
                         written_by or client_id, where.scope, where.key, where.expires_at,
@@ -1156,13 +1172,15 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     raise ValueError(f"Memory {memory_id} is under legal hold and cannot be deleted")
                 now = utc_now_iso()
                 if may_reject:
-                    ch = str(row.get("content_hash") or content_hash(str(row["content"])))
+                    raw_c = str(row["content"])
+                    plain_c = decrypt_content(raw_c, memory_id=str(memory_id)) if is_encrypted(raw_c) else raw_c
+                    ch = str(row.get("content_hash") or content_hash(plain_c))
                     ent_rows = self._fetchall(
                         "SELECT entity_id FROM memory_entities WHERE memory_id = %s ORDER BY entity_id",
                         [memory_id],
                     )
                     subj_key, val_key = value_keys(
-                        str(row["content"]),
+                        plain_c,
                         row.get("subject"),
                         [str(r["entity_id"]) for r in ent_rows],
                     )
@@ -1326,6 +1344,28 @@ class PostgresMemoryStore(PostgresOpsMixin):
                     "ORDER BY rank DESC, m.created_at DESC LIMIT %s",
                     [query, *base_params, query, k * 4],
                 )
+                if load_keyring() is not None:
+                    import re as _re
+
+                    q_low = " ".join(query.lower().split())
+                    q_toks = [tok for tok in _re.findall(r"[a-z0-9_]+", q_low) if len(tok) >= 2]
+                    seen_fts = {str(r["id"]) for r in fts_rows}
+                    enc_rows = self._fetchall(
+                        f"SELECT m.* FROM memories m WHERE {where_sql} "
+                        "AND m.content LIKE %s ORDER BY m.created_at DESC, m.id LIMIT %s",
+                        [*base_params, "rkenc:v1:%", 500],
+                    )
+                    for er in enc_rows:
+                        emid = str(er["id"])
+                        if emid in seen_fts:
+                            continue
+                        eraw = str(er.get("content") or "")
+                        if not is_encrypted(eraw):
+                            continue
+                        pt_low = decrypt_content(eraw, memory_id=emid).lower()
+                        if q_low in pt_low or (q_toks and all(tok in pt_low for tok in q_toks)):
+                            fts_rows.append({**er, "rank": 0.5})
+                            seen_fts.add(emid)
             if resolved_eid is not None:
                 graph_scores = self.graph_candidate_memory_ids(
                     [resolved_eid],

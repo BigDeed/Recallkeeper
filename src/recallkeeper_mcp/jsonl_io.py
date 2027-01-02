@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from recallkeeper_mcp.bots import require_bot
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.dates import parse_created_at, parse_iso_date
 from recallkeeper_mcp.entities import ENTITY_TYPES, resolve_entity
 from recallkeeper_mcp.entity_graph import (
@@ -145,6 +146,8 @@ def export_lines(store: MemoryStore) -> list[str]:
         rec: dict[str, Any] = {"export_version": EXPORT_VERSION}
         for col in cols:
             rec[col] = row[col]
+        if isinstance(rec.get("content"), str) and is_encrypted(rec["content"]):
+            rec["content"] = decrypt_content(rec["content"], memory_id=str(rec["id"]))
         rec["tags"] = json.loads(row["tags"]) if row["tags"] else []
         rec["note"] = int(row["note"] or 0)
         if "legal_hold" in cols:

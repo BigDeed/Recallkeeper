@@ -1166,8 +1166,13 @@ def _load_active_memories_for_export(
     ent_sql = "SELECT memory_id, entity_id FROM memory_entities ORDER BY memory_id, entity_id"
     entities_map: dict[str, list[str]] = {}
     if _is_pg_store(store):
+        from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
+
         with _pg_read_ctx(store):
             rows = [dict(r) for r in store._fetchall(mem_sql)]
+            for d in rows:
+                if isinstance(d.get("content"), str) and is_encrypted(d["content"]):
+                    d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
             try:
                 ent_rows = store._fetchall(ent_sql)
             except Exception:
@@ -1179,8 +1184,13 @@ def _load_active_memories_for_export(
                 if mid and eid:
                     entities_map.setdefault(mid, []).append(eid)
         return rows, entities_map
+    from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
+
     with store._read_scope():
         rows = [dict(r) for r in store._conn.execute(mem_sql).fetchall()]
+        for d in rows:
+            if isinstance(d.get("content"), str) and is_encrypted(d["content"]):
+                d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
         for er in store._conn.execute(ent_sql).fetchall():
             mid = str(er["memory_id"] or "")
             eid = str(er["entity_id"] or "")

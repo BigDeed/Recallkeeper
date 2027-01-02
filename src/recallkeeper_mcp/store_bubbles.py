@@ -23,6 +23,7 @@ from recallkeeper_mcp.bubbles import (
     split_project_branch,
     unchanged_bubble,
 )
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.playbooks import parse_playbook, playbook_feedback_stats, playbook_lexical_score
 from recallkeeper_mcp.scopes import WriteScope, call_scope, row_get, parse_project
 from recallkeeper_mcp.store_fts import _escape_like
@@ -41,6 +42,15 @@ _BUBBLE_TAG_LIMIT = 24
 _BUBBLE_POOL = 48
 _BUBBLE_OVERLAP_PROJECTS_MAX = 8
 _APPLIES_TO_RE = re.compile(r"^applies-to-([a-z0-9][a-z0-9._-]*)$")
+
+
+def _plain_row(row: Any) -> Any:
+    raw = row["content"]
+    if isinstance(raw, str) and is_encrypted(raw):
+        d = dict(row)
+        d["content"] = decrypt_content(raw, memory_id=str(d["id"]))
+        return d
+    return row
 _SINGLETON_BRANCH_TAGS = ("goal", "current-state", "next-step")
 _PROMOTE_SINGLETON_TAGS = ("goal", "current-state")
 
@@ -399,12 +409,13 @@ class StoreBubblesMixin(_StoreMixinHost):
                 *shared_rows[:_BUBBLE_CORE_LIMIT],
             ):
                 mid = row["id"]
-                norm = normalize_content(row["content"])
+                prow = _plain_row(row)
+                norm = normalize_content(prow["content"])
                 if mid in seen_core_ids or norm in seen:
                     continue
                 seen_core_ids.add(mid)
                 seen.add(norm)
-                core.append((mid, item_from_row(row), row["subject"]))
+                core.append((mid, item_from_row(prow), row["subject"]))
 
         seen_ids = {mid for mid, _item, _s in core}
         seen_content = {normalize_content(item["text"]) for _mid, item, _s in core}
@@ -627,11 +638,12 @@ class StoreBubblesMixin(_StoreMixinHost):
             if int(fb["wrong"]) > int(fb["right"]) + 1:
                 demoted_ids.add(mid)
                 continue
-            pb = parse_playbook(row)
+            prow = _plain_row(row)
+            pb = parse_playbook(prow)
             lex = playbook_lexical_score(topic, pb)
             if lex <= 0.0:
                 continue
-            matched.append((lex * float(fb["win_rate"]), row, item_from_row(row)))
+            matched.append((lex * float(fb["win_rate"]), prow, item_from_row(prow)))
         matched.sort(key=lambda t: (-t[0], str(t[1]["id"])))
         pb_core: list[tuple[str, BubbleItem, str | None]] = []
         pb_details: list[tuple[str, BubbleItem, str | None]] = []
@@ -667,7 +679,7 @@ class StoreBubblesMixin(_StoreMixinHost):
             f" ORDER BY {order}, m.created_at DESC, m.rowid ASC LIMIT ?",
             query_params,
         ).fetchall()
-        return [(r["id"], item_from_row(r), r["subject"]) for r in rows[:_BUBBLE_TAG_LIMIT]], len(rows) > _BUBBLE_TAG_LIMIT
+        return [(r["id"], item_from_row(_plain_row(r)), r["subject"]) for r in rows[:_BUBBLE_TAG_LIMIT]], len(rows) > _BUBBLE_TAG_LIMIT
 
     def _bubble_unresolved(
         self, candidates: list[tuple[str, BubbleItem, str | None]], denied: frozenset[str]
@@ -845,7 +857,7 @@ def promote_branch(
         }
 
     vectors = {
-        str(row["id"]): store._embed_foreground(str(row["content"]))
+        str(row["id"]): store._embed_foreground(str(_plain_row(row)["content"]))
         for row, _nt, _s in plan
     }
     promoted_items: list[dict[str, Any]] = []
@@ -879,7 +891,7 @@ def promote_branch(
                 )
                 try:
                     out = store._remember_detailed_in_tx(
-                        str(row["content"]),
+                        str(_plain_row(row)["content"]),
                         use_kind,
                         bot,
                         tags=new_tags,

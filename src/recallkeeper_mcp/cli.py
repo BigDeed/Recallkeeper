@@ -1067,7 +1067,7 @@ DB_COMMANDS = {
     "serve", "import", "audit", "backfill-embeddings", "secrets-scan", "ingest",
     "ingest-inbox", "export", "purge", "upkeep", "rejected", "backup",
     "audit-log", "legal-hold", "purge-subject", "sync-repo", "sync-vault",
-    "playbook", "branch-promote", "dream", "graph",
+    "playbook", "branch-promote", "dream", "graph", "rotate-key",
 }
 
 
@@ -1253,6 +1253,188 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     print(text)
     return 0 if report.get("summary", {}).get("passed") else 1
 
+
+def cmd_keygen_encryption(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.crypto_at_rest import EncryptionKeyError, generate_key_file
+
+    key_path = Path(args.key_file)
+    try:
+        kr = generate_key_file(key_path, kid=args.kid)
+    except (EncryptionKeyError, ValueError, OSError) as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+    out = {"key_file": str(key_path), "active_kid": kr.active_kid}
+    if args.json:
+        print(json.dumps(out))
+    else:
+        print(f"Generated encryption keyring {key_path} (active_kid={kr.active_kid})")
+    return 0
+
+
+def cmd_rotate_key(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.crypto_at_rest import (
+        EncryptionKeyError,
+        add_rotation_key,
+        load_keyring,
+    )
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.store_maintenance import rotate_encryption_key
+
+    new_path = Path(args.new_key_file)
+    try:
+        old_kr = (
+            load_keyring(Path(args.old_key_file))
+            if args.old_key_file
+            else load_keyring()
+        )
+        if args.add_key:
+            old_from_add, new_kr = add_rotation_key(new_path)
+            if old_kr is None:
+                old_kr = old_from_add
+        else:
+            new_kr = load_keyring(new_path)
+        if new_kr is None:
+            print(f"recallkeeper: keyring file not found or empty: {new_path}", file=sys.stderr)
+            return 2
+    except (EncryptionKeyError, ValueError, OSError) as exc:
+        print(f"recallkeeper: {exc}", file=sys.stderr)
+        return 2
+
+    settings = load_settings()
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            res = rotate_encryption_key(store, old_keyring=old_kr, new_keyring=new_kr)
+        except (EncryptionKeyError, ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    payload = {**res, "active_kid": new_kr.active_kid}
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(
+            f"Rotated encryption keys (active_kid={new_kr.active_kid}): "
+            f"rotated {res.get('rotated', 0)}, encrypted_new {res.get('encrypted_new', 0)}, "
+            f"skipped_unencrypted {res.get('skipped_unencrypted', 0)}, "
+            f"total_checked {res.get('total_checked', 0)}"
+        )
+    return 0
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    from recallkeeper_mcp.bundles import (
+        BundleVerificationError,
+        export_bundle,
+        generate_bundle_keypair,
+        generate_hmac_key,
+        import_bundle,
+        verify_bundle,
+    )
+    from recallkeeper_mcp.crypto_at_rest import EncryptionKeyError
+    from recallkeeper_mcp.embeddings import EmbeddingService as _E
+    from recallkeeper_mcp.secrets_guard import SecretFound
+
+    subcmd = args.bundle_cmd
+    if subcmd == "keygen":
+        has_priv = bool(args.private)
+        has_pub = bool(args.public)
+        has_hmac = bool(args.hmac)
+        if has_priv != has_pub:
+            print("recallkeeper: pass both --private and --public for Ed25519.", file=sys.stderr)
+            return 2
+        if not has_priv and not has_hmac:
+            print(
+                "recallkeeper: pass --private/--public and/or --hmac.",
+                file=sys.stderr,
+            )
+            return 2
+        out: dict[str, str] = {}
+        try:
+            if has_priv and has_pub:
+                generate_bundle_keypair(Path(args.private), Path(args.public))
+                out["private_key"] = str(args.private)
+                out["public_key"] = str(args.public)
+            if has_hmac:
+                generate_hmac_key(Path(args.hmac))
+                out["hmac_key"] = str(args.hmac)
+        except (ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(f"Generated bundle keys: {json.dumps(out)}")
+        return 0
+
+    if subcmd == "verify":
+        try:
+            res = verify_bundle(
+                Path(args.bundle), verify_key_path=Path(args.verify_key)
+            )
+        except BundleVerificationError as exc:
+            print(f"recallkeeper: bundle verification failed: {exc}", file=sys.stderr)
+            return 1
+        except (ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res))
+        else:
+            print(f"Verified bundle {args.bundle}")
+        return 0
+
+    # bundle export / import require a valid database.
+    settings = load_settings()
+    if _is_sqlite_settings(settings):
+        from recallkeeper_mcp.dbguard import check_database
+
+        guard_path = _sqlite_guard_path(settings)
+        if guard_path is not None:
+            check_database(guard_path)
+        gate_code = _schema_gate(settings)
+        if gate_code is not None:
+            return gate_code
+
+    store = _open_cli_store(
+        settings, _E(model_name="unused", enabled=False), allow_create=False, migrate=False
+    )
+    try:
+        try:
+            if subcmd == "export":
+                res = export_bundle(
+                    store,
+                    Path(args.out),
+                    signing_key_path=Path(args.signing_key),
+                    project=args.project,
+                    client_id="fleet",
+                    include_superseded=bool(args.include_superseded),
+                )
+            else:
+                res = import_bundle(
+                    store,
+                    Path(args.bundle),
+                    verify_key_path=Path(args.verify_key),
+                    trust_owner_words=bool(args.trust_owner_words),
+                    client_id="fleet",
+                )
+        except (BundleVerificationError, SecretFound) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 1
+        except (EncryptionKeyError, ValueError, OSError) as exc:
+            print(f"recallkeeper: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(res))
+    else:
+        print(f"bundle {subcmd}: {json.dumps(res)}")
+    return 0
+
 def cmd_hooks(args: argparse.Namespace) -> int:
     from recallkeeper_mcp.embeddings import EmbeddingService as _E
     from recallkeeper_mcp.hooks import hooks_status, install_hooks, run_hook, uninstall_hooks
@@ -1353,7 +1535,7 @@ def cmd_hooks(args: argparse.Namespace) -> int:
 GATE_EXEMPT = {
     "serve", "migrate", "restore", "backup", "token-init", "token-show", "token-issue",
     "token-revoke", "oauth-list", "oauth-revoke", "init", "bot-add", "profile", "hooks",
-    "benchmark",
+    "benchmark", "keygen-encryption", "bundle",
 }
 
 
@@ -1937,6 +2119,71 @@ def main() -> None:
     bm_p.add_argument("--json", action="store_true", help="Print JSON report")
     bm_p.add_argument("--output", default=None, help="Optional file path to write report")
     bm_p.set_defaults(func=cmd_benchmark)
+
+    kg_p = sub.add_parser(
+        "keygen-encryption",
+        help="Generate an AES-256-GCM keyring file for content encryption at rest",
+    )
+    kg_p.add_argument("--key-file", required=True, help="Output keyring file path")
+    kg_p.add_argument("--kid", default="k1", help="Initial active key id (default k1)")
+    kg_p.add_argument("--json", action="store_true", help="Print JSON output")
+    kg_p.set_defaults(func=cmd_keygen_encryption)
+
+    rk_p = sub.add_parser(
+        "rotate-key",
+        help="Re-encrypt stored memories with a new active encryption keyring",
+    )
+    rk_p.add_argument(
+        "--old-key-file", default=None,
+        help="Optional prior keyring file (defaults to RECALLKEEPER_ENCRYPTION_KEY_FILE)",
+    )
+    rk_p.add_argument("--new-key-file", required=True, help="New active keyring file path")
+    rk_p.add_argument(
+        "--add-key", action="store_true",
+        help="Append a fresh rotated key to --new-key-file before rotating",
+    )
+    rk_p.add_argument("--json", action="store_true", help="Print JSON output")
+    rk_p.set_defaults(func=cmd_rotate_key)
+
+    bun_p = sub.add_parser(
+        "bundle",
+        help="Generate signing keys or export, verify, and import signed .rkbundle archives",
+    )
+    bun_sub = bun_p.add_subparsers(dest="bundle_cmd", required=True)
+
+    b_kg = bun_sub.add_parser("keygen", help="Generate Ed25519 keypair and/or HMAC-SHA256 key")
+    b_kg.add_argument("--private", default=None, help="Ed25519 private key PEM output path")
+    b_kg.add_argument("--public", default=None, help="Ed25519 public key PEM output path")
+    b_kg.add_argument("--hmac", default=None, help="Optional HMAC-SHA256 key output path")
+    b_kg.add_argument("--json", action="store_true", help="Print JSON output")
+    b_kg.set_defaults(func=cmd_bundle)
+
+    b_exp = bun_sub.add_parser("export", help="Export a signed .rkbundle archive")
+    b_exp.add_argument("--out", required=True, help="Output .rkbundle path")
+    b_exp.add_argument("--signing-key", required=True, help="Ed25519 private key or HMAC key")
+    b_exp.add_argument("--project", default=None, help="Optional project scope slug")
+    b_exp.add_argument(
+        "--include-superseded", action="store_true",
+        help="Include superseded memory versions",
+    )
+    b_exp.add_argument("--json", action="store_true", help="Print JSON output")
+    b_exp.set_defaults(func=cmd_bundle)
+
+    b_ver = bun_sub.add_parser("verify", help="Verify signature and hashes of a .rkbundle archive")
+    b_ver.add_argument("--bundle", required=True, help="Path to .rkbundle archive")
+    b_ver.add_argument("--verify-key", required=True, help="Ed25519 public key or HMAC key")
+    b_ver.add_argument("--json", action="store_true", help="Print JSON output")
+    b_ver.set_defaults(func=cmd_bundle)
+
+    b_imp = bun_sub.add_parser("import", help="Verify and import a signed .rkbundle archive")
+    b_imp.add_argument("--bundle", required=True, help="Path to .rkbundle archive")
+    b_imp.add_argument("--verify-key", required=True, help="Ed25519 public key or HMAC key")
+    b_imp.add_argument(
+        "--trust-owner-words", action="store_true",
+        help="Preserve owner_words provenance (default downgrades to imported)",
+    )
+    b_imp.add_argument("--json", action="store_true", help="Print JSON output")
+    b_imp.set_defaults(func=cmd_bundle)
 
     revoke = sub.add_parser("token-revoke", help="Move a client token and policy aside")
     revoke.add_argument("name")

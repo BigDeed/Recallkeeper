@@ -68,6 +68,7 @@ from recallkeeper_mcp.about import snippet
 from recallkeeper_mcp.audit import GENERIC_ENTITY_SHARE, GENERIC_MIN_ROWS
 from recallkeeper_mcp.cards import _DIFFERS_WORDS, _display_bot, _join, _pending_flags
 from recallkeeper_mcp.config import owner_name, owner_name_start
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.site_profile import current_profile
 from recallkeeper_mcp.cues import DateRange, entity_cues
 from recallkeeper_mcp.dates import local_day, local_time, short_day, when_words
@@ -1426,7 +1427,7 @@ def related(
             "id": r["id"],
             "said_by": _display_bot(r["source_bot"]),
             "when": when_words(r["created_at"], tz),
-            "text": snippet(r["content"], RELATED_CHARS),
+            "text": snippet(_plain_content(r), RELATED_CHARS),
         }
         for r in rows
     ]
@@ -1959,6 +1960,11 @@ def build_ask(
 # ---------------------------------------------------------------- brief
 
 
+def _plain_content(row: Any) -> str:
+    raw = str(row["content"])
+    return decrypt_content(raw, memory_id=str(row["id"])) if is_encrypted(raw) else raw
+
+
 def _escape_like(term: str) -> str:
     return re.sub(r"([\\%_])", r"\\\1", term)
 
@@ -1968,7 +1974,7 @@ def _governed_item(row: Any, chars: int, tz: tzinfo | None) -> dict[str, str]:
         "kind": row["kind"],
         "said_by": _display_bot(row["source_bot"]),
         "when": when_words(row["created_at"], tz),
-        "text": snippet(row["content"], chars),
+        "text": snippet(_plain_content(row), chars),
     }
 
 
@@ -1977,7 +1983,7 @@ def _text_line(row: Any, chars: int, tz: tzinfo | None) -> str:
     local day as `when` (dates.local_day)."""
     return (
         f"[{local_day(row['created_at'], tz)}] {_display_bot(row['source_bot'])}: "
-        f"{snippet(row['content'], chars)}"
+        f"{snippet(_plain_content(row), chars)}"
     )
 
 
@@ -2101,7 +2107,7 @@ def build_brief(
                 "kind": "note" if r["note"] else r["kind"],
                 "said_by": _display_bot(r["source_bot"]),
                 "when": when_words(r["created_at"], tz),
-                "text": snippet(r["content"], RECENT_CHARS),
+                "text": snippet(_plain_content(r), RECENT_CHARS),
             }
             for r in recent_rows
         ]

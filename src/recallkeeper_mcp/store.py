@@ -17,6 +17,12 @@ import numpy as np
 from recallkeeper_mcp import dblock, dbguard
 from recallkeeper_mcp.bots import author_match_slugs, require_bot
 from recallkeeper_mcp.config import RecallFloor
+from recallkeeper_mcp.crypto_at_rest import (
+    decrypt_content,
+    encrypt_content,
+    is_encrypted,
+    should_encrypt_sensitivity,
+)
 from recallkeeper_mcp.dates import (
     normalize_created_at,
     parse_created_at,
@@ -726,9 +732,15 @@ class MemoryStore(
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         tags = json.loads(row["tags"]) if row["tags"] else []
         superseded = row["superseded_by"] is not None
+        raw_content = str(row["content"])
+        plain_content = (
+            decrypt_content(raw_content, memory_id=str(row["id"]))
+            if is_encrypted(raw_content)
+            else row["content"]
+        )
         return {
             "id": row["id"],
-            "content": row["content"],
+            "content": plain_content,
             "kind": "note" if row["note"] else row["kind"],
             "source_bot": row["source_bot"],
             "subject": row["subject"],
@@ -1042,9 +1054,14 @@ class MemoryStore(
             )
 
         memory_id = str(uuid.uuid4())
+        stored_content = (
+            encrypt_content(content, memory_id=memory_id)
+            if should_encrypt_sensitivity(sens)
+            else content
+        )
         row_values: dict[str, Any] = {
             "id": memory_id,
-            "content": content,
+            "content": stored_content,
             "kind": decision.stored_kind,
             "source_bot": bot,
             "source_bot_raw": source_bot,
@@ -1334,8 +1351,14 @@ class MemoryStore(
             # The class: the merged text and metadata are classified together. A class set by
             # hand overrides the classifier's verdict on what the row already held, so only
             # the metadata this write adds is classified then.
+            raw_existing = str(existing["content"])
+            plain_existing = (
+                decrypt_content(raw_existing, memory_id=mid)
+                if is_encrypted(raw_existing)
+                else raw_existing
+            )
             merged_hay = [*stored_tags, stored_ref] if stored_ref else stored_tags
-            full_sens = classify(existing["content"], stored_subject, merged_hay)
+            full_sens = classify(plain_existing, stored_subject, merged_hay)
             manual = _is_manual(existing["sensitivity_source"])
             if manual:
                 added_hay = [*added_tags, updates["source_ref"]] if "source_ref" in updates else added_tags
@@ -1352,6 +1375,8 @@ class MemoryStore(
                 updates["sensitivity_source"] = new_source
                 changed.insert(0, f"sensitivity {stored_sens} to {new_sens}")
                 stored_sens = new_sens
+                if should_encrypt_sensitivity(new_sens) and not is_encrypted(raw_existing):
+                    updates["content"] = encrypt_content(plain_existing, memory_id=mid)
             if manual and rank(full_sens) > rank(stored_sens):
                 warnings.append(
                     f"sensitivity kept at {stored_sens}: it was set by hand "
@@ -1374,7 +1399,7 @@ class MemoryStore(
                     self._conn, mid, entities_of(self._conn, inherit_entities_from), "inherited"
                 )
             if "subject" in updates or "tags" in updates:
-                hay = memory_haystack(existing["content"], stored_subject, stored_tags)
+                hay = memory_haystack(plain_existing, stored_subject, stored_tags)
                 link_memory(self._conn, mid, EntityMatcher(self._conn).match(hay), "auto")
             new_links = [e for e in entities_of(self._conn, mid) if e not in before]
             if new_links:
@@ -1763,7 +1788,7 @@ class MemoryStore(
         new = parse_sensitivity(sensitivity)
         with self._write_transaction():
             row = self._conn.execute(
-                "SELECT id, sensitivity, source_bot, hidden_by, tags FROM memories "
+                "SELECT id, content, sensitivity, source_bot, hidden_by, tags FROM memories "
                 "WHERE id = ? AND forgotten_at IS NULL",
                 (memory_id,),
             ).fetchone()
@@ -1778,10 +1803,24 @@ class MemoryStore(
                         f"Token client {client_id!r} may only change sensitivity between classes "
                         f"it can read ({', '.join(sorted(allowed))})."
                     )
-            self._conn.execute(
-                "UPDATE memories SET sensitivity = ?, sensitivity_source = ? WHERE id = ?",
-                (new, f"manual:{viewer.bot}", memory_id),
-            )
+            raw_content = str(row["content"] or "")
+            cur_enc = is_encrypted(raw_content)
+            want_enc = should_encrypt_sensitivity(new)
+            new_content = raw_content
+            if want_enc and not cur_enc:
+                new_content = encrypt_content(raw_content, memory_id=memory_id)
+            elif not want_enc and cur_enc:
+                new_content = decrypt_content(raw_content, memory_id=memory_id)
+            if new_content != raw_content:
+                self._conn.execute(
+                    "UPDATE memories SET sensitivity = ?, sensitivity_source = ?, content = ? WHERE id = ?",
+                    (new, f"manual:{viewer.bot}", new_content, memory_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE memories SET sensitivity = ?, sensitivity_source = ? WHERE id = ?",
+                    (new, f"manual:{viewer.bot}", memory_id),
+                )
             if new != "normal":
                 # A summary must never keep showing the text of a row that is private now
                 # (R3-d1): take apart the summary that folded it, or the summary itself,
@@ -1836,117 +1875,5 @@ class MemoryStore(
         check_no_secrets(note)
         with self._write_transaction():
             return resolve_review(self, review_id, resolution, note, resolved_by, client_id)
-
-    FEEDBACK_NOTE_CHARS = 300
-
-    @_locked
-    def feedback(
-        self,
-        rating: str,
-        about: str,
-        confidence: str | None = None,
-        memory_id: str | None = None,
-        note: str | None = None,
-        viewer: str | None = None,
-        client_id: str = "fleet",
-        *,
-        now: str | None = None,
-    ) -> dict[str, Any]:
-        """Record whether an answer worked (R3-b item 5). rating is right, wrong or unclear;
-        about is ask, recall, brief or other; confidence is the level the answer had. The memory
-        id is kept only when the caller may see that memory (otherwise it is left out, with no
-        error, so the call never tells whether a hidden id exists). The note is at most
-        FEEDBACK_NOTE_CHARS characters and passes the secrets guard. Nothing about other
-        callers' feedback is returned."""
-        from recallkeeper_mcp.ask import CONFIDENCE_LEVELS, UNAVAILABLE
-
-        rating = (rating or "").strip().lower()
-        about = (about or "").strip().lower()
-        if rating not in ("right", "wrong", "unclear"):
-            raise ValueError("rating must be right, wrong or unclear")
-        if about not in ("ask", "recall", "brief", "other"):
-            raise ValueError("about must be ask, recall, brief or other")
-        if confidence is not None and confidence.strip():
-            confidence = confidence.strip().lower()
-            if confidence not in (*CONFIDENCE_LEVELS, UNAVAILABLE):
-                raise ValueError(
-                    "confidence must be one of: " + ", ".join((*CONFIDENCE_LEVELS, UNAVAILABLE))
-                )
-        else:
-            confidence = None
-        text = (note or "").strip() or None
-        if text is not None:
-            if len(text) > self.FEEDBACK_NOTE_CHARS:
-                raise ValueError(f"note must be at most {self.FEEDBACK_NOTE_CHARS} characters")
-            check_no_secrets(text)
-        kept_id = None
-        if memory_id:
-            row = self._conn.execute(
-                "SELECT id, sensitivity, source_bot FROM memories WHERE id = ?", (str(memory_id),)
-            ).fetchone()
-            if row is not None and self._can_view(row, viewer, client_id):
-                kept_id = row["id"]
-        with self._write_transaction(touches_memories=False):
-            self._conn.execute(
-                "INSERT INTO feedback (created_at, rating, about, confidence, memory_id, note, written_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (now or utc_now_iso(), rating, about, confidence, kept_id, text, client_id),
-            )
-        return {"ok": True}
-
-    @_read_locked
-    def receipts(
-        self,
-        limit: int = 20,
-        kind: str | None = None,
-        viewer: str | None = None,
-        client_id: str = "fleet",
-    ) -> dict[str, Any]:
-        """Receipts of automatic changes the viewer may see (see receipts.py)."""
-        from recallkeeper_mcp.receipts import list_receipts
-
-        return list_receipts(self, limit=limit, kind=kind, viewer=viewer, client_id=client_id)
-
-    @_locked
-    def undo(
-        self,
-        receipt_id: str,
-        client_id: str = "fleet",
-        *,
-        viewer: str | None = None,
-        now: str | None = None,
-    ) -> dict[str, Any]:
-        """Reverse one automatic change, named by its key (ref.receipt_id), in one write
-        transaction (owner-level tokens only, and only a receipt the viewer may list)."""
-        from recallkeeper_mcp.receipts import undo
-
-        with self._write_transaction():
-            return undo(self, receipt_id, by=client_id, client_id=client_id, viewer=viewer, now=now)
-
-    @_read_locked
-    def review_cards(self, **kwargs: Any) -> dict[str, Any]:
-        from recallkeeper_mcp.cards import review_cards
-
-        return review_cards(self, **kwargs)
-
-    def answer_card(
-        self, card_id: str, choice: str, answered_by: str, new_text: str | None = None,
-        note: str = "", provenance: str | None = "owner_words", client_id: str = "fleet",
-    ) -> dict[str, Any]:
-        """Apply one answer to a review card in one write transaction (see cards.answer_card)."""
-        from recallkeeper_mcp.cards import answer_card
-
-        check_no_secrets(note)
-        vector = None
-        if new_text is not None and new_text.strip():
-            check_no_secrets(new_text)
-            if choice.strip().lower() == "replace":
-                vector = self._embed_foreground(new_text.strip())
-        with self._hold_write_lock():
-            with self._write_transaction():
-                return answer_card(
-                    self, card_id, choice, answered_by, new_text=new_text, note=note,
-                    provenance=provenance, client_id=client_id, vector=vector,
-                )
 
 

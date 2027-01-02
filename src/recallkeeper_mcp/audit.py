@@ -31,6 +31,7 @@ from recallkeeper_mcp.about import snippet
 from recallkeeper_mcp.scopes import shared_only_sql
 from recallkeeper_mcp.bots import require_bot
 from recallkeeper_mcp.config import owner_name
+from recallkeeper_mcp.crypto_at_rest import decrypt_content, is_encrypted
 from recallkeeper_mcp.dates import FORWARD_CUES, cue_before, find_dates
 from recallkeeper_mcp.embeddings import unpack_vector
 from recallkeeper_mcp.sensitivity import resolve_viewer
@@ -149,6 +150,8 @@ def _active_rows(store: MemoryStore) -> list[dict[str, Any]]:
     out = []
     for r in rows:
         d = dict(r)
+        if isinstance(d.get("content"), str) and is_encrypted(d["content"]):
+            d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
         d["effective_kind"] = "note" if r["note"] else r["kind"]
         d["entities"] = ents.get(r["id"], set())
         d["vec"] = unpack_vector(r["vector"]) if r["vector"] is not None else None
@@ -451,10 +454,16 @@ def _names_only_live(conn: Any, memory_ids: list[str], detail: dict[str, Any]) -
 
 def _named_memories(store: MemoryStore, memory_ids: list[str], detail: dict[str, Any]) -> dict[str, Any]:
     """Every memory a flag names, mapped to its row, or to None when the row no longer exists."""
-    return {
-        mid: store._conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
-        for mid in flag_memory_ids(memory_ids, detail)
-    }
+    out: dict[str, Any] = {}
+    for mid in flag_memory_ids(memory_ids, detail):
+        row = store._conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+        if row is not None and isinstance(row["content"], str) and is_encrypted(row["content"]):
+            d = dict(row)
+            d["content"] = decrypt_content(d["content"], memory_id=str(d["id"]))
+            out[mid] = d
+        else:
+            out[mid] = row
+    return out
 
 
 def _flag_visible(store: MemoryStore, named: dict[str, Any], viewer: str | None, client_id: str) -> bool:
