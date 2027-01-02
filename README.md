@@ -21,7 +21,7 @@ server, a VPS or a container. It speaks MCP two ways, and you can use both at on
 Nothing about any one person is in the code. Your name, your bots and who may read sensitive
 records live in a local [profile](#your-profile) beside your database.
 
-Version 1.1.0.
+Version 1.2.0.
 
 ## Quick start (any OS, about a minute)
 
@@ -595,6 +595,23 @@ recallkeeper ingest notes.md --source-bot assistant [--dry-run] [--all-bullets]
 recallkeeper ingest-inbox [--dir DIR] [--dry-run] [--no-upkeep]
 recallkeeper sync-vault PATH [--project NAME | --team SLUG] [--include PAT]... [--exclude PAT]... [--approve-owner] [--no-prune] [--watch SECONDS] [--dry-run] [--json]
                                           # incremental Markdown / Obsidian vault sync
+recallkeeper sync-vault PATH --export [--project NAME] [--include-private] [--include-sensitive] [--dry-run] [--json]
+                                          # deterministic read-only Markdown vault export
+recallkeeper hooks install|uninstall|status|run ...
+                                          # zero-LLM coding-agent lifecycle hooks
+recallkeeper playbook add|list|match ...  # procedural playbooks ranked by feedback
+recallkeeper branch-promote --project P --branch B [--dry-run] [--json]
+                                          # promote branch overlay rows to base project
+recallkeeper dream [--project P] [--max-proposals 20] [--dry-run] [--json]
+                                          # opt-in sleep-time consolidator (bot_inferred only)
+recallkeeper graph neighbors ENTITY [--hops 2] [--as-of YYYY-MM-DD] [--json]
+                                          # visibility-gated entity relation traversal
+recallkeeper benchmark [--quick] [--json] [--output PATH]
+                                          # reproducible 4-track accuracy/security scorecard
+recallkeeper keygen-encryption --key-file PATH [--kid k1] [--json]
+recallkeeper rotate-key [--old-key-file PATH] --new-key-file PATH [--json]
+recallkeeper bundle keygen|export|verify|import ...
+                                          # Ed25519 / HMAC-SHA256 signed .rkbundle transfer
 recallkeeper upkeep [--preview]           # the nightly upkeep now (or dry-run preview without writing)
 recallkeeper rejected list                # values the owner called wrong (ids and keys only)
 recallkeeper rejected remove <id>         # lift one, with a receipt
@@ -958,11 +975,22 @@ additive SQLite schema `v11`):
   (`RECALLKEEPER_CONSOLE=1`, scoped audit view, pre-auth CSRF, and `/console/connect`
   one-click client config snippets with privileged scoped token minting), SSRF-hardened
   Slack/Teams review-card webhooks, `recallkeeper sync-vault` (incremental local Markdown
-  and Obsidian vault sync with `--watch` on SQLite and Postgres), `recallkeeper sync-repo`
-  (also packaged as the reusable `BigDeed/Recallkeeper@v1` composite GitHub Action in
-  `action.yml`), and full 26-tool Postgres + `pgvector` support (`RECALLKEEPER_DATABASE_URL`)
-  with connection pooling, shared OAuth and rate-limit stores, and a live
-  `pgvector/pgvector:pg16` CI job.
+  and Obsidian vault sync with `--watch` and `--export` on SQLite and Postgres),
+  `recallkeeper sync-repo` (also packaged as the reusable `BigDeed/Recallkeeper@v1`
+  composite GitHub Action in `action.yml`), and full 26-tool Postgres + `pgvector` support
+  (`RECALLKEEPER_DATABASE_URL`) with connection pooling, shared OAuth and rate-limit stores,
+  and a live `pgvector/pgvector:pg16` CI job.
+- `v1.2.0` adds zero-LLM coding-agent lifecycle hooks (`recallkeeper hooks` for
+  `claude-code`, `gemini-cli`, `cursor`, and `codex`), policy-gated MCP Resources and
+  Prompts (4 static resources, 4 resource templates, 4 prompts; `core` toolset stays at
+  6 tools / `8995` bytes), SQLite schema `v12` bi-temporal validity (`valid_from` /
+  `valid_until`, `as_of` queries) and visibility-gated `entity_relations` graph traversal,
+  opt-in late-interaction / cross-encoder reranking (`RECALLKEEPER_RERANK=1`), procedural
+  playbooks and branch overlays (`project@branch`, `blocked-by:*`, `branch-promote`),
+  opt-in sleep-time dream consolidation (`RECALLKEEPER_DREAM=1`), optional `AES-256-GCM`
+  at-rest encryption (`RECALLKEEPER_ENCRYPTION_KEY_FILE`), signed `.rkbundle` portable
+  transfer (`Ed25519` / `HMAC-SHA256`), and the 4-track reproducible benchmark suite
+  (`scripts/run_benchmarks.py`).
 
 See [docs/enterprise.md](docs/enterprise.md) for configuration details, migration v11
 rollback notes, Helm multi-replica setup, and CLI examples.
